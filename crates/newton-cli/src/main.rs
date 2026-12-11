@@ -155,6 +155,18 @@ async fn main() -> Result<()> {
         }
     }
 
+    // A llama-server crash must not leave the model listed as loaded. The
+    // check takes the load lock, so it cannot race a load or unload.
+    let watchdog = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            watchdog.check_loaded_process().await;
+        }
+    });
+
     let address = SocketAddr::from(([127, 0, 0, 1], args.port));
     println!("newton API listening on http://{address}");
     newton_api::serve(state, address).await?;

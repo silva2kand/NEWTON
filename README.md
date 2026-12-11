@@ -123,6 +123,9 @@ the `newtond` process that the app started.
 When Newton falls back to Vulkan, the launcher passes `--llama-device Vulkan1`,
 so the RTX A5000 is used, not the Intel iGPU.
 
+`newtond` checks the llama-server process every 2 seconds. If the server exits,
+the model becomes unloaded and its reservation is released.
+
 The window has five tabs: Overview (engine, hardware, backends, scheduler
 ledger, resource delta), Models (import, load with placement and behaviour
 profiles, strict verify, plan preview, recommendation, variants, reregister,

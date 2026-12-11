@@ -1094,6 +1094,16 @@ impl InferenceBackend for LlamaCppBackend {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// Poll the child handle. The `alive` flag stays true when the server
+    /// crashes, so it cannot answer this question on its own.
+    async fn process_exited(&self) -> bool {
+        let mut slot = self.child.lock().await;
+        match slot.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+
     fn loaded_artifact_sha256(&self) -> Option<String> {
         self.loaded_sha256
             .lock()

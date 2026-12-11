@@ -2489,6 +2489,36 @@ impl AppState {
         Ok(())
     }
 
+    /// Watchdog: a loaded backend process can exit without an unload call.
+    /// The `alive` flag and the ledger would then still say the model is
+    /// loaded. This check drops the stale model and releases its reservation,
+    /// so status and the next load tell the truth. Returns true when it
+    /// dropped a dead model.
+    pub async fn check_loaded_process(&self) -> bool {
+        let _guard = self.load_lock.lock().await;
+        let exited = match self.loaded.read().await.as_ref() {
+            Some(model) => model.backend.process_exited().await,
+            None => false,
+        };
+        if !exited {
+            return false;
+        }
+        let current = self.loaded.write().await.take();
+        if let Some(model) = current {
+            self.scheduler.release(&model.reservation_id);
+            *self
+                .last_resource_delta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            tracing::warn!(
+                model_id = model.record.id,
+                model = %model.record.name,
+                "the backend process exited; the model is no longer loaded"
+            );
+        }
+        true
+    }
+
     pub fn record_run(&self, run: &RunRecordInput) -> Result<i64, ApiError> {
         self.models.insert_run(run).map_err(ApiError::from)
     }

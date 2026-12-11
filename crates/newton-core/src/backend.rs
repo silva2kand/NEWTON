@@ -223,6 +223,13 @@ pub trait InferenceBackend: Send + Sync {
         false
     }
 
+    /// True only when the backend process that served the loaded model has
+    /// exited. A backend with no child process keeps the default, so a
+    /// watchdog never drops a model that is still usable.
+    async fn process_exited(&self) -> bool {
+        false
+    }
+
     /// Optional measured delta from the last run. A backend that cannot measure
     /// returns `None`; Newton must not invent the values.
     fn take_resource_delta(&self) -> Option<RuntimeResourceDelta> {
