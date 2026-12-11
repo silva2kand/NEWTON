@@ -126,16 +126,20 @@ before that measurement.
 Perception rows use the same resolver and the same invariant as chat rows.
 `canonical_vocabulary_counts` must include them.
 
-| Condition | status | outcome | error_kind | finish_reason | cancel_reason |
-| --- | --- | --- | --- | --- | --- |
-| Off during `/embed` | `failed` | `failed` | `interrupted_by_engine_off` | `error` | null |
-| User cancel | `cancelled` | `cancelled` | null | `cancel` | `user` |
-| Client disconnect | `cancelled` | `cancelled` | null | `cancel` | `client_disconnect` |
-| Shutdown | `cancelled` | `cancelled` | null | `cancel` | `shutdown` |
-| Success | `ok` | `ok` | null | `stop` | null |
+| Condition | stage | status | outcome | error_kind | finish_reason | cancel_reason |
+| --- | --- | --- | --- | --- | --- | --- |
+| Alias mismatch at load | `backend_load` | `failed` | `failed` | `alias_mismatch` | null | null |
+| Weight hash mismatch at load | `backend_load` | `failed` | `failed` | `weight_hash_mismatch` | null | null |
+| Off during `/embed` | `generate` | `failed` | `failed` | `interrupted_by_engine_off` | `error` | null |
+| User cancel | `generate` | `cancelled` | `cancelled` | null | `cancel` | `user` |
+| Client disconnect | `generate` | `cancelled` | `cancelled` | null | `cancel` | `client_disconnect` |
+| Shutdown | `generate` | `cancelled` | `cancelled` | null | `cancel` | `shutdown` |
+| Success | `generate` | `ok` | `ok` | null | `stop` | null |
 
-Stage is `generate` in v1. A new stage value would need its own migration and is
-out of scope. One embed run writes exactly one row.
+Every failure writes a typed `error_kind`. A handshake failure never records
+`backend_exited`. The alias kinds are valid only at `backend_load`; a row at
+`admission` with them is rejected at write time. Perception rows use stage
+`generate` in v1. One run writes exactly one row.
 
 ## Panel
 
@@ -197,13 +201,19 @@ Phase 0 does not start until all four gates close. The state below is as of
 
 - Gate: `chat_rejected_while_off_records_an_admission_outcome`.
 - Status: open.
-- Close criterion: 20 runs of the full suite on the same runner class that
-  produced the original failure, the parallel CI path, with zero failures.
-  Local runs alone do not close it.
+- Close criterion: 20 full-suite runs on the parallel CI path of the current
+  commit, with zero failures. "Current commit" means the commit that will start
+  Phase 0. Local runs alone do not close it.
+- Workflow: `.github/workflows/soak-off.yml`. It runs 20 matrix legs on
+  `windows-2022`, each with the full `newton-api` suite, the default test
+  threads and the default test order.
+- Soak commit: the `github.sha` that all 20 legs ran on. Record it here when the
+  run starts. It must match the commit that starts Phase 0. A later code change
+  voids the run.
 - If any run fails, reopen at once with the captured trace, even if the failure
   does not reproduce.
 - No root cause is required to close under Option A. A failure artifact with a
-  timestamp, runner and trace is required to reopen.
+  timestamp, runner, leg number and trace is required to reopen.
 
 The sidecar's stop guarantee and its counters depend on these rules. A
 perception process that cannot be trusted to stop is not acceptable for health
