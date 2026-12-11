@@ -1009,24 +1009,20 @@ impl InferenceBackend for LlamaCppBackend {
                                 FinishReason::Stop
                             };
                         }
-                        if let Some(text) =
-                            value["choices"][0]["delta"]["content"].as_str()
-                        {
-                            if !text.is_empty() {
-                                if sender
-                                    .send(GenerationEvent::Token {
-                                        request_id: request_id.clone(),
-                                        text: text.to_string(),
-                                        index: completion_tokens,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                completion_tokens += 1;
-                                stats.tokens.fetch_add(1, Ordering::SeqCst);
+                        if let Some(text) = delta_text(&value["choices"][0]["delta"]) {
+                            if sender
+                                .send(GenerationEvent::Token {
+                                    request_id: request_id.clone(),
+                                    text: text.to_string(),
+                                    index: completion_tokens,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
+                            completion_tokens += 1;
+                            stats.tokens.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     if done {
@@ -1141,6 +1137,15 @@ impl InferenceBackend for LlamaCppBackend {
             actual_peak_ram_bytes: Metric::estimated(0, now_secs()),
         })
     }
+}
+
+/// The text a stream delta carries. Qwen-style models put their reasoning in
+/// `reasoning_content`. Those tokens count toward `max_tokens`, so keep them.
+/// Empty text is not a token, and content wins when both fields are set.
+fn delta_text(delta: &Value) -> Option<&str> {
+    ["content", "reasoning_content"]
+        .into_iter()
+        .find_map(|field| delta[field].as_str().filter(|text| !text.is_empty()))
 }
 
 fn parse_usage(value: &Value) -> (Option<u32>, Option<u32>) {
@@ -1355,6 +1360,26 @@ mod tests {
             "only the requested PID may contribute"
         );
         assert_eq!(parse_compute_apps(rows, 999), None);
+    }
+
+    #[test]
+    fn forwards_reasoning_content_as_a_token() {
+        // Qwen4 sends its first tokens only in reasoning_content. Dropping
+        // them made a long answer arrive empty and end on the length limit.
+        let reasoning = json!({ "reasoning_content": "Let me think." });
+        assert_eq!(delta_text(&reasoning), Some("Let me think."));
+        // An empty content field must not hide the reasoning beside it.
+        let empty_content = json!({ "content": "", "reasoning_content": "Let me think." });
+        assert_eq!(delta_text(&empty_content), Some("Let me think."));
+        let answer = json!({ "content": "The answer." });
+        assert_eq!(delta_text(&answer), Some("The answer."));
+        // Content wins when both fields are set.
+        let both = json!({ "content": "A", "reasoning_content": "B" });
+        assert_eq!(delta_text(&both), Some("A"));
+        // The role, empty and final chunks must not count as a token.
+        assert_eq!(delta_text(&json!({ "role": "assistant", "content": null })), None);
+        assert_eq!(delta_text(&json!({ "content": "", "reasoning_content": "" })), None);
+        assert_eq!(delta_text(&json!({})), None);
     }
 
     #[test]
