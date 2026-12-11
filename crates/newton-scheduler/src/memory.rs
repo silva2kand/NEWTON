@@ -7,9 +7,15 @@ use newton_core::{
 
 const MIB: u64 = 1024 * 1024;
 
-/// How much of free VRAM the scheduler will promise.
+/// The reserve the scheduler keeps free on top of a GPU plan. The driver, the
+/// desktop and other GPU apps need room, and the claim is an estimate, so the
+/// last few GiB are never promised. The reserve does not grow with the card;
+/// a quarter of free VRAM is the cap so a small card still has a budget.
+const VRAM_RESERVE: u64 = 4 * 1024 * MIB;
+
 pub fn vram_budget(hardware: &HardwareSnapshot) -> u64 {
-    hardware.vram_free.saturating_mul(90) / 100
+    let free = hardware.vram_free;
+    free.saturating_sub(VRAM_RESERVE.min(free / 4))
 }
 
 /// How much of available RAM the scheduler will promise. The rest is left for
@@ -210,8 +216,16 @@ mod tests {
             vram_free: 10 * 1024 * MIB,
             ..Default::default()
         };
-        assert_eq!(vram_budget(&hardware), 9 * 1024 * MIB);
+        // On a small card the quarter cap binds.
+        assert_eq!(vram_budget(&hardware), 10 * 1024 * MIB * 3 / 4);
         assert_eq!(ram_budget(&hardware), 32 * 1024 * MIB * 85 / 100);
+
+        // On a large card the reserve stays at 4 GiB instead of a quarter.
+        let large = HardwareSnapshot {
+            vram_free: 24 * 1024 * MIB,
+            ..Default::default()
+        };
+        assert_eq!(vram_budget(&large), 20 * 1024 * MIB);
     }
 
     #[test]

@@ -910,7 +910,9 @@ mod tests {
     #[test]
     fn draft_out_of_memory_is_rejected_without_a_reservation() {
         let scheduler = AdmissionScheduler::new();
-        let hardware = hardware(1024 * MIB, 32 * 1024 * MIB);
+        // The target claim is 773 MiB and this pool gives a 960 MiB budget,
+        // so the target fits and the 512 MiB draft does not.
+        let hardware = hardware(1280 * MIB, 32 * 1024 * MIB);
         let available = scheduler.available(&hardware);
         let identity = tokenizer_identity("tokens", Some("special"));
         let mut input = claim_input(&identity);
