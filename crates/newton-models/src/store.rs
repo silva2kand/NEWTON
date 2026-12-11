@@ -399,14 +399,97 @@ pub struct PlanOutcomeFinish {
     pub finished_at: i64,
 }
 
-/// Kinds that can only come from a backend load attempt. A row at another
-/// stage must not borrow them, and an admission row must not record them.
-fn load_only_error_kind(kind: PlanErrorKind) -> Option<OutcomeStage> {
-    match kind {
-        PlanErrorKind::AliasMismatch | PlanErrorKind::WeightHashMismatch => {
-            Some(OutcomeStage::BackendLoad)
+/// Kinds that can only be produced by an admission decision. A row at any
+/// other stage must not borrow them.
+pub const ADMISSION_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
+    PlanErrorKind::EngineStopping,
+    PlanErrorKind::ClaimInvalidRequest,
+    PlanErrorKind::ClaimOutOfMemory,
+    PlanErrorKind::ClaimUnsupported,
+    PlanErrorKind::DraftArtifactMismatch,
+    PlanErrorKind::DraftKvMetadataMissing,
+    PlanErrorKind::DraftOutOfMemory,
+    PlanErrorKind::SpeculativeNotReady,
+    PlanErrorKind::SpeculativeUnsupported,
+    PlanErrorKind::TokenizerHashVersionMismatch,
+    PlanErrorKind::TokenizerHashVersionUnsupported,
+    PlanErrorKind::TokenizerIdentityMissing,
+    PlanErrorKind::TokenizerIdentityPartial,
+    PlanErrorKind::TokenizerIncompatible,
+];
+
+/// Kinds that can only be produced by a backend load attempt.
+pub const LOAD_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
+    PlanErrorKind::AliasMismatch,
+    PlanErrorKind::WeightHashMismatch,
+];
+
+/// One vocabulary for every terminal row. `status`, `outcome` and `error_kind`
+/// must tell the same story. This runs before every write and on every open.
+pub struct VocabularyInvariant;
+
+impl VocabularyInvariant {
+    pub fn check_row(
+        status: &str,
+        stage: &str,
+        error_kind: Option<&str>,
+        cancel_reason: Option<&str>,
+        finish_reason: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let fail = |reason: String| ModelError::Invalid(format!("vocabulary invariant: {reason}"));
+        match status {
+            "running" => return Ok(()),
+            "rejected" => {
+                if stage != "admission" {
+                    return Err(fail(format!("rejected row at stage {stage}")));
+                }
+                if error_kind.is_none() {
+                    return Err(fail("rejected row without an error_kind".into()));
+                }
+            }
+            "failed" => {
+                if error_kind.is_none() {
+                    return Err(fail("failed row without a typed error_kind".into()));
+                }
+            }
+            "cancelled" => {
+                if error_kind.is_some() {
+                    return Err(fail("cancelled row with an error_kind".into()));
+                }
+                if cancel_reason.is_none() {
+                    return Err(fail("cancelled row without a cancel_reason".into()));
+                }
+            }
+            "ok" => {
+                if error_kind.is_some() || cancel_reason.is_some() {
+                    return Err(fail("ok row with an error or cancel reason".into()));
+                }
+                if matches!(finish_reason, Some("error") | Some("cancel")) {
+                    return Err(fail(format!(
+                        "ok row with finish_reason {}",
+                        finish_reason.unwrap_or_default()
+                    )));
+                }
+            }
+            other => return Err(fail(format!("unknown status {other}"))),
         }
-        _ => None,
+        if let Some(kind) = error_kind {
+            if ADMISSION_ONLY_ERROR_KINDS
+                .iter()
+                .any(|candidate| candidate.as_str() == kind)
+                && stage != "admission"
+            {
+                return Err(fail(format!("{kind} outside admission")));
+            }
+            if LOAD_ONLY_ERROR_KINDS
+                .iter()
+                .any(|candidate| candidate.as_str() == kind)
+                && stage != "backend_load"
+            {
+                return Err(fail(format!("{kind} outside backend_load")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -482,9 +565,43 @@ impl ModelStore {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         initialize_schema(&connection)?;
-        Ok(Self {
+        let store = Self {
             connection: Mutex::new(connection),
-        })
+        };
+        store.check_vocabulary()?;
+        Ok(store)
+    }
+
+    /// Refuse to open a database whose terminal rows disagree with the one
+    /// vocabulary. A failure names the first bad row.
+    fn check_vocabulary(&self) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, status, stage, error_kind, cancel_reason, finish_reason
+             FROM plan_outcomes ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, status, stage, error_kind, cancel_reason, finish_reason) = row?;
+            VocabularyInvariant::check_row(
+                &status,
+                &stage,
+                error_kind.as_deref(),
+                cancel_reason.as_deref(),
+                finish_reason.as_deref(),
+            )
+            .map_err(|error| ModelError::Invalid(format!("plan outcome {id}: {error}")))?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ModelError> {
@@ -1185,17 +1302,13 @@ impl ModelStore {
         outcome_id: i64,
         finish: &PlanOutcomeFinish,
     ) -> Result<(), ModelError> {
-        if let Some(kind) = finish.error_kind {
-            if let Some(required) = load_only_error_kind(kind) {
-                if finish.stage != required {
-                    return Err(ModelError::Invalid(format!(
-                        "{} is only valid at the {} stage",
-                        kind.as_str(),
-                        required.as_str()
-                    )));
-                }
-            }
-        }
+        VocabularyInvariant::check_row(
+            finish.status.as_str(),
+            finish.stage.as_str(),
+            finish.error_kind.map(PlanErrorKind::as_str),
+            finish.cancel_reason.as_deref(),
+            finish.finish_reason.as_deref(),
+        )?;
         let connection = self.lock()?;
         let error_kind = finish.error_kind.map(PlanErrorKind::as_str);
         let peak_vram_mb = finish.peak_vram.map(|bytes| bytes / (1024 * 1024));
@@ -2725,6 +2838,55 @@ mod tests {
         for path in [first_path, second_path, variant_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn vocabulary_invariant_rejects_admission_kind_outside_admission() {
+        assert!(VocabularyInvariant::check_row(
+            "failed",
+            "backend_load",
+            Some("claim_out_of_memory"),
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vocabulary_invariant_rejects_load_kind_outside_backend_load() {
+        assert!(VocabularyInvariant::check_row(
+            "failed",
+            "generate",
+            Some("alias_mismatch"),
+            None,
+            Some("error"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vocabulary_invariant_rejects_failed_row_without_typed_kind() {
+        assert!(VocabularyInvariant::check_row("failed", "generate", None, None, Some("error")).is_err());
+    }
+
+    #[test]
+    fn vocabulary_invariant_accepts_alias_kinds_at_backend_load() {
+        assert!(VocabularyInvariant::check_row(
+            "failed",
+            "backend_load",
+            Some("alias_mismatch"),
+            None,
+            None,
+        )
+        .is_ok());
+        assert!(VocabularyInvariant::check_row(
+            "failed",
+            "backend_load",
+            Some("weight_hash_mismatch"),
+            None,
+            None,
+        )
+        .is_ok());
     }
 
     #[test]
