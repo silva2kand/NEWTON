@@ -925,3 +925,9 @@ Newton does not reimplement matrix multiplication, change a model's quantization
 at runtime, remove refusals with a magic toggle, or move arbitrary layers between
 memory tiers. Quantization and abliteration are offline preparation pipelines.
 The backend implements memory placement; Newton plans and admits it.
+
+## License
+
+Newton is licensed under MIT OR Apache-2.0. The full texts are in
+[LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). You may use
+either one.
