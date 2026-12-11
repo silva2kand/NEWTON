@@ -201,12 +201,22 @@ Phase 0 does not start until all four gates close. The state below is as of
 
 - Gate: `chat_rejected_while_off_records_an_admission_outcome`.
 - Status: open.
-- Close criterion: 20 full-suite runs on the parallel CI path of the current
+- Original failure environment: a local Windows machine, parallel `cargo test`
+  run. The exact command and thread count were not recorded.
+- CI soak environment: `windows-2022`, 20 parallel legs,
+  `cargo test --workspace --locked`, default test threads and order. Each leg
+  prints the commit, core count, thread count, command and order.
+- Scope: the original run is not recorded, so the soak uses `--workspace`. A
+  cross-crate parallel run can affect the failure, and `-p newton-api` alone
+  would miss that.
+- CI is a proxy, not the same runner class. It has a different core count,
+  default thread count and order. The mismatch is accepted and documented. A
+  local soak on the failing machine is stronger evidence and can run in
+  parallel as defense in depth.
+- Close criterion: 20 full-workspace runs on the parallel CI path of the current
   commit, with zero failures. "Current commit" means the commit that will start
-  Phase 0. Local runs alone do not close it.
-- Workflow: `.github/workflows/soak-off.yml`. It runs 20 matrix legs on
-  `windows-2022`, each with the full `newton-api` suite, the default test
-  threads and the default test order.
+  Phase 0. A local run alone does not close it.
+- Workflow: `.github/workflows/soak-off.yml`.
 - Soak commit: the `github.sha` that all 20 legs ran on. Record it here when the
   run starts. It must match the commit that starts Phase 0. A later code change
   voids the run.
