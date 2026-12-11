@@ -217,9 +217,9 @@ Phase 0 does not start until all four gates close. The state below is as of
   commit, with zero failures. "Current commit" means the commit that will start
   Phase 0. A local run alone does not close it.
 - Workflow: `.github/workflows/soak-off.yml`.
-- Soak commit: the `github.sha` that all 20 legs ran on. Record it here when the
-  run starts. It must match the commit that starts Phase 0. A later code change
-  voids the run.
+- Soak commit: `e864252e82c880767ae30c2d160c50b61bb5eeae` (pushed
+  2026-12-11). All 20 legs run on this commit. It must match the commit that
+  starts Phase 0. A later code change voids the run.
 - If any run fails, reopen at once with the captured trace, even if the failure
   does not reproduce.
 - No root cause is required to close under Option A. A failure artifact with a
