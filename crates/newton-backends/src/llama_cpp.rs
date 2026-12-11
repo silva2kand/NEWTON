@@ -299,24 +299,79 @@ fn alias_matches(models: &Value, alias: &str) -> bool {
         })
 }
 
-async fn verify_alias(port: u16, alias: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+/// The weight hash inside `newton-<hash>-<token>`.
+fn alias_hash(name: &str) -> Option<&str> {
+    name.strip_prefix("newton-")
+        .and_then(|rest| rest.split_once('-'))
+        .map(|(hash, _)| hash)
+}
+
+/// Why the server did not echo the alias. Another token for the same hash is a
+/// stale server for these weights. Another hash means the server is not
+/// serving the weights we asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasVerdict {
+    Match,
+    AliasMismatch,
+    WeightHashMismatch,
+}
+
+fn alias_verdict(models: &Value, alias: &str) -> AliasVerdict {
+    if alias_matches(models, alias) {
+        return AliasVerdict::Match;
+    }
+    let expected = alias_hash(alias);
+    let mut same_hash = false;
+    let mut other_hash = false;
+    if let Some(rows) = models.get("models").and_then(Value::as_array) {
+        for name in rows
+            .iter()
+            .filter_map(|row| row.get("name").and_then(Value::as_str))
+        {
+            match alias_hash(name) {
+                Some(hash) if Some(hash) == expected => same_hash = true,
+                Some(_) => other_hash = true,
+                None => {}
+            }
+        }
+    }
+    if other_hash && !same_hash {
+        AliasVerdict::WeightHashMismatch
+    } else {
+        AliasVerdict::AliasMismatch
+    }
+}
+
+async fn verify_alias(port: u16, alias: &str) -> Result<()> {
+    let unreachable = || {
+        BackendError::new(
+            "artifact_handshake_failed",
+            format!("llama-server did not answer the alias check on port {port}"),
+        )
+    };
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
-    else {
-        return false;
-    };
-    let Ok(response) = client
+        .map_err(|_| unreachable())?;
+    let response = client
         .get(format!("http://127.0.0.1:{port}/v1/models"))
         .send()
         .await
-    else {
-        return false;
-    };
-    let Ok(body) = response.json::<Value>().await else {
-        return false;
-    };
-    alias_matches(&body, alias)
+        .map_err(|_| unreachable())?;
+    let body = response.json::<Value>().await.map_err(|_| unreachable())?;
+    match alias_verdict(&body, alias) {
+        AliasVerdict::Match => Ok(()),
+        AliasVerdict::AliasMismatch => Err(BackendError::new(
+            "alias_mismatch",
+            format!(
+                "llama-server did not echo the alias {alias}; another process may hold the port"
+            ),
+        )),
+        AliasVerdict::WeightHashMismatch => Err(BackendError::new(
+            "weight_hash_mismatch",
+            format!("llama-server echoed an alias for other weights, not {alias}"),
+        )),
+    }
 }
 
 /// Who owns the port now. `expected_pid` is the PID we recorded earlier.
@@ -856,17 +911,12 @@ impl InferenceBackend for LlamaCppBackend {
         }
         // The server must echo the alias we gave it. A listener that only
         // answers /health is not our child with our artifact.
-        if !verify_alias(self.config.port, &alias).await {
+        if let Err(error) = verify_alias(self.config.port, &alias).await {
             stop_child(&mut child).await;
             if let Some(path) = &self.config.pid_ledger {
                 clear_ledger(path);
             }
-            return Err(BackendError::new(
-                "artifact_handshake_failed",
-                format!(
-                    "llama-server did not report the alias {alias}; it may not be the process Newton started"
-                ),
-            ));
+            return Err(error);
         }
 
         let id = self.next_handle.fetch_add(1, Ordering::SeqCst);
@@ -1315,11 +1365,95 @@ mod tests {
 
     #[test]
     fn handshake_alias_must_match() {
-        let body = json!({ "models": [{ "name": "newton-nosha-abc" }] });
-        assert!(alias_matches(&body, "newton-nosha-abc"));
-        assert!(!alias_matches(&body, "newton-nosha-def"));
-        assert!(!alias_matches(&json!({}), "newton-nosha-abc"));
-        assert!(!alias_matches(&json!({ "models": [] }), "x"));
+        let hash = "0123456789abcdef";
+        let token = "fedcba9876543210";
+        let exact = format!("newton-{hash}-{token}");
+        let body = json!({ "models": [{ "name": exact }] });
+        // The exact alias is the only match.
+        assert!(alias_matches(&body, &exact));
+        // The same alias with another server run is not a match.
+        assert!(!alias_matches(
+            &body,
+            &format!("newton-{hash}-0000000000000000")
+        ));
+        // An alias built from another weight hash is not a match.
+        assert!(!alias_matches(
+            &body,
+            &format!("newton-aaaaaaaaaaaaaaaa-{token}")
+        ));
+        // A name without a hash part is not a match.
+        assert!(!alias_matches(
+            &json!({ "models": [{ "name": "newton" }] }),
+            &exact
+        ));
+    }
+
+    #[test]
+    fn alias_verdict_names_the_mismatch() {
+        let hash = "0123456789abcdef";
+        let token = "fedcba9876543210";
+        let exact = format!("newton-{hash}-{token}");
+        let same_hash = format!("newton-{hash}-1111111111111111");
+        let other_hash = format!("newton-aaaaaaaaaaaaaaaa-{token}");
+
+        let json = |name: &str| json!({ "models": [{ "name": name }] });
+        assert_eq!(alias_verdict(&json(&exact), &exact), AliasVerdict::Match);
+        // Same weights, another token: a stale server for this model.
+        assert_eq!(
+            alias_verdict(&json(&same_hash), &exact),
+            AliasVerdict::AliasMismatch
+        );
+        // Another weight hash: this server did not load our artifact.
+        assert_eq!(
+            alias_verdict(&json(&other_hash), &exact),
+            AliasVerdict::WeightHashMismatch
+        );
+        // No alias at all.
+        assert_eq!(
+            alias_verdict(&json!({ "models": [] }), &exact),
+            AliasVerdict::AliasMismatch
+        );
+    }
+
+    async fn models_server(body: Value) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = body.to_string();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn verify_alias_rejects_another_weight_hash_with_a_typed_reason() {
+        let exact = handshake_alias(Some("0123456789abcdef0123"));
+        let stale = handshake_alias(Some("aaaaaaaaaaaaaaaaaaaa"));
+        let (port, server) = models_server(json!({ "models": [{ "name": stale }] })).await;
+        let error = verify_alias(port, &exact).await.unwrap_err();
+        assert_eq!(error.code, "weight_hash_mismatch");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_alias_rejects_a_stale_server_for_the_same_weights() {
+        let exact = handshake_alias(Some("0123456789abcdef0123"));
+        let stale = handshake_alias(Some("0123456789abcdef0123"));
+        let (port, server) = models_server(json!({ "models": [{ "name": stale }] })).await;
+        let error = verify_alias(port, &exact).await.unwrap_err();
+        assert_eq!(error.code, "alias_mismatch");
+        server.await.unwrap();
     }
 
     #[test]
