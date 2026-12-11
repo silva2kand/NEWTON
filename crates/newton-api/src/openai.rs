@@ -465,6 +465,17 @@ fn peaks_from_delta(
     (peak_vram, peak_ram, source)
 }
 
+/// The answer cap when neither the request nor the profile sets one.
+/// Reasoning tokens count toward this cap, so 512 cut Qwen-style models off.
+const DEFAULT_CHAT_MAX_TOKENS: u32 = 8_192;
+
+fn resolve_max_tokens(requested: Option<u32>, profile_default: Option<u32>) -> u32 {
+    requested
+        .or(profile_default)
+        .unwrap_or(DEFAULT_CHAT_MAX_TOKENS)
+        .clamp(1, 32_768)
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ChatRequest>,
@@ -555,10 +566,10 @@ pub async fn chat_completions(
     }
 
     let generation_defaults = profile.as_ref().map(|profile| &profile.generation);
-    let max_tokens = max_tokens
-        .or_else(|| generation_defaults.and_then(|generation| generation.max_tokens))
-        .unwrap_or(512)
-        .clamp(1, 32_768);
+    let max_tokens = resolve_max_tokens(
+        max_tokens,
+        generation_defaults.and_then(|generation| generation.max_tokens),
+    );
     let temperature = temperature
         .or_else(|| generation_defaults.and_then(|generation| generation.temperature))
         .unwrap_or(0.7);
@@ -926,6 +937,7 @@ mod tests {
         mode: ScriptMode,
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
+        last_max_tokens: Arc<AtomicU32>,
     }
 
     impl ScriptedBackend {
@@ -935,6 +947,7 @@ mod tests {
                 mode,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
+                last_max_tokens: Arc::new(AtomicU32::new(0)),
             }
         }
     }
@@ -964,12 +977,14 @@ mod tests {
         async fn generate(
             &self,
             handle: &ModelHandle,
-            _request: GenerationRequest,
+            request: GenerationRequest,
             cancel: CancellationToken,
         ) -> Result<GenerationStream> {
             if handle.id.is_empty() {
                 return Err(BackendError::new("bad_request", "model handle is empty"));
             }
+            self.last_max_tokens
+                .store(request.max_tokens, Ordering::SeqCst);
             self.generating.store(true, Ordering::SeqCst);
             let (sender, receiver) = tokio::sync::mpsc::channel::<GenerationEvent>(8);
             let request_id = format!("scripted-{}", handle.id);
@@ -1112,6 +1127,14 @@ mod tests {
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn requested_or_profile_max_tokens_win_and_stay_in_range() {
+        assert_eq!(resolve_max_tokens(Some(64), None), 64);
+        assert_eq!(resolve_max_tokens(None, Some(2_048)), 2_048);
+        assert_eq!(resolve_max_tokens(Some(0), None), 1);
+        assert_eq!(resolve_max_tokens(Some(40_000), None), 32_768);
     }
 
     #[test]
@@ -1470,6 +1493,45 @@ mod tests {
             Some("interrupted_by_engine_off")
         );
 
+        drop(state);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn chat_without_max_tokens_sends_the_reasoning_safe_default() {
+        let (state, db_path, record) = test_state();
+        let backend = Arc::new(ScriptedBackend::new(ScriptMode::CloseImmediately));
+        let as_trait: Arc<dyn InferenceBackend> = backend.clone();
+        *state.loaded.write().await = Some(loaded(as_trait, record));
+
+        let request = json!({
+            "model": "mock",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": true,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Qwen4 used about 2,000 completion tokens on a long prompt. The old
+        // 512 cap cut it off, so the chat must send a much larger default.
+        assert_eq!(
+            backend.last_max_tokens.load(Ordering::SeqCst),
+            8_192,
+            "the chat must send the default cap to the backend"
+        );
+
+        drop(response);
         drop(state);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));

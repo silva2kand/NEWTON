@@ -14,6 +14,9 @@
   refused with `orphan_server_detected` and a suggested kill command; Newton
   does not kill a process it cannot prove it started. Before this, an old test
   fixture server could answer for every model.
+- A chat request without `max_tokens` now allows 8,192 answer tokens, up from
+  512. Reasoning tokens count toward this cap, so long reasoning answers were
+  cut off. A profile or the request can still set a lower cap.
 
 ## Catalog (Phase 1)
 
@@ -88,7 +91,7 @@
   checks, and curl or an SDK gets `403 terminal_locked`. If the engine restarts,
   the page fetches `/` once to renew the cookie and retries.
 - Temperature and Max tokens are back in the composer (0–2 and 1–32768; the
-  defaults are 0.7 and 512). The chat sends the values you set.
+  defaults are 0.7 and 8,192). The chat sends the values you set.
 - The chat header shows the loaded model's quantization and warns when it is a
   2-bit file, where text quality is poor.
 - Assistant text that arrives as Windows-1252 mojibake ("â€™") is repaired for

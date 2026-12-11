@@ -2311,7 +2311,7 @@ async function sendChat() {
     const payload = {
       messages: history,
       stream: true,
-      max_tokens: Math.min(32768, Math.max(1, Math.round(numberOr($("chat-max").value, 512)))),
+      max_tokens: Math.min(32768, Math.max(1, Math.round(numberOr($("chat-max").value, 8192)))),
       temperature: Math.min(2, Math.max(0, numberOr($("chat-temp").value, 0.7))),
     };
     if ($("chat-profile").value) payload.profile_id = $("chat-profile").value;
