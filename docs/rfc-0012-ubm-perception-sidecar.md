@@ -220,9 +220,9 @@ Phase 0 does not start until all four gates close. The state below is as of
 - Failed run: `48900006356` on `e864252` (2026-12-11). 20 of 20 legs failed in
   the `newton-app` GUI binary's test harness with `STATUS_DLL_INIT_FAILED`. The
   off test itself did not fail. The gate stayed open.
-- Soak commit: pending a new run on the commit that stops the GUI binary from
-  running as a test. The run's `github.sha` is recorded here when it starts. It
-  must match the commit that starts Phase 0. A later code change voids the run.
+- Soak commit: `791691a7b48b23da0d8134ab27781d9abcaf33e9` (pushed
+  2026-12-11). The 20 legs run on this commit. It must match the commit that
+  starts Phase 0. A later code change voids the run.
 - If any run fails, reopen at once with the captured trace, even if the failure
   does not reproduce.
 - No root cause is required to close under Option A. A failure artifact with a
