@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 [[bin]]
 name = "Newton"
 path = "src/main.rs"
+# A GUI binary has no tests. Running it as a harness starts the desktop app,
+# which fails on a headless runner with STATUS_DLL_INIT_FAILED.
+test = false
 
 [build-dependencies]
 tauri-build = { version = "1.5", features = [] }
