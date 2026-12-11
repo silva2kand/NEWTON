@@ -67,8 +67,11 @@ jobs:
           echo "commit=${GITHUB_SHA}"
           echo "runner=${RUNNER_OS} ${RUNNER_ARCH} ${RUNNER_NAME}"
           echo "leg=${GITHUB_JOB} matrix=${{ matrix.run }}"
-          echo "parallelism=20 jobs, default cargo test threads, default order"
+          echo "cpus=${NUMBER_OF_PROCESSORS}"
+          echo "command=cargo test --workspace --locked"
+          echo "threads=default (${NUMBER_OF_PROCESSORS})"
+          echo "order=default, 20 jobs in parallel"
 
       # No --test-threads override: the goal is the parallel path.
-      - name: Full newton-api suite
-        run: cargo test -p newton-api --locked
+      - name: Full workspace suite
+        run: cargo test --workspace --locked
