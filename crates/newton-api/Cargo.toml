@@ -1,0 +1,29 @@
+[package]
+name = "newton-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+axum = "0.7"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+newton-backends.workspace = true
+newton-core.workspace = true
+newton-hardware.workspace = true
+newton-model-catalog = { path = "../newton-model-catalog" }
+newton-models.workspace = true
+newton-moe.workspace = true
+newton-scheduler.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+async-trait = "0.1"
+newton-test-support = { path = "../newton-test-support" }
+rusqlite = { version = "0.31", features = ["bundled"] }
+tower = { version = "0.5", features = ["util"] }

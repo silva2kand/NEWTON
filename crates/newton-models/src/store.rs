@@ -1,0 +1,2847 @@
+//! SQLite registry and telemetry for Newton.
+//!
+//! The model row names a logical model. Content-addressed artifact rows hold
+//! the exact bytes, and variant rows bind one artifact to a model. Plan
+//! outcomes, MoE plans, runs, benchmarks and restore events are append-only
+//! telemetry, except for the mutable plan-outcome row.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use newton_core::{
+    ModelFormat, ModelProfile, ModelVariant, TokenizerIdentity, TokenizerWarning, VirtualModel,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Model columns shared by every model read. Keep the order stable.
+pub const COLUMNS: &str = "id, path, name, format, architecture, parameter_count, quantization, \
+     context_length, block_count, embedding_length, head_count, head_count_kv, key_length, \
+     value_length, size_bytes, license, imported_at, sha256, expert_count, expert_used_count, \
+     moe_layer_count, expert_bytes_min, expert_bytes_max, tokenizer_model_type, \
+     tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings";
+
+#[derive(Debug, Error)]
+pub enum ModelError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    RecordNotFound(String),
+    #[error(
+        "artifact mismatch at {path}: expected sha256 {expected}, found {actual}"
+    )]
+    ArtifactMismatch {
+        expected: String,
+        actual: String,
+        path: String,
+    },
+    #[error("the artifact for model {model_id} is used by {profile_count} profiles")]
+    ArtifactInUse { model_id: i64, profile_count: usize },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeMemory {
+    pub ram_bytes: u64,
+    pub vram_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStage {
+    Verification,
+    Admission,
+    BackendLoad,
+    Active,
+    Inference,
+    Generate,
+    Unload,
+}
+
+impl OutcomeStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verification => "verification",
+            Self::Admission => "admission",
+            Self::BackendLoad => "backend_load",
+            Self::Active => "active",
+            Self::Inference => "inference",
+            Self::Generate => "generate",
+            Self::Unload => "unload",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    Ok,
+    Failed,
+    Rejected,
+    Cancelled,
+}
+
+impl OutcomeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakMeasurementSource {
+    None,
+    BackendReported,
+    ProcessScoped,
+}
+
+impl PeakMeasurementSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::BackendReported => "backend_reported",
+            Self::ProcessScoped => "process_scoped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanErrorKind {
+    InvalidRequest,
+    ArtifactMismatch,
+    BackendExited,
+    BackendUnavailable,
+    Cancelled,
+    CancelError,
+    ClaimInvalidRequest,
+    ClaimOutOfMemory,
+    ClaimUnsupported,
+    DraftArtifactMismatch,
+    DraftKvMetadataMissing,
+    DraftOutOfMemory,
+    DraftRestoreFailed,
+    EngineError,
+    EngineOff,
+    EngineStopped,
+    EngineStopping,
+    IncompleteStream,
+    InterruptedByEngineOff,
+    #[serde(rename = "out_of_memory")]
+    Oom,
+    RestoreFailed,
+    SpeculativeNotReady,
+    SpeculativeUnsupported,
+    Timeout,
+    TokenizerHashVersionMismatch,
+    TokenizerHashVersionUnsupported,
+    TokenizerIdentityMissing,
+    TokenizerIdentityPartial,
+    TokenizerIncompatible,
+    UnloadFailed,
+}
+
+impl PlanErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::ArtifactMismatch => "artifact_mismatch",
+            Self::BackendExited => "backend_exited",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::Cancelled => "cancelled",
+            Self::CancelError => "cancel_error",
+            Self::ClaimInvalidRequest => "claim_invalid_request",
+            Self::ClaimOutOfMemory => "claim_out_of_memory",
+            Self::ClaimUnsupported => "claim_unsupported",
+            Self::DraftArtifactMismatch => "draft_artifact_mismatch",
+            Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
+            Self::DraftOutOfMemory => "draft_out_of_memory",
+            Self::DraftRestoreFailed => "draft_restore_failed",
+            Self::EngineError => "engine_error",
+            Self::EngineOff => "engine_off",
+            Self::EngineStopped => "engine_stopped",
+            Self::EngineStopping => "engine_stopping",
+            Self::IncompleteStream => "incomplete_stream",
+            Self::InterruptedByEngineOff => "interrupted_by_engine_off",
+            Self::Oom => "out_of_memory",
+            Self::RestoreFailed => "restore_failed",
+            Self::SpeculativeNotReady => "speculative_not_ready",
+            Self::SpeculativeUnsupported => "speculative_unsupported",
+            Self::Timeout => "timeout",
+            Self::TokenizerHashVersionMismatch => "tokenizer_hash_version_mismatch",
+            Self::TokenizerHashVersionUnsupported => "tokenizer_hash_version_unsupported",
+            Self::TokenizerIdentityMissing => "tokenizer_identity_missing",
+            Self::TokenizerIdentityPartial => "tokenizer_identity_partial",
+            Self::TokenizerIncompatible => "tokenizer_incompatible",
+            Self::UnloadFailed => "unload_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRecord {
+    pub id: i64,
+    pub path: String,
+    pub name: String,
+    pub format: ModelFormat,
+    pub architecture: Option<String>,
+    pub parameter_count: Option<u64>,
+    pub quantization: Option<String>,
+    pub context_length: Option<u32>,
+    pub block_count: Option<u32>,
+    pub embedding_length: Option<u32>,
+    pub head_count: Option<u32>,
+    pub head_count_kv: Option<u32>,
+    pub key_length: Option<u32>,
+    pub value_length: Option<u32>,
+    pub size_bytes: u64,
+    pub license: Option<String>,
+    pub imported_at: u64,
+    pub sha256: String,
+    pub expert_count: Option<u32>,
+    pub expert_used_count: Option<u32>,
+    pub moe_layer_count: Option<u32>,
+    pub expert_bytes_min: Option<u64>,
+    pub expert_bytes_max: Option<u64>,
+    pub tokenizer: Option<TokenizerIdentity>,
+    pub tokenizer_warnings: Vec<TokenizerWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub logical_model_id: Option<String>,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub mtime_ns: Option<i64>,
+    pub format: ModelFormat,
+    pub quant: Option<String>,
+    pub imported_at: u64,
+    pub expert_count: Option<u32>,
+    pub expert_used_count: Option<u32>,
+    pub moe_layer_count: Option<u32>,
+    pub expert_bytes_min: Option<u64>,
+    pub expert_bytes_max: Option<u64>,
+    pub tokenizer: Option<TokenizerIdentity>,
+    pub tokenizer_warnings: Vec<TokenizerWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantRecord {
+    pub id: String,
+    pub artifact_id: String,
+    pub kind: String,
+    pub refusal_policy: Option<String>,
+    pub verified_at: Option<i64>,
+    pub artifact: Option<ArtifactRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: i64,
+    pub model_id: i64,
+    pub profile_id: Option<String>,
+    pub backend: String,
+    pub created_at: u64,
+    pub load_time_ms: Option<u64>,
+    pub time_to_first_token_ms: Option<u64>,
+    pub generation_ms: u64,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub tokens_per_second: f64,
+    pub finish_reason: String,
+    pub predicted_vram_bytes: Option<u64>,
+    pub predicted_ram_bytes: Option<u64>,
+    pub plan_json: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunRecordInput {
+    pub model_id: i64,
+    pub profile_id: Option<String>,
+    pub backend: String,
+    pub load_time_ms: Option<u64>,
+    pub time_to_first_token_ms: Option<u64>,
+    pub generation_ms: u64,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub tokens_per_second: f64,
+    pub finish_reason: String,
+    pub predicted_vram_bytes: Option<u64>,
+    pub predicted_ram_bytes: Option<u64>,
+    pub plan_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkRecord {
+    pub id: i64,
+    pub model_id: i64,
+    pub created_at: u64,
+    pub tokens_per_second: f64,
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub vram_peak_bytes: Option<u64>,
+    pub config_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoePlanRecord {
+    pub id: i64,
+    pub model_id: i64,
+    pub variant_id: Option<String>,
+    pub artifact_id: String,
+    pub backend: String,
+    pub mode: String,
+    pub approved_vram_bytes: u64,
+    pub budget_vram_bytes: u64,
+    pub budget_ram_bytes: u64,
+    pub cap: String,
+    pub sent_to_backend: bool,
+    pub enforcement: String,
+    pub ledger_expert_cache_bytes: u64,
+    pub reasons: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MoePlanInput {
+    pub model_id: i64,
+    pub variant_id: Option<String>,
+    pub artifact_id: String,
+    pub backend: String,
+    pub mode: String,
+    pub approved_vram_bytes: u64,
+    pub budget_vram_bytes: u64,
+    pub budget_ram_bytes: u64,
+    pub cap: String,
+    pub sent_to_backend: bool,
+    pub enforcement: String,
+    pub ledger_expert_cache_bytes: u64,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreEventRecord {
+    pub id: i64,
+    pub old_artifact_id: String,
+    pub model_id: Option<i64>,
+    pub variant_id: Option<String>,
+    pub expected_sha256: String,
+    pub actual_sha256: Option<String>,
+    pub ledger_state: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreEventInput {
+    pub old_artifact_id: String,
+    pub model_id: i64,
+    pub variant_id: Option<String>,
+    pub expected_sha256: String,
+    pub actual_sha256: Option<String>,
+    pub ledger_state: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanOutcomeStart {
+    pub plan_signature: String,
+    pub model_id: Option<i64>,
+    pub variant_id: Option<String>,
+    pub stage: OutcomeStage,
+    pub artifact_id: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub moe_plan_id: Option<i64>,
+    pub moe_cap_reason: Option<String>,
+    pub started_at: i64,
+}
+
+/// Compatibility name for callers that describe a start row as an input.
+pub type PlanOutcomeInput = PlanOutcomeStart;
+
+#[derive(Debug, Clone)]
+pub struct PlanOutcomeFinish {
+    pub status: OutcomeStatus,
+    pub stage: OutcomeStage,
+    pub outcome: String,
+    pub error_kind: Option<PlanErrorKind>,
+    pub cancel_reason: Option<String>,
+    pub finish_reason: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub tok_per_s: Option<f64>,
+    pub peak_vram: Option<u64>,
+    pub peak_ram: Option<u64>,
+    pub peak_measurement_source: PeakMeasurementSource,
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub actual_sha256: Option<String>,
+    pub finished_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanOutcomeRecord {
+    pub id: i64,
+    pub plan_signature: String,
+    pub model_id: Option<i64>,
+    pub variant_id: Option<String>,
+    pub outcome: String,
+    pub status: String,
+    pub stage: String,
+    pub ttft_ms: Option<u64>,
+    pub tok_per_s: Option<f64>,
+    pub peak_vram: Option<u64>,
+    pub peak_ram: Option<u64>,
+    pub peak_vram_mb: Option<u64>,
+    pub peak_ram_mb: Option<u64>,
+    pub peak_measurement_source: String,
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub expected_sha256: Option<String>,
+    pub target_artifact_sha256: Option<String>,
+    pub actual_sha256: Option<String>,
+    pub artifact_id: Option<String>,
+    pub error_kind: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub finish_reason: Option<String>,
+    pub moe_plan_id: Option<i64>,
+    pub moe_cap_reason: Option<String>,
+    pub warnings: Vec<String>,
+    pub draft_artifact_sha256: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub recorded_at: i64,
+    pub admission_free_ram_bytes: Option<u64>,
+    pub admission_free_vram_bytes: Option<u64>,
+    pub load_free_ram_bytes: Option<u64>,
+    pub load_free_vram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub path: String,
+    pub size_bytes: u64,
+    pub mtime_ns: Option<i64>,
+    pub sha256: String,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReregisterOutcome {
+    pub model: ModelRecord,
+    pub artifact: ArtifactRecord,
+    pub variant: VariantRecord,
+    pub profiles_migrated: usize,
+}
+
+pub struct ModelStore {
+    connection: Mutex<Connection>,
+}
+
+impl ModelStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ModelError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        initialize_schema(&connection)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ModelError> {
+        self.connection
+            .lock()
+            .map_err(|_| ModelError::Invalid("the model database lock is poisoned".into()))
+    }
+
+    pub fn list(&self) -> Result<Vec<ModelRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {COLUMNS} FROM models ORDER BY id DESC"
+        ))?;
+        let rows = statement.query_map([], row_to_model)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn get(&self, id: i64) -> Result<ModelRecord, ModelError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM models WHERE id = ?1"),
+                params![id],
+                row_to_model,
+            )
+            .optional()?
+            .ok_or_else(|| ModelError::RecordNotFound(format!("model {id} was not found")))
+    }
+
+    pub fn artifact(&self, id: &str) -> Result<ArtifactRecord, ModelError> {
+        let id = artifact_key(id);
+        let connection = self.lock()?;
+        get_artifact(&connection, &id)?
+            .ok_or_else(|| ModelError::NotFound(format!("artifact '{id}' was not found")))
+    }
+
+    pub fn variant(&self, id: &str) -> Result<VariantRecord, ModelError> {
+        let connection = self.lock()?;
+        get_variant(&connection, id)?
+            .ok_or_else(|| ModelError::NotFound(format!("variant '{id}' was not found")))
+    }
+
+    pub fn import_gguf(&self, path: &Path) -> Result<ModelRecord, ModelError> {
+        if !path.is_file() {
+            return Err(ModelError::Invalid(format!(
+                "model file '{}' does not exist",
+                path.display()
+            )));
+        }
+        let path = clean_path(path);
+        let path_string = path.to_string_lossy().to_string();
+        let metadata = std::fs::metadata(&path)?;
+        let sha256 = sha256_file(&path)?;
+        let info = crate::read_gguf_info(&path)?;
+        let imported_at = now_secs() as i64;
+        let tokenizer = info.tokenizer.clone();
+        let warnings = info.tokenizer_warnings.clone();
+        let warnings_json = serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".into());
+        let model_name = info
+            .name
+            .clone()
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "model".to_string());
+
+        let mut connection = self.lock()?;
+        if let Some(existing) = connection
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM models WHERE path = ?1"),
+                params![path_string],
+                row_to_model,
+            )
+            .optional()?
+        {
+            if existing.sha256 != sha256 {
+                return Err(ModelError::ArtifactMismatch {
+                    expected: existing.sha256,
+                    actual: sha256,
+                    path: path_string,
+                });
+            }
+            return Ok(existing);
+        }
+        if let Some(existing) = connection
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM models WHERE sha256 = ?1"),
+                params![sha256],
+                row_to_model,
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO models (
+                path, name, format, architecture, parameter_count, quantization,
+                context_length, block_count, embedding_length, head_count,
+                head_count_kv, key_length, value_length, size_bytes, license,
+                imported_at, sha256, expert_count, expert_used_count,
+                moe_layer_count, expert_bytes_min, expert_bytes_max,
+                tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
+                special_tokens_hash, tokenizer_warnings
+             ) VALUES (
+                ?1, ?2, 'gguf', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                ?25, ?26
+             )",
+            params![
+                path_string,
+                model_name,
+                info.architecture,
+                opt_i64(info.parameter_count),
+                info.quantization,
+                opt_i64_u32(info.context_length),
+                opt_i64_u32(info.block_count),
+                opt_i64_u32(info.embedding_length),
+                opt_i64_u32(info.head_count),
+                opt_i64_u32(info.head_count_kv),
+                opt_i64_u32(info.key_length),
+                opt_i64_u32(info.value_length),
+                i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                info.license,
+                imported_at,
+                sha256,
+                opt_i64_u32(info.expert_count),
+                opt_i64_u32(info.expert_used_count),
+                opt_i64_u32(info.moe_layer_count),
+                opt_i64(info.expert_bytes_min),
+                opt_i64(info.expert_bytes_max),
+                tokenizer.as_ref().map(|value| value.model_type.clone()),
+                tokenizer.as_ref().map(|value| value.vocab_size as i64),
+                tokenizer.as_ref().map(|value| value.tokenizer_hash.clone()),
+                tokenizer
+                    .as_ref()
+                    .and_then(|value| value.special_tokens_hash.clone()),
+                warnings_json,
+            ],
+        )?;
+        let model_id = transaction.last_insert_rowid();
+        let logical_model_id = format!("model_{model_id}");
+        let artifact_id = format!("sha256:{sha256}");
+        let artifact = ArtifactRecord {
+            id: artifact_id.clone(),
+            logical_model_id: Some(logical_model_id.clone()),
+            path: path.to_string_lossy().to_string(),
+            sha256: sha256.clone(),
+            size_bytes: metadata.len(),
+            mtime_ns: mtime_ns(&metadata),
+            format: ModelFormat::Gguf,
+            quant: info.quantization.clone(),
+            imported_at: imported_at as u64,
+            expert_count: info.expert_count,
+            expert_used_count: info.expert_used_count,
+            moe_layer_count: info.moe_layer_count,
+            expert_bytes_min: info.expert_bytes_min,
+            expert_bytes_max: info.expert_bytes_max,
+            tokenizer: tokenizer.clone(),
+            tokenizer_warnings: warnings,
+        };
+        insert_artifact(&transaction, &artifact)?;
+        let variant_id = format!("variant_{model_id}_native");
+        transaction.execute(
+            "INSERT INTO variants (id, artifact_id, kind, refusal_policy, verified_at)
+             VALUES (?1, ?2, 'native', NULL, ?3)",
+            params![variant_id, artifact_id, imported_at],
+        )?;
+        transaction.execute(
+            "INSERT INTO logical_models (id, name, architecture, license)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+                 architecture = excluded.architecture, license = excluded.license",
+            params![
+                logical_model_id,
+                info.name.unwrap_or_else(|| "model".to_string()),
+                info.architecture,
+                info.license
+            ],
+        )?;
+        cache_verification(
+            &transaction,
+            &path.to_string_lossy(),
+            metadata.len(),
+            mtime_ns(&metadata),
+            &sha256,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.get(model_id)
+    }
+
+    pub fn register_variant(
+        &self,
+        model_id: i64,
+        path: &Path,
+        variant: &ModelVariant,
+    ) -> Result<VariantRecord, ModelError> {
+        if !path.is_file() {
+            return Err(ModelError::Invalid(format!(
+                "variant file '{}' does not exist",
+                path.display()
+            )));
+        }
+        self.get(model_id)?;
+        let path = clean_path(path);
+        let sha256 = sha256_file(&path)?;
+        let info = crate::read_gguf_info(&path)?;
+        let metadata = std::fs::metadata(&path)?;
+        let artifact_id = format!("sha256:{sha256}");
+        let logical_model_id = format!("model_{model_id}");
+        let variant_id = variant_id_for(model_id, variant);
+        let kind = variant_kind(variant);
+        let refusal_policy = variant_refusal_policy(variant);
+        let verified_at = now_secs() as i64;
+        let tokenizer = info.tokenizer.clone();
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        if let Some(existing) = get_artifact(&transaction, &artifact_id)? {
+            if existing.logical_model_id.as_deref() != Some(logical_model_id.as_str()) {
+                return Err(ModelError::ArtifactInUse {
+                    model_id,
+                    profile_count: 0,
+                });
+            }
+        } else {
+            let artifact = ArtifactRecord {
+                id: artifact_id.clone(),
+                logical_model_id: Some(logical_model_id.clone()),
+                path: path.to_string_lossy().to_string(),
+                sha256: sha256.clone(),
+                size_bytes: metadata.len(),
+                mtime_ns: mtime_ns(&metadata),
+                format: ModelFormat::Gguf,
+                quant: info.quantization,
+                imported_at: verified_at as u64,
+                expert_count: info.expert_count,
+                expert_used_count: info.expert_used_count,
+                moe_layer_count: info.moe_layer_count,
+                expert_bytes_min: info.expert_bytes_min,
+                expert_bytes_max: info.expert_bytes_max,
+                tokenizer: tokenizer.clone(),
+                tokenizer_warnings: info.tokenizer_warnings.clone(),
+            };
+            insert_artifact(&transaction, &artifact)?;
+        }
+        transaction.execute(
+            "INSERT INTO variants (id, artifact_id, kind, refusal_policy, verified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET artifact_id = excluded.artifact_id,
+                 kind = excluded.kind, refusal_policy = excluded.refusal_policy,
+                 verified_at = excluded.verified_at",
+            params![
+                variant_id,
+                artifact_id,
+                kind,
+                refusal_policy,
+                verified_at
+            ],
+        )?;
+        cache_verification(
+            &transaction,
+            &path.to_string_lossy(),
+            metadata.len(),
+            mtime_ns(&metadata),
+            &sha256,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.variant(&variant_id)
+    }
+
+    pub fn reregister_artifact(
+        &self,
+        model_id: i64,
+        path: Option<&Path>,
+        migrate_profiles: bool,
+    ) -> Result<ReregisterOutcome, ModelError> {
+        let model = self.get(model_id)?;
+        let old_artifact_id = format!("sha256:{}", model.sha256);
+        let old_artifact = self.artifact(&old_artifact_id)?;
+        let old_variant = self
+            .variant(&format!("variant_{model_id}_native"))
+            .ok();
+        let path = match path {
+            Some(path) => clean_path(path),
+            None => PathBuf::from(&old_artifact.path),
+        };
+        if !path.is_file() {
+            return Err(ModelError::Invalid(format!(
+                "artifact file '{}' does not exist",
+                path.display()
+            )));
+        }
+        let sha256 = sha256_file(&path)?;
+        let info = crate::read_gguf_info(&path)?;
+        let metadata = std::fs::metadata(&path)?;
+        let artifact_id = format!("sha256:{sha256}");
+        let logical_model_id = format!("model_{model_id}");
+        let variant_id = format!("variant_{model_id}_native");
+        let native_variant_json = serde_json::to_string(&ModelVariant::Native)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode native variant: {error}")))?;
+        if sha256 == model.sha256 {
+            let variant = old_variant.unwrap_or_else(|| VariantRecord {
+                id: variant_id.clone(),
+                artifact_id: artifact_id.clone(),
+                kind: "native".into(),
+                refusal_policy: None,
+                verified_at: None,
+                artifact: Some(old_artifact.clone()),
+            });
+            return Ok(ReregisterOutcome {
+                model,
+                artifact: old_artifact,
+                variant,
+                profiles_migrated: 0,
+            });
+        }
+        let mut connection = self.lock()?;
+        let profile_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM profiles WHERE model_id = ?1
+                 AND (variant_id = ?2 OR (variant_id IS NULL AND variant_json = ?3))",
+            params![model_id, variant_id, native_variant_json],
+            |row| row.get(0),
+        )?;
+        if profile_count > 0 && !migrate_profiles {
+            return Err(ModelError::ArtifactInUse {
+                model_id,
+                profile_count: profile_count as usize,
+            });
+        }
+        let transaction = connection.transaction()?;
+        if let Some(existing) = get_artifact(&transaction, &artifact_id)? {
+            if existing.logical_model_id.as_deref() != Some(logical_model_id.as_str()) {
+                return Err(ModelError::ArtifactInUse {
+                    model_id,
+                    profile_count: profile_count as usize,
+                });
+            }
+        }
+        let imported_at = now_secs() as i64;
+        let warnings_json =
+            serde_json::to_string(&info.tokenizer_warnings).unwrap_or_else(|_| "[]".into());
+        let tokenizer = info.tokenizer.clone();
+        let artifact = ArtifactRecord {
+            id: artifact_id.clone(),
+            logical_model_id: Some(logical_model_id.clone()),
+            path: path.to_string_lossy().to_string(),
+            sha256: sha256.clone(),
+            size_bytes: metadata.len(),
+            mtime_ns: mtime_ns(&metadata),
+            format: ModelFormat::Gguf,
+            quant: info.quantization.clone(),
+            imported_at: imported_at as u64,
+            expert_count: info.expert_count,
+            expert_used_count: info.expert_used_count,
+            moe_layer_count: info.moe_layer_count,
+            expert_bytes_min: info.expert_bytes_min,
+            expert_bytes_max: info.expert_bytes_max,
+            tokenizer: tokenizer.clone(),
+            tokenizer_warnings: info.tokenizer_warnings,
+        };
+        insert_artifact(&transaction, &artifact)?;
+        transaction.execute(
+            "UPDATE models SET path = ?1, name = COALESCE(?2, name),
+                 architecture = ?3, parameter_count = ?4, context_length = ?5,
+                 block_count = ?6, embedding_length = ?7, head_count = ?8,
+                 head_count_kv = ?9, key_length = ?10, value_length = ?11,
+                 license = ?12, size_bytes = ?13, sha256 = ?14,
+                 quantization = ?15, expert_count = ?16, expert_used_count = ?17,
+                 moe_layer_count = ?18, expert_bytes_min = ?19,
+                 expert_bytes_max = ?20, tokenizer_model_type = ?21,
+                 tokenizer_vocab_size = ?22, tokenizer_hash = ?23,
+                 special_tokens_hash = ?24, tokenizer_warnings = ?25
+             WHERE id = ?26",
+            params![
+                path.to_string_lossy(),
+                info.name.clone(),
+                info.architecture,
+                opt_i64(info.parameter_count),
+                opt_i64_u32(info.context_length),
+                opt_i64_u32(info.block_count),
+                opt_i64_u32(info.embedding_length),
+                opt_i64_u32(info.head_count),
+                opt_i64_u32(info.head_count_kv),
+                opt_i64_u32(info.key_length),
+                opt_i64_u32(info.value_length),
+                info.license,
+                i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                sha256,
+                info.quantization,
+                opt_i64_u32(info.expert_count),
+                opt_i64_u32(info.expert_used_count),
+                opt_i64_u32(info.moe_layer_count),
+                opt_i64(info.expert_bytes_min),
+                opt_i64(info.expert_bytes_max),
+                tokenizer.as_ref().map(|value| value.model_type.clone()),
+                tokenizer.as_ref().map(|value| value.vocab_size as i64),
+                tokenizer.as_ref().map(|value| value.tokenizer_hash.clone()),
+                tokenizer
+                    .as_ref()
+                    .and_then(|value| value.special_tokens_hash.clone()),
+                warnings_json,
+                model_id,
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO variants (id, artifact_id, kind, refusal_policy, verified_at)
+             VALUES (?1, ?2, 'native', NULL, ?3)
+             ON CONFLICT(id) DO UPDATE SET artifact_id = excluded.artifact_id,
+                 kind = excluded.kind, refusal_policy = excluded.refusal_policy,
+                 verified_at = excluded.verified_at",
+            params![variant_id, artifact_id, imported_at],
+        )?;
+        let migrated = if migrate_profiles {
+            transaction.execute(
+                "UPDATE profiles SET variant_id = ?1
+                 WHERE model_id = ?2
+                   AND (variant_id = ?1 OR (variant_id IS NULL AND variant_json = ?3))",
+                params![variant_id, model_id, native_variant_json],
+            )?
+        } else {
+            0
+        };
+        cache_verification(
+            &transaction,
+            &path.to_string_lossy(),
+            metadata.len(),
+            mtime_ns(&metadata),
+            &artifact.sha256,
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        let model = self.get(model_id)?;
+        let variant = self.variant(&variant_id)?;
+        Ok(ReregisterOutcome {
+            model,
+            artifact,
+            variant,
+            profiles_migrated: migrated,
+        })
+    }
+
+    pub fn set_artifact_tokenizer(
+        &self,
+        artifact_id: &str,
+        tokenizer: Option<&TokenizerIdentity>,
+    ) -> Result<(), ModelError> {
+        let artifact_id = artifact_key(artifact_id);
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE artifacts SET tokenizer_model_type = ?1,
+                 tokenizer_vocab_size = ?2, tokenizer_hash = ?3,
+                 special_tokens_hash = ?4 WHERE id = ?5",
+            params![
+                tokenizer.map(|value| value.model_type.clone()),
+                tokenizer.map(|value| value.vocab_size as i64),
+                tokenizer.map(|value| value.tokenizer_hash.clone()),
+                tokenizer.and_then(|value| value.special_tokens_hash.clone()),
+                artifact_id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ModelError::NotFound(format!(
+                "artifact '{artifact_id}' was not found"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn verify_artifact_cached(
+        &self,
+        path: &Path,
+        expected_sha256: &str,
+        strict: bool,
+    ) -> Result<VerificationReport, ModelError> {
+        let metadata = std::fs::metadata(path)?;
+        let path_string = path.to_string_lossy().to_string();
+        let size = metadata.len();
+        let modified = mtime_ns(&metadata);
+        if !strict {
+            let connection = self.lock()?;
+            if let Some((sha256,)) = connection
+                .query_row(
+                    "SELECT sha256 FROM artifact_verification
+                     WHERE path = ?1 AND size_bytes = ?2 AND mtime_ns = ?3",
+                    params![
+                        path_string,
+                        i64::try_from(size).unwrap_or(i64::MAX),
+                        modified
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?,)),
+                )
+                .optional()?
+            {
+                if !expected_sha256.is_empty() && sha256 != expected_sha256 {
+                    return Err(ModelError::ArtifactMismatch {
+                        expected: expected_sha256.to_string(),
+                        actual: sha256,
+                        path: path_string,
+                    });
+                }
+                return Ok(VerificationReport {
+                    path: path_string,
+                    size_bytes: size,
+                    mtime_ns: modified,
+                    sha256,
+                    cached: true,
+                });
+            }
+        }
+        let sha256 = sha256_file(path)?;
+        if !expected_sha256.is_empty() && sha256 != expected_sha256 {
+            return Err(ModelError::ArtifactMismatch {
+                expected: expected_sha256.to_string(),
+                actual: sha256,
+                path: path_string,
+            });
+        }
+        let connection = self.lock()?;
+        cache_verification(&connection, &path_string, size, modified, &sha256)?;
+        Ok(VerificationReport {
+            path: path_string,
+            size_bytes: size,
+            mtime_ns: modified,
+            sha256,
+            cached: false,
+        })
+    }
+
+    pub fn start_plan_outcome(&self, input: &PlanOutcomeStart) -> Result<i64, ModelError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO plan_outcomes (
+                plan_signature, model_id, variant_id, outcome, status, stage,
+                expected_sha256, target_artifact_sha256, artifact_id, error_kind,
+                moe_plan_id, moe_cap_reason, warnings_json, started_at, recorded_at
+             ) VALUES (?1, ?2, ?3, 'running', 'running', ?4, ?5, ?5, ?6, NULL,
+                 ?7, ?8, '[]', ?9, ?10)",
+            params![
+                input.plan_signature,
+                input.model_id,
+                input.variant_id,
+                input.stage.as_str(),
+                input.expected_sha256,
+                input.artifact_id,
+                input.moe_plan_id,
+                input.moe_cap_reason,
+                input.started_at,
+                now_secs() as i64,
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn set_plan_outcome_admission_free(
+        &self,
+        outcome_id: i64,
+        free: Option<FreeMemory>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET admission_free_ram_bytes = ?1,
+                 admission_free_vram_bytes = ?2 WHERE id = ?3",
+            params![
+                free.map(|value| value.ram_bytes as i64),
+                free.map(|value| value.vram_bytes as i64),
+                outcome_id
+            ],
+            outcome_id,
+        )
+    }
+
+    pub fn set_plan_outcome_identity(
+        &self,
+        outcome_id: i64,
+        model_id: i64,
+        artifact_id: &str,
+        expected_sha256: &str,
+        variant_id: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET model_id = ?1, artifact_id = ?2,
+                 expected_sha256 = ?3, target_artifact_sha256 = ?3,
+                 variant_id = ?4 WHERE id = ?5",
+            params![model_id, artifact_id, expected_sha256, variant_id, outcome_id],
+            outcome_id,
+        )
+    }
+
+    pub fn set_plan_outcome_plan(
+        &self,
+        outcome_id: i64,
+        signature: &str,
+        moe_plan_id: Option<i64>,
+        moe_cap_reason: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET plan_signature = ?1, moe_plan_id = ?2,
+                 moe_cap_reason = ?3 WHERE id = ?4",
+            params![signature, moe_plan_id, moe_cap_reason, outcome_id],
+            outcome_id,
+        )
+    }
+
+    pub fn set_plan_outcome_warnings(
+        &self,
+        outcome_id: i64,
+        warnings: &[String],
+    ) -> Result<(), ModelError> {
+        let warnings = serde_json::to_string(warnings)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode warnings: {error}")))?;
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET warnings_json = ?1 WHERE id = ?2",
+            params![warnings, outcome_id],
+            outcome_id,
+        )
+    }
+
+    pub fn set_plan_outcome_draft_artifact(
+        &self,
+        outcome_id: i64,
+        sha256: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET draft_artifact_sha256 = ?1 WHERE id = ?2",
+            params![sha256, outcome_id],
+            outcome_id,
+        )
+    }
+
+    pub fn set_plan_outcome_load_free(
+        &self,
+        outcome_id: i64,
+        free: Option<FreeMemory>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET load_free_ram_bytes = ?1,
+                 load_free_vram_bytes = ?2 WHERE id = ?3",
+            params![
+                free.map(|value| value.ram_bytes as i64),
+                free.map(|value| value.vram_bytes as i64),
+                outcome_id
+            ],
+            outcome_id,
+        )
+    }
+
+    pub fn finish_plan_outcome(
+        &self,
+        outcome_id: i64,
+        finish: &PlanOutcomeFinish,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        let error_kind = finish.error_kind.map(PlanErrorKind::as_str);
+        let peak_vram_mb = finish.peak_vram.map(|bytes| bytes / (1024 * 1024));
+        let peak_ram_mb = finish.peak_ram.map(|bytes| bytes / (1024 * 1024));
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET outcome = ?1, status = ?2, stage = ?3,
+                 error_kind = ?4, cancel_reason = ?5, finish_reason = ?6,
+                 ttft_ms = ?7, tok_per_s = ?8, peak_vram = ?9, peak_ram = ?10,
+                 peak_vram_mb = ?11, peak_ram_mb = ?12,
+                 peak_measurement_source = ?13, prompt_tokens = ?14,
+                 completion_tokens = ?15, actual_sha256 = ?16,
+                 target_artifact_sha256 = COALESCE(target_artifact_sha256, expected_sha256),
+                 finished_at = ?17
+             WHERE id = ?18",
+            params![
+                finish.outcome,
+                finish.status.as_str(),
+                finish.stage.as_str(),
+                error_kind,
+                finish.cancel_reason,
+                finish.finish_reason,
+                finish.ttft_ms,
+                finish.tok_per_s,
+                finish.peak_vram,
+                finish.peak_ram,
+                peak_vram_mb,
+                peak_ram_mb,
+                finish.peak_measurement_source.as_str(),
+                finish.prompt_tokens,
+                finish.completion_tokens,
+                finish.actual_sha256,
+                finish.finished_at,
+                outcome_id
+            ],
+            outcome_id,
+        )
+    }
+
+    pub fn record_moe_plan(&self, input: &MoePlanInput) -> Result<i64, ModelError> {
+        let reasons = serde_json::to_string(&input.reasons)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode MoE reasons: {error}")))?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO moe_plans (model_id, variant_id, artifact_id, backend, mode,
+                 approved_vram_bytes, budget_vram_bytes, budget_ram_bytes, cap,
+                 sent_to_backend, enforcement, ledger_expert_cache_bytes,
+                 reasons_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                input.model_id,
+                input.variant_id,
+                input.artifact_id,
+                input.backend,
+                input.mode,
+                input.approved_vram_bytes as i64,
+                input.budget_vram_bytes as i64,
+                input.budget_ram_bytes as i64,
+                input.cap,
+                input.sent_to_backend as i64,
+                input.enforcement,
+                input.ledger_expert_cache_bytes as i64,
+                reasons,
+                now_secs() as i64
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn list_moe_plans(&self, limit: usize) -> Result<Vec<MoePlanRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, model_id, variant_id, artifact_id, backend, mode,
+                 approved_vram_bytes, budget_vram_bytes, budget_ram_bytes, cap,
+                 sent_to_backend, enforcement, ledger_expert_cache_bytes,
+                 reasons_json, created_at
+             FROM moe_plans ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            let reasons_json: String = row.get(13)?;
+            Ok(MoePlanRecord {
+                id: row.get(0)?,
+                model_id: row.get(1)?,
+                variant_id: row.get(2)?,
+                artifact_id: row.get(3)?,
+                backend: row.get(4)?,
+                mode: row.get(5)?,
+                approved_vram_bytes: row.get::<_, i64>(6)? as u64,
+                budget_vram_bytes: row.get::<_, i64>(7)? as u64,
+                budget_ram_bytes: row.get::<_, i64>(8)? as u64,
+                cap: row.get(9)?,
+                sent_to_backend: row.get::<_, i64>(10)? != 0,
+                enforcement: row.get(11)?,
+                ledger_expert_cache_bytes: row.get::<_, i64>(12)? as u64,
+                reasons: serde_json::from_str(&reasons_json).unwrap_or_default(),
+                created_at: row.get(14)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn record_restore_event(&self, input: &RestoreEventInput) -> Result<i64, ModelError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO restore_events (old_artifact_id, model_id, variant_id,
+                 expected_sha256, actual_sha256, ledger_state, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                input.old_artifact_id,
+                input.model_id,
+                input.variant_id,
+                input.expected_sha256,
+                input.actual_sha256,
+                input.ledger_state,
+                input.reason,
+                now_secs() as i64
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn list_restore_events(&self, limit: usize) -> Result<Vec<RestoreEventRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, old_artifact_id, model_id, variant_id, expected_sha256,
+                 actual_sha256, ledger_state, reason, created_at
+             FROM restore_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(RestoreEventRecord {
+                id: row.get(0)?,
+                old_artifact_id: row.get(1)?,
+                model_id: row.get(2)?,
+                variant_id: row.get(3)?,
+                expected_sha256: row.get(4)?,
+                actual_sha256: row.get(5)?,
+                ledger_state: row.get(6)?,
+                reason: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn insert_run(&self, run: &RunRecordInput) -> Result<i64, ModelError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO inference_runs (model_id, profile_id, backend, created_at,
+                 load_time_ms, time_to_first_token_ms, generation_ms, prompt_tokens,
+                 completion_tokens, tokens_per_second, finish_reason,
+                 predicted_vram_bytes, predicted_ram_bytes, plan_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                run.model_id,
+                run.profile_id,
+                run.backend,
+                now_secs() as i64,
+                run.load_time_ms.map(|value| value as i64),
+                run.time_to_first_token_ms.map(|value| value as i64),
+                run.generation_ms as i64,
+                run.prompt_tokens as i64,
+                run.completion_tokens as i64,
+                run.tokens_per_second,
+                run.finish_reason,
+                run.predicted_vram_bytes.map(|value| value as i64),
+                run.predicted_ram_bytes.map(|value| value as i64),
+                run.plan_json
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, model_id, profile_id, backend, created_at, load_time_ms,
+                 time_to_first_token_ms, generation_ms, prompt_tokens,
+                 completion_tokens, tokens_per_second, finish_reason,
+                 predicted_vram_bytes, predicted_ram_bytes, plan_json
+             FROM inference_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(RunRecord {
+                id: row.get(0)?,
+                model_id: row.get(1)?,
+                profile_id: row.get(2)?,
+                backend: row.get(3)?,
+                created_at: row.get::<_, i64>(4)? as u64,
+                load_time_ms: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+                time_to_first_token_ms: row
+                    .get::<_, Option<i64>>(6)?
+                    .map(|value| value as u64),
+                generation_ms: row.get::<_, i64>(7)? as u64,
+                prompt_tokens: row.get::<_, i64>(8)? as u32,
+                completion_tokens: row.get::<_, i64>(9)? as u32,
+                tokens_per_second: row.get(10)?,
+                finish_reason: row.get(11)?,
+                predicted_vram_bytes: row
+                    .get::<_, Option<i64>>(12)?
+                    .map(|value| value as u64),
+                predicted_ram_bytes: row
+                    .get::<_, Option<i64>>(13)?
+                    .map(|value| value as u64),
+                plan_json: row.get(14)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn list_benchmarks(&self, limit: usize) -> Result<Vec<BenchmarkRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, model_id, created_at, tokens_per_second, prompt_tokens,
+                 completion_tokens, vram_peak_bytes, config_json
+             FROM benchmarks ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(BenchmarkRecord {
+                id: row.get(0)?,
+                model_id: row.get(1)?,
+                created_at: row.get::<_, i64>(2)? as u64,
+                tokens_per_second: row.get(3)?,
+                prompt_tokens: row.get::<_, Option<i64>>(4)?.map(|value| value as u32),
+                completion_tokens: row.get::<_, Option<i64>>(5)?.map(|value| value as u32),
+                vram_peak_bytes: row.get::<_, Option<i64>>(6)?.map(|value| value as u64),
+                config_json: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn list_plan_outcomes(&self, limit: usize) -> Result<Vec<PlanOutcomeRecord>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, plan_signature, model_id, variant_id, outcome, status,
+                 stage, ttft_ms, tok_per_s, peak_vram, peak_ram, peak_vram_mb,
+                 peak_ram_mb, peak_measurement_source, prompt_tokens,
+                 completion_tokens, expected_sha256, target_artifact_sha256,
+                 actual_sha256, artifact_id, error_kind, cancel_reason,
+                 finish_reason, moe_plan_id, moe_cap_reason, warnings_json,
+                 draft_artifact_sha256, started_at, finished_at, recorded_at,
+                 admission_free_ram_bytes, admission_free_vram_bytes,
+                 load_free_ram_bytes, load_free_vram_bytes
+             FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            let warnings_json: Option<String> = row.get(25)?;
+            Ok(PlanOutcomeRecord {
+                id: row.get(0)?,
+                plan_signature: row.get(1)?,
+                model_id: row.get(2)?,
+                variant_id: row.get(3)?,
+                outcome: row.get(4)?,
+                status: row.get(5)?,
+                stage: row.get(6)?,
+                ttft_ms: row.get::<_, Option<i64>>(7)?.map(|value| value as u64),
+                tok_per_s: row.get(8)?,
+                peak_vram: row.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                peak_ram: row.get::<_, Option<i64>>(10)?.map(|value| value as u64),
+                peak_vram_mb: row.get::<_, Option<i64>>(11)?.map(|value| value as u64),
+                peak_ram_mb: row.get::<_, Option<i64>>(12)?.map(|value| value as u64),
+                peak_measurement_source: row.get(13)?,
+                prompt_tokens: row.get::<_, Option<i64>>(14)?.map(|value| value as u32),
+                completion_tokens: row.get::<_, Option<i64>>(15)?.map(|value| value as u32),
+                expected_sha256: row.get(16)?,
+                target_artifact_sha256: row.get(17)?,
+                actual_sha256: row.get(18)?,
+                artifact_id: row.get(19)?,
+                error_kind: row.get(20)?,
+                cancel_reason: row.get(21)?,
+                finish_reason: row.get(22)?,
+                moe_plan_id: row.get(23)?,
+                moe_cap_reason: row.get(24)?,
+                warnings: warnings_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str(json).ok())
+                    .unwrap_or_default(),
+                draft_artifact_sha256: row.get(26)?,
+                started_at: row.get(27)?,
+                finished_at: row.get(28)?,
+                recorded_at: row.get(29)?,
+                admission_free_ram_bytes: row
+                    .get::<_, Option<i64>>(30)?
+                    .map(|value| value as u64),
+                admission_free_vram_bytes: row
+                    .get::<_, Option<i64>>(31)?
+                    .map(|value| value as u64),
+                load_free_ram_bytes: row
+                    .get::<_, Option<i64>>(32)?
+                    .map(|value| value as u64),
+                load_free_vram_bytes: row
+                    .get::<_, Option<i64>>(33)?
+                    .map(|value| value as u64),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ModelProfile>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, model_id, variant_json, system_prompt,
+                 generation_json, runtime_json, metadata_json,
+                 tool_permissions_json, variant_id
+             FROM profiles ORDER BY name ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], row_to_profile)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<ModelProfile, ModelError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, name, model_id, variant_json, system_prompt,
+                     generation_json, runtime_json, metadata_json,
+                     tool_permissions_json, variant_id
+                 FROM profiles WHERE id = ?1",
+                params![id],
+                row_to_profile,
+            )
+            .optional()?
+            .ok_or_else(|| ModelError::RecordNotFound(format!("profile '{id}' was not found")))
+    }
+
+    pub fn upsert_profile(&self, profile: &ModelProfile) -> Result<(), ModelError> {
+        self.get(profile.model_id)?;
+        let variant_id = self.resolve_profile_variant(profile)?;
+        let variant_json = serde_json::to_string(&profile.variant)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode variant: {error}")))?;
+        let generation_json = serde_json::to_string(&profile.generation)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode generation: {error}")))?;
+        let runtime_json = serde_json::to_string(&profile.runtime)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode runtime: {error}")))?;
+        let metadata_json = serde_json::to_string(&profile.metadata)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode metadata: {error}")))?;
+        let permissions_json = serde_json::to_string(&profile.tool_permissions)
+            .map_err(|error| ModelError::Invalid(format!("cannot encode permissions: {error}")))?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO profiles (id, name, model_id, variant_json, system_prompt,
+                 generation_json, runtime_json, metadata_json, tool_permissions_json,
+                 created_at, variant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+                 model_id = excluded.model_id, variant_json = excluded.variant_json,
+                 system_prompt = excluded.system_prompt,
+                 generation_json = excluded.generation_json,
+                 runtime_json = excluded.runtime_json,
+                 metadata_json = excluded.metadata_json,
+                 tool_permissions_json = excluded.tool_permissions_json,
+                 variant_id = excluded.variant_id",
+            params![
+                profile.id,
+                profile.name,
+                profile.model_id,
+                variant_json,
+                profile.system_prompt,
+                generation_json,
+                runtime_json,
+                metadata_json,
+                permissions_json,
+                now_secs() as i64,
+                variant_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolve_profile_variant(&self, profile: &ModelProfile) -> Result<String, ModelError> {
+        let native_variant_id = format!("variant_{}_native", profile.model_id);
+        let variant_id = match &profile.variant {
+            ModelVariant::Native => {
+                if let Some(id) = &profile.variant_id {
+                    if id != &native_variant_id {
+                        return Err(ModelError::Invalid(format!(
+                            "native profile '{}' must use the native variant",
+                            profile.id
+                        )));
+                    }
+                }
+                native_variant_id
+            }
+            _ => profile.variant_id.clone().ok_or_else(|| {
+                ModelError::Invalid(format!(
+                    "profile '{}' must name a registered variant",
+                    profile.id
+                ))
+            })?,
+        };
+        let variant = self.variant(&variant_id)?;
+        let expected_kind = variant_kind(&profile.variant);
+        if variant.kind != expected_kind {
+            return Err(ModelError::Invalid(format!(
+                "profile '{}' needs a {expected_kind} variant, but '{variant_id}' is {}",
+                profile.id, variant.kind
+            )));
+        }
+        let artifact = variant.artifact.as_ref().ok_or_else(|| {
+            ModelError::Invalid(format!("variant '{variant_id}' has no artifact"))
+        })?;
+        let expected_model = format!("model_{}", profile.model_id);
+        if artifact.logical_model_id.as_deref() != Some(expected_model.as_str()) {
+            return Err(ModelError::Invalid(format!(
+                "variant '{variant_id}' does not belong to model {}",
+                profile.model_id
+            )));
+        }
+        Ok(variant_id)
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<bool, ModelError> {
+        let connection = self.lock()?;
+        Ok(connection.execute("DELETE FROM profiles WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn list_virtual_models(&self) -> Result<Vec<VirtualModel>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, bindings_json FROM virtual_models ORDER BY name ASC, id ASC",
+        )?;
+        let rows = statement.query_map([], row_to_virtual_model)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
+    }
+
+    pub fn get_virtual_model(&self, id: &str) -> Result<VirtualModel, ModelError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT id, name, bindings_json FROM virtual_models WHERE id = ?1",
+                params![id],
+                row_to_virtual_model,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ModelError::RecordNotFound(format!("virtual model '{id}' was not found"))
+            })
+    }
+
+    pub fn upsert_virtual_model(&self, model: &VirtualModel) -> Result<(), ModelError> {
+        let bindings_json = serde_json::to_string(&model.bindings).map_err(|error| {
+            ModelError::Invalid(format!("cannot encode capability bindings: {error}"))
+        })?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO virtual_models (id, name, bindings_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+                 bindings_json = excluded.bindings_json",
+            params![model.id, model.name, bindings_json, now_secs() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_virtual_model(&self, id: &str) -> Result<bool, ModelError> {
+        let connection = self.lock()?;
+        Ok(connection.execute("DELETE FROM virtual_models WHERE id = ?1", params![id])? > 0)
+    }
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, ModelError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+pub fn verify_file_sha256(path: &Path, expected: &str) -> Result<String, ModelError> {
+    let actual = sha256_file(path)?;
+    if !expected.is_empty() && actual != expected {
+        return Err(ModelError::ArtifactMismatch {
+            expected: expected.to_string(),
+            actual,
+            path: path.to_string_lossy().to_string(),
+        });
+    }
+    Ok(actual)
+}
+
+fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS models (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            format TEXT NOT NULL,
+            architecture TEXT,
+            parameter_count INTEGER,
+            quantization TEXT,
+            context_length INTEGER,
+            block_count INTEGER,
+            embedding_length INTEGER,
+            head_count INTEGER,
+            head_count_kv INTEGER,
+            key_length INTEGER,
+            value_length INTEGER,
+            size_bytes INTEGER NOT NULL,
+            license TEXT,
+            imported_at INTEGER NOT NULL,
+            sha256 TEXT NOT NULL DEFAULT '',
+            expert_count INTEGER,
+            expert_used_count INTEGER,
+            moe_layer_count INTEGER,
+            expert_bytes_min INTEGER,
+            expert_bytes_max INTEGER,
+            tokenizer_model_type TEXT,
+            tokenizer_vocab_size INTEGER,
+            tokenizer_hash TEXT,
+            special_tokens_hash TEXT,
+            tokenizer_warnings TEXT
+        );
+        CREATE TABLE IF NOT EXISTS artifacts (
+            id TEXT PRIMARY KEY,
+            logical_model_id TEXT,
+            path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            mtime_ns INTEGER,
+            format TEXT NOT NULL,
+            quant TEXT,
+            imported_at INTEGER NOT NULL,
+            expert_count INTEGER,
+            expert_used_count INTEGER,
+            moe_layer_count INTEGER,
+            expert_bytes_min INTEGER,
+            expert_bytes_max INTEGER,
+            tokenizer_model_type TEXT,
+            tokenizer_vocab_size INTEGER,
+            tokenizer_hash TEXT,
+            special_tokens_hash TEXT,
+            tokenizer_warnings TEXT
+        );
+        CREATE TABLE IF NOT EXISTS variants (
+            id TEXT PRIMARY KEY,
+            artifact_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            refusal_policy TEXT,
+            verified_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS logical_models (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            architecture TEXT,
+            license TEXT
+        );
+        CREATE TABLE IF NOT EXISTS profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            model_id INTEGER NOT NULL,
+            variant_json TEXT NOT NULL,
+            system_prompt TEXT NOT NULL,
+            generation_json TEXT NOT NULL,
+            runtime_json TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            tool_permissions_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            variant_id TEXT
+        );
+        CREATE TABLE IF NOT EXISTS virtual_models (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            bindings_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS inference_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            model_id INTEGER NOT NULL,
+            profile_id TEXT,
+            backend TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            load_time_ms INTEGER,
+            time_to_first_token_ms INTEGER,
+            generation_ms INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            tokens_per_second REAL NOT NULL,
+            finish_reason TEXT NOT NULL,
+            predicted_vram_bytes INTEGER,
+            predicted_ram_bytes INTEGER,
+            plan_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS benchmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            model_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            tokens_per_second REAL NOT NULL,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            vram_peak_bytes INTEGER,
+            config_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS plan_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_signature TEXT NOT NULL,
+            model_id INTEGER,
+            variant_id TEXT,
+            outcome TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running',
+            stage TEXT NOT NULL DEFAULT 'inference',
+            ttft_ms INTEGER,
+            tok_per_s REAL,
+            peak_vram INTEGER,
+            peak_ram INTEGER,
+            peak_vram_mb INTEGER,
+            peak_ram_mb INTEGER,
+            peak_measurement_source TEXT NOT NULL DEFAULT 'none',
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            expected_sha256 TEXT,
+            target_artifact_sha256 TEXT,
+            actual_sha256 TEXT,
+            artifact_id TEXT,
+            error_kind TEXT,
+            cancel_reason TEXT,
+            finish_reason TEXT,
+            moe_plan_id INTEGER,
+            moe_cap_reason TEXT,
+            warnings_json TEXT,
+            draft_artifact_sha256 TEXT,
+            started_at INTEGER NOT NULL DEFAULT 0,
+            finished_at INTEGER,
+            recorded_at INTEGER NOT NULL,
+            admission_free_ram_bytes INTEGER,
+            admission_free_vram_bytes INTEGER,
+            load_free_ram_bytes INTEGER,
+            load_free_vram_bytes INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS moe_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            model_id INTEGER NOT NULL,
+            variant_id TEXT,
+            artifact_id TEXT NOT NULL,
+            backend TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            approved_vram_bytes INTEGER NOT NULL,
+            budget_vram_bytes INTEGER NOT NULL,
+            budget_ram_bytes INTEGER NOT NULL,
+            cap TEXT NOT NULL,
+            sent_to_backend INTEGER NOT NULL,
+            enforcement TEXT NOT NULL DEFAULT 'none',
+            ledger_expert_cache_bytes INTEGER NOT NULL DEFAULT 0,
+            reasons_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS restore_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            old_artifact_id TEXT NOT NULL,
+            model_id INTEGER,
+            variant_id TEXT,
+            expected_sha256 TEXT NOT NULL,
+            actual_sha256 TEXT,
+            ledger_state TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS artifact_verification (
+            path TEXT PRIMARY KEY,
+            size_bytes INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            verified_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS models_path ON models(path);
+        CREATE INDEX IF NOT EXISTS artifacts_sha256 ON artifacts(sha256);
+        CREATE INDEX IF NOT EXISTS plan_outcomes_model ON plan_outcomes(model_id);
+        ",
+    )?;
+    ensure_column(
+        connection,
+        "models",
+        "tokenizer_model_type",
+        "TEXT",
+    )?;
+    ensure_column(connection, "models", "tokenizer_vocab_size", "INTEGER")?;
+    ensure_column(connection, "models", "tokenizer_hash", "TEXT")?;
+    ensure_column(connection, "models", "special_tokens_hash", "TEXT")?;
+    ensure_column(connection, "models", "tokenizer_warnings", "TEXT")?;
+    ensure_column(
+        connection,
+        "artifacts",
+        "tokenizer_model_type",
+        "TEXT",
+    )?;
+    ensure_column(connection, "artifacts", "tokenizer_vocab_size", "INTEGER")?;
+    ensure_column(connection, "artifacts", "tokenizer_hash", "TEXT")?;
+    ensure_column(connection, "artifacts", "special_tokens_hash", "TEXT")?;
+    ensure_column(connection, "artifacts", "tokenizer_warnings", "TEXT")?;
+    ensure_column(connection, "plan_outcomes", "target_artifact_sha256", "TEXT")?;
+    ensure_column(
+        connection,
+        "plan_outcomes",
+        "admission_free_ram_bytes",
+        "INTEGER",
+    )?;
+    ensure_column(
+        connection,
+        "plan_outcomes",
+        "admission_free_vram_bytes",
+        "INTEGER",
+    )?;
+    ensure_column(connection, "plan_outcomes", "load_free_ram_bytes", "INTEGER")?;
+    ensure_column(
+        connection,
+        "plan_outcomes",
+        "load_free_vram_bytes",
+        "INTEGER",
+    )?;
+    ensure_column(connection, "profiles", "variant_id", "TEXT")?;
+    Ok(())
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<(), ModelError> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column);
+    drop(statement);
+    if !exists {
+        connection.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
+    let tokenizer_warnings = parse_warnings(row.get::<_, Option<String>>(27)?.as_deref());
+    Ok(ModelRecord {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        format: format_from_str(&row.get::<_, String>(3)?),
+        architecture: row.get(4)?,
+        parameter_count: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+        quantization: row.get(6)?,
+        context_length: row.get::<_, Option<i64>>(7)?.map(|value| value as u32),
+        block_count: row.get::<_, Option<i64>>(8)?.map(|value| value as u32),
+        embedding_length: row.get::<_, Option<i64>>(9)?.map(|value| value as u32),
+        head_count: row.get::<_, Option<i64>>(10)?.map(|value| value as u32),
+        head_count_kv: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+        key_length: row.get::<_, Option<i64>>(12)?.map(|value| value as u32),
+        value_length: row.get::<_, Option<i64>>(13)?.map(|value| value as u32),
+        size_bytes: row.get::<_, i64>(14)? as u64,
+        license: row.get(15)?,
+        imported_at: row.get::<_, i64>(16)? as u64,
+        sha256: row.get(17)?,
+        expert_count: row.get::<_, Option<i64>>(18)?.map(|value| value as u32),
+        expert_used_count: row.get::<_, Option<i64>>(19)?.map(|value| value as u32),
+        moe_layer_count: row.get::<_, Option<i64>>(20)?.map(|value| value as u32),
+        expert_bytes_min: row.get::<_, Option<i64>>(21)?.map(|value| value as u64),
+        expert_bytes_max: row.get::<_, Option<i64>>(22)?.map(|value| value as u64),
+        tokenizer: tokenizer_from_row(
+            row.get(23)?,
+            row.get(24)?,
+            row.get(25)?,
+            row.get(26)?,
+        ),
+        tokenizer_warnings,
+    })
+}
+
+fn row_to_artifact(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
+    Ok(ArtifactRecord {
+        id: row.get(0)?,
+        logical_model_id: row.get(1)?,
+        path: row.get(2)?,
+        sha256: row.get(3)?,
+        size_bytes: row.get::<_, i64>(4)? as u64,
+        mtime_ns: row.get(5)?,
+        format: format_from_str(&row.get::<_, String>(6)?),
+        quant: row.get(7)?,
+        imported_at: row.get::<_, i64>(8)? as u64,
+        expert_count: row.get::<_, Option<i64>>(9)?.map(|value| value as u32),
+        expert_used_count: row.get::<_, Option<i64>>(10)?.map(|value| value as u32),
+        moe_layer_count: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+        expert_bytes_min: row.get::<_, Option<i64>>(12)?.map(|value| value as u64),
+        expert_bytes_max: row.get::<_, Option<i64>>(13)?.map(|value| value as u64),
+        tokenizer: tokenizer_from_row(
+            row.get(14)?,
+            row.get(15)?,
+            row.get(16)?,
+            row.get(17)?,
+        ),
+        tokenizer_warnings: parse_warnings(row.get::<_, Option<String>>(18)?.as_deref()),
+    })
+}
+
+fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<ModelProfile> {
+    let variant_json: String = row.get(3)?;
+    let generation_json: String = row.get(5)?;
+    let runtime_json: String = row.get(6)?;
+    let metadata_json: String = row.get(7)?;
+    let permissions_json: String = row.get(8)?;
+    Ok(ModelProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        model_id: row.get(2)?,
+        variant_id: row.get(9)?,
+        variant: decode_json(&variant_json, "variant")?,
+        system_prompt: row.get(4)?,
+        generation: decode_json(&generation_json, "generation")?,
+        runtime: decode_json(&runtime_json, "runtime")?,
+        metadata: decode_json(&metadata_json, "metadata")?,
+        tool_permissions: decode_json(&permissions_json, "tool permissions")?,
+    })
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    value: &str,
+    field: &str,
+) -> rusqlite::Result<T> {
+    serde_json::from_str(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid {field} JSON: {error}"),
+            )),
+        )
+    })
+}
+
+fn row_to_virtual_model(row: &Row<'_>) -> rusqlite::Result<VirtualModel> {
+    let bindings_json: String = row.get(2)?;
+    let bindings = serde_json::from_str(&bindings_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid capability bindings JSON: {error}"),
+            )),
+        )
+    })?;
+    Ok(VirtualModel {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        bindings,
+    })
+}
+
+fn get_artifact(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<ArtifactRecord>, ModelError> {
+    connection
+        .query_row(
+            "SELECT id, logical_model_id, path, sha256, size_bytes, mtime_ns,
+                 format, quant, imported_at, expert_count, expert_used_count,
+                 moe_layer_count, expert_bytes_min, expert_bytes_max,
+                 tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
+                 special_tokens_hash, tokenizer_warnings
+             FROM artifacts WHERE id = ?1",
+            params![id],
+            row_to_artifact,
+        )
+        .optional()
+        .map_err(ModelError::from)
+}
+
+fn get_variant(connection: &Connection, id: &str) -> Result<Option<VariantRecord>, ModelError> {
+    let row = connection
+        .query_row(
+            "SELECT id, artifact_id, kind, refusal_policy, verified_at
+             FROM variants WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, artifact_id, kind, refusal_policy, verified_at)) = row else {
+        return Ok(None);
+    };
+    let artifact = get_artifact(connection, &artifact_id)?;
+    Ok(Some(VariantRecord {
+        id,
+        artifact_id,
+        kind,
+        refusal_policy,
+        verified_at,
+        artifact,
+    }))
+}
+
+fn insert_artifact(connection: &Connection, artifact: &ArtifactRecord) -> Result<(), ModelError> {
+    let warnings = serde_json::to_string(&artifact.tokenizer_warnings).unwrap_or_else(|_| "[]".into());
+    connection.execute(
+        "INSERT INTO artifacts (id, logical_model_id, path, sha256, size_bytes,
+             mtime_ns, format, quant, imported_at, expert_count, expert_used_count,
+             moe_layer_count, expert_bytes_min, expert_bytes_max,
+             tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
+             special_tokens_hash, tokenizer_warnings)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+             ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT(id) DO NOTHING",
+        params![
+            artifact.id,
+            artifact.logical_model_id,
+            artifact.path,
+            artifact.sha256,
+            i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact.mtime_ns,
+            format_to_str(artifact.format),
+            artifact.quant,
+            artifact.imported_at as i64,
+            opt_i64_u32(artifact.expert_count),
+            opt_i64_u32(artifact.expert_used_count),
+            opt_i64_u32(artifact.moe_layer_count),
+            opt_i64(artifact.expert_bytes_min),
+            opt_i64(artifact.expert_bytes_max),
+            artifact.tokenizer.as_ref().map(|value| value.model_type.clone()),
+            artifact.tokenizer.as_ref().map(|value| value.vocab_size as i64),
+            artifact
+                .tokenizer
+                .as_ref()
+                .map(|value| value.tokenizer_hash.clone()),
+            artifact
+                .tokenizer
+                .as_ref()
+                .and_then(|value| value.special_tokens_hash.clone()),
+            warnings
+        ],
+    )?;
+    Ok(())
+}
+
+fn cache_verification(
+    connection: &Connection,
+    path: &str,
+    size_bytes: u64,
+    mtime_ns: Option<i64>,
+    sha256: &str,
+) -> Result<(), ModelError> {
+    connection.execute(
+        "INSERT INTO artifact_verification (path, size_bytes, mtime_ns, sha256, verified_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET size_bytes = excluded.size_bytes,
+             mtime_ns = excluded.mtime_ns, sha256 = excluded.sha256,
+             verified_at = excluded.verified_at",
+        params![
+            path,
+            i64::try_from(size_bytes).unwrap_or(i64::MAX),
+            mtime_ns.unwrap_or(0),
+            sha256,
+            now_secs() as i64
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_one(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    outcome_id: i64,
+) -> Result<(), ModelError> {
+    if connection.execute(sql, params)? == 0 {
+        return Err(ModelError::RecordNotFound(format!(
+            "plan outcome {outcome_id} was not found"
+        )));
+    }
+    Ok(())
+}
+
+fn tokenizer_from_row(
+    model_type: Option<String>,
+    vocab_size: Option<i64>,
+    tokenizer_hash: Option<String>,
+    special_tokens_hash: Option<String>,
+) -> Option<TokenizerIdentity> {
+    Some(TokenizerIdentity {
+        model_type: model_type?,
+        vocab_size: u32::try_from(vocab_size?).ok()?,
+        tokenizer_hash: tokenizer_hash?,
+        special_tokens_hash,
+    })
+}
+
+fn parse_warnings(value: Option<&str>) -> Vec<TokenizerWarning> {
+    value
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
+}
+
+fn format_from_str(value: &str) -> ModelFormat {
+    match value {
+        "safetensors" => ModelFormat::SafeTensors,
+        _ => ModelFormat::Gguf,
+    }
+}
+
+fn format_to_str(format: ModelFormat) -> &'static str {
+    match format {
+        ModelFormat::Gguf => "gguf",
+        ModelFormat::SafeTensors => "safetensors",
+    }
+}
+
+fn artifact_key(id: &str) -> String {
+    if id.starts_with("sha256:") {
+        id.to_string()
+    } else {
+        format!("sha256:{id}")
+    }
+}
+
+fn variant_kind(variant: &ModelVariant) -> String {
+    match variant {
+        ModelVariant::Native => "native".into(),
+        ModelVariant::Abliterated => "abliterated".into(),
+        ModelVariant::Custom { label } => format!("custom:{label}"),
+    }
+}
+
+fn variant_refusal_policy(variant: &ModelVariant) -> Option<String> {
+    match variant {
+        ModelVariant::Native => None,
+        ModelVariant::Abliterated => Some("abliterated".into()),
+        ModelVariant::Custom { label } => Some(label.clone()),
+    }
+}
+
+fn variant_id_for(model_id: i64, variant: &ModelVariant) -> String {
+    match variant {
+        ModelVariant::Native => format!("variant_{model_id}_native"),
+        ModelVariant::Abliterated => format!("variant_{model_id}_abliterated"),
+        ModelVariant::Custom { label } => {
+            let slug: String = label
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let slug = slug.trim_matches('_');
+            if slug.is_empty() {
+                format!("variant_{model_id}_custom")
+            } else {
+                format!("variant_{model_id}_custom_{slug}")
+            }
+        }
+    }
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = absolute.to_string_lossy();
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    absolute
+}
+
+fn mtime_ns(metadata: &std::fs::Metadata) -> Option<i64> {
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(duration.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn opt_i64(value: Option<u64>) -> Option<i64> {
+    value.map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn opt_i64_u32(value: Option<u32>) -> Option<i64> {
+    value.map(i64::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    fn test_directory() -> PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn unique_path(prefix: &str, extension: &str) -> PathBuf {
+        let sequence = NEXT_DB.fetch_add(1, Ordering::SeqCst);
+        test_directory().join(format!(
+            "{prefix}-{}-{sequence}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    fn open_store() -> (ModelStore, PathBuf) {
+        let path = unique_path("newton-store-profile", "db");
+        let store = ModelStore::open(&path).unwrap();
+        (store, path)
+    }
+
+    fn import_profile_model(store: &ModelStore, name: &str) -> (ModelRecord, PathBuf) {
+        let path = unique_path("newton-store-profile-model", "gguf");
+        write_gguf(&path, name, 4096, 16, 2048, 16);
+        let model = store.import_gguf(&path).unwrap();
+        (model, path)
+    }
+
+    fn add_profile_variant(
+        store: &ModelStore,
+        model_id: i64,
+        name: &str,
+    ) -> (VariantRecord, PathBuf) {
+        let path = unique_path("newton-store-profile-variant", "gguf");
+        write_gguf(&path, name, 4096, 16, 2048, 16);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"variant bytes").unwrap();
+        drop(file);
+        let variant = store
+            .register_variant(model_id, &path, &ModelVariant::Abliterated)
+            .unwrap();
+        (variant, path)
+    }
+
+    fn clear_profile_variant(store: &ModelStore, id: &str) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE profiles SET variant_id = NULL WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    fn sample_profile(
+        id: &str,
+        name: &str,
+        variant_id: Option<&str>,
+        variant: ModelVariant,
+    ) -> ModelProfile {
+        ModelProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            model_id: 7,
+            variant_id: variant_id.map(str::to_string),
+            variant,
+            system_prompt: "Answer in one sentence.".to_string(),
+            generation: Default::default(),
+            runtime: Default::default(),
+            metadata: Default::default(),
+            tool_permissions: vec!["read".to_string()],
+        }
+    }
+
+    fn push_text(buffer: &mut Vec<u8>, key: &str, value: &str) {
+        buffer.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buffer.extend_from_slice(key.as_bytes());
+        buffer.extend_from_slice(&8u32.to_le_bytes());
+        buffer.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        buffer.extend_from_slice(value.as_bytes());
+    }
+
+    fn push_u32(buffer: &mut Vec<u8>, key: &str, value: u32) {
+        buffer.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buffer.extend_from_slice(key.as_bytes());
+        buffer.extend_from_slice(&4u32.to_le_bytes());
+        buffer.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_gguf(
+        path: &Path,
+        name: &str,
+        context_length: u32,
+        block_count: u32,
+        embedding_length: u32,
+        head_count: u32,
+    ) {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"GGUF");
+        buffer.extend_from_slice(&3u32.to_le_bytes());
+        buffer.extend_from_slice(&0u64.to_le_bytes());
+        buffer.extend_from_slice(&6u64.to_le_bytes());
+        push_text(&mut buffer, "general.architecture", "llama");
+        push_text(&mut buffer, "general.name", name);
+        push_u32(&mut buffer, "llama.context_length", context_length);
+        push_u32(&mut buffer, "llama.block_count", block_count);
+        push_u32(&mut buffer, "llama.embedding_length", embedding_length);
+        push_u32(&mut buffer, "llama.attention.head_count", head_count);
+        std::fs::write(path, buffer).unwrap();
+    }
+
+    fn cleanup(store: ModelStore, path: &Path) {
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    struct ReregisterFixture {
+        store: ModelStore,
+        db_path: PathBuf,
+        old_path: PathBuf,
+        new_path: PathBuf,
+        variant_path: PathBuf,
+        model_id: i64,
+        old_sha: String,
+        native_variant_id: String,
+        abliterated: VariantRecord,
+        abliterated_sha: String,
+    }
+
+    impl ReregisterFixture {
+        fn new() -> Self {
+            let old_path = unique_path("newton-store-reregister-old", "gguf");
+            let new_path = unique_path("newton-store-reregister-new", "gguf");
+            let variant_path = unique_path("newton-store-reregister-variant", "gguf");
+            write_gguf(&old_path, "Old Model", 8192, 32, 4096, 32);
+            write_gguf(&new_path, "New Model", 4096, 16, 2048, 16);
+            std::fs::copy(&old_path, &variant_path).unwrap();
+            let mut variant_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&variant_path)
+                .unwrap();
+            variant_file.write_all(b"variant bytes").unwrap();
+            drop(variant_file);
+
+            let (store, db_path) = open_store();
+            let model = store.import_gguf(&old_path).unwrap();
+            let abliterated = store
+                .register_variant(model.id, &variant_path, &ModelVariant::Abliterated)
+                .unwrap();
+            let native_variant_id = format!("variant_{}_native", model.id);
+
+            let mut native = sample_profile(
+                "profile-native",
+                "Native",
+                Some(&native_variant_id),
+                ModelVariant::Native,
+            );
+            native.model_id = model.id;
+            store.upsert_profile(&native).unwrap();
+
+            let mut native_null = sample_profile(
+                "profile-native-null",
+                "Native Null",
+                None,
+                ModelVariant::Native,
+            );
+            native_null.model_id = model.id;
+            store.upsert_profile(&native_null).unwrap();
+            clear_profile_variant(&store, "profile-native-null");
+
+            let mut abliterated_profile = sample_profile(
+                "profile-abliterated",
+                "Abliterated",
+                Some(&abliterated.id),
+                ModelVariant::Abliterated,
+            );
+            abliterated_profile.model_id = model.id;
+            store.upsert_profile(&abliterated_profile).unwrap();
+
+            let mut abliterated_null = sample_profile(
+                "profile-abliterated-null",
+                "Abliterated Null",
+                Some(&abliterated.id),
+                ModelVariant::Abliterated,
+            );
+            abliterated_null.model_id = model.id;
+            store.upsert_profile(&abliterated_null).unwrap();
+            clear_profile_variant(&store, "profile-abliterated-null");
+
+            Self {
+                store,
+                db_path,
+                old_path,
+                new_path,
+                variant_path,
+                model_id: model.id,
+                old_sha: model.sha256.clone(),
+                native_variant_id,
+                abliterated_sha: abliterated
+                    .artifact
+                    .as_ref()
+                    .expect("the abliterated variant must have an artifact")
+                    .sha256
+                    .clone(),
+                abliterated,
+            }
+        }
+
+        fn cleanup(self) {
+            let Self {
+                store,
+                db_path,
+                old_path,
+                new_path,
+                variant_path,
+                ..
+            } = self;
+            cleanup(store, &db_path);
+            for path in [old_path, new_path, variant_path] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    #[test]
+    fn import_deduplicates_identical_bytes() {
+        let (store, db_path) = open_store();
+        let first_path = unique_path("newton-store-import-first", "gguf");
+        let second_path = unique_path("newton-store-import-second", "gguf");
+        write_gguf(&first_path, "Same Model", 4096, 16, 2048, 16);
+        std::fs::copy(&first_path, &second_path).unwrap();
+
+        let first = store.import_gguf(&first_path).unwrap();
+        let second = store.import_gguf(&second_path).unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.path, second.path);
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(first_path);
+        let _ = std::fs::remove_file(second_path);
+    }
+
+    #[test]
+    fn import_rejects_a_known_path_with_changed_bytes() {
+        let (store, db_path) = open_store();
+        let model_path = unique_path("newton-store-import", "gguf");
+        write_gguf(&model_path, "Import Model", 4096, 16, 2048, 16);
+        let imported = store.import_gguf(&model_path).unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&model_path)
+            .unwrap();
+        file.write_all(b"changed bytes").unwrap();
+        drop(file);
+
+        let actual = sha256_file(&model_path).unwrap();
+        let error = store.import_gguf(&model_path).unwrap_err();
+        match error {
+            ModelError::ArtifactMismatch {
+                expected,
+                actual: found,
+                ..
+            } => {
+                assert_eq!(expected, imported.sha256);
+                assert_eq!(found, actual);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(model_path);
+    }
+
+    #[test]
+    fn profile_upsert_binds_native_profiles_to_native_variant() {
+        let (store, db_path) = open_store();
+        let (model, model_path) = import_profile_model(&store, "Profile Model");
+        let native_variant_id = format!("variant_{}_native", model.id);
+        let mut profile =
+            sample_profile("profile-native", "Native", None, ModelVariant::Native);
+        profile.model_id = model.id;
+
+        store.upsert_profile(&profile).unwrap();
+        let stored = store.get_profile("profile-native").unwrap();
+        assert_eq!(
+            stored.variant_id.as_deref(),
+            Some(native_variant_id.as_str())
+        );
+        assert_eq!(stored.variant, ModelVariant::Native);
+
+        profile.name = "Updated Native".to_string();
+        profile.variant_id = None;
+        store.upsert_profile(&profile).unwrap();
+        let updated = store.get_profile("profile-native").unwrap();
+        assert_eq!(updated.name, "Updated Native");
+        assert_eq!(
+            updated.variant_id.as_deref(),
+            Some(native_variant_id.as_str())
+        );
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(model_path);
+    }
+
+    #[test]
+    fn profile_upsert_rejects_non_native_profiles_without_a_variant() {
+        let (store, db_path) = open_store();
+        let (model, model_path) = import_profile_model(&store, "Reject Model");
+        let mut profile = sample_profile(
+            "profile-abliterated",
+            "Abliterated",
+            None,
+            ModelVariant::Abliterated,
+        );
+        profile.model_id = model.id;
+
+        assert!(matches!(
+            store.upsert_profile(&profile),
+            Err(ModelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.get_profile("profile-abliterated"),
+            Err(ModelError::RecordNotFound(_))
+        ));
+        assert!(store.list_profiles().unwrap().is_empty());
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(model_path);
+    }
+
+    #[test]
+    fn profile_upsert_accepts_a_registered_variant_of_the_model() {
+        let (store, db_path) = open_store();
+        let (model, model_path) = import_profile_model(&store, "Variant Model");
+        let (variant, variant_path) =
+            add_profile_variant(&store, model.id, "Variant Model Abliterated");
+        let mut profile = sample_profile(
+            "profile-abliterated",
+            "Abliterated",
+            Some(&variant.id),
+            ModelVariant::Abliterated,
+        );
+        profile.model_id = model.id;
+
+        store.upsert_profile(&profile).unwrap();
+        let stored = store.get_profile("profile-abliterated").unwrap();
+        assert_eq!(stored.variant_id.as_deref(), Some(variant.id.as_str()));
+        assert_eq!(stored.variant, ModelVariant::Abliterated);
+
+        let native_variant_id = format!("variant_{}_native", model.id);
+        let mut wrong_kind = sample_profile(
+            "profile-wrong-kind",
+            "Wrong Kind",
+            Some(&native_variant_id),
+            ModelVariant::Abliterated,
+        );
+        wrong_kind.model_id = model.id;
+        assert!(matches!(
+            store.upsert_profile(&wrong_kind),
+            Err(ModelError::Invalid(_))
+        ));
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(model_path);
+        let _ = std::fs::remove_file(variant_path);
+    }
+
+    #[test]
+    fn profile_upsert_rejects_a_variant_from_another_model() {
+        let (store, db_path) = open_store();
+        let (first, first_path) = import_profile_model(&store, "First Model");
+        let (second, second_path) = import_profile_model(&store, "Second Model");
+        let (variant, variant_path) =
+            add_profile_variant(&store, second.id, "Second Model Abliterated");
+        let mut profile = sample_profile(
+            "profile-foreign",
+            "Foreign",
+            Some(&variant.id),
+            ModelVariant::Abliterated,
+        );
+        profile.model_id = first.id;
+
+        assert!(matches!(
+            store.upsert_profile(&profile),
+            Err(ModelError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.get_profile("profile-foreign"),
+            Err(ModelError::RecordNotFound(_))
+        ));
+
+        cleanup(store, &db_path);
+        for path in [first_path, second_path, variant_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn profile_list_is_sorted_and_delete_removes_one_row() {
+        let (store, db_path) = open_store();
+        let (model, model_path) = import_profile_model(&store, "List Model");
+        let native_variant_id = format!("variant_{}_native", model.id);
+        let (variant, variant_path) =
+            add_profile_variant(&store, model.id, "List Model Abliterated");
+        let mut alpha = sample_profile(
+            "profile-alpha",
+            "Alpha",
+            Some(&native_variant_id),
+            ModelVariant::Native,
+        );
+        alpha.model_id = model.id;
+        let mut zeta = sample_profile(
+            "profile-zeta",
+            "Zeta",
+            Some(&variant.id),
+            ModelVariant::Abliterated,
+        );
+        zeta.model_id = model.id;
+
+        store.upsert_profile(&zeta).unwrap();
+        store.upsert_profile(&alpha).unwrap();
+
+        let listed = store.list_profiles().unwrap();
+        assert_eq!(
+            listed.iter().map(|profile| profile.name.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Zeta"]
+        );
+        assert_eq!(
+            listed[0].variant_id.as_deref(),
+            Some(native_variant_id.as_str())
+        );
+        assert_eq!(listed[1].variant_id.as_deref(), Some(variant.id.as_str()));
+
+        assert!(store.delete_profile("profile-alpha").unwrap());
+        assert!(!store.delete_profile("profile-alpha").unwrap());
+        assert!(matches!(
+            store.get_profile("profile-alpha"),
+            Err(ModelError::RecordNotFound(_))
+        ));
+
+        let remaining = store.list_profiles().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "profile-zeta");
+        assert_eq!(remaining[0].variant_id.as_deref(), Some(variant.id.as_str()));
+
+        cleanup(store, &db_path);
+        let _ = std::fs::remove_file(model_path);
+        let _ = std::fs::remove_file(variant_path);
+    }
+
+    #[test]
+    fn reregister_updates_metadata_and_migrates_only_native_profiles() {
+        let fixture = ReregisterFixture::new();
+        let new_sha = sha256_file(&fixture.new_path).unwrap();
+        let new_size = std::fs::metadata(&fixture.new_path).unwrap().len();
+        let new_name = fixture
+            .new_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let outcome = fixture
+            .store
+            .reregister_artifact(fixture.model_id, Some(&fixture.new_path), true)
+            .unwrap();
+
+        assert_eq!(outcome.profiles_migrated, 2);
+        assert_eq!(outcome.model.id, fixture.model_id);
+        assert_eq!(outcome.model.name, "New Model");
+        assert_eq!(outcome.model.context_length, Some(4096));
+        assert_eq!(outcome.model.block_count, Some(16));
+        assert_eq!(outcome.model.embedding_length, Some(2048));
+        assert_eq!(outcome.model.head_count, Some(16));
+        assert_eq!(outcome.model.sha256, new_sha);
+        assert_eq!(outcome.model.size_bytes, new_size);
+        assert!(outcome.model.path.ends_with(&new_name));
+        assert_eq!(outcome.artifact.sha256, new_sha);
+        assert_eq!(outcome.variant.id, fixture.native_variant_id);
+        assert_eq!(
+            outcome.variant.artifact.as_ref().unwrap().sha256,
+            new_sha
+        );
+
+        let native = fixture.store.get_profile("profile-native").unwrap();
+        assert_eq!(native.variant_id.as_deref(), Some(fixture.native_variant_id.as_str()));
+        assert_eq!(native.variant, ModelVariant::Native);
+        let native_null = fixture.store.get_profile("profile-native-null").unwrap();
+        assert_eq!(
+            native_null.variant_id.as_deref(),
+            Some(fixture.native_variant_id.as_str())
+        );
+        assert_eq!(native_null.variant, ModelVariant::Native);
+        let abliterated = fixture.store.get_profile("profile-abliterated").unwrap();
+        assert_eq!(
+            abliterated.variant_id.as_deref(),
+            Some(fixture.abliterated.id.as_str())
+        );
+        let abliterated_null = fixture.store.get_profile("profile-abliterated-null").unwrap();
+        assert_eq!(abliterated_null.variant_id, None);
+        assert_eq!(abliterated_null.variant, ModelVariant::Abliterated);
+        assert_eq!(
+            fixture
+                .store
+                .variant(&fixture.abliterated.id)
+                .unwrap()
+                .artifact
+                .unwrap()
+                .sha256,
+            fixture.abliterated_sha
+        );
+        assert!(fixture
+            .store
+            .artifact(&format!("sha256:{}", fixture.old_sha))
+            .is_ok());
+
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn reregister_without_migration_blocks_only_native_profiles() {
+        let fixture = ReregisterFixture::new();
+
+        let error = fixture
+            .store
+            .reregister_artifact(fixture.model_id, Some(&fixture.new_path), false)
+            .unwrap_err();
+        match error {
+            ModelError::ArtifactInUse {
+                model_id,
+                profile_count,
+            } => {
+                assert_eq!(model_id, fixture.model_id);
+                assert_eq!(profile_count, 2);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            fixture.store.get(fixture.model_id).unwrap().sha256,
+            fixture.old_sha
+        );
+
+        fixture.store.delete_profile("profile-native").unwrap();
+        fixture.store.delete_profile("profile-native-null").unwrap();
+        let outcome = fixture
+            .store
+            .reregister_artifact(fixture.model_id, Some(&fixture.new_path), false)
+            .unwrap();
+        assert_eq!(outcome.profiles_migrated, 0);
+        assert_eq!(
+            fixture.store.get_profile("profile-abliterated").unwrap().variant_id.as_deref(),
+            Some(fixture.abliterated.id.as_str())
+        );
+        assert_eq!(
+            fixture
+                .store
+                .get_profile("profile-abliterated-null")
+                .unwrap()
+                .variant_id,
+            None
+        );
+        assert_eq!(
+            fixture
+                .store
+                .variant(&fixture.abliterated.id)
+                .unwrap()
+                .artifact
+                .unwrap()
+                .sha256,
+            fixture.abliterated_sha
+        );
+
+        fixture.cleanup();
+    }
+}

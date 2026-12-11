@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Newton</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      background: #0d1117;
+      color: #e6edf3;
+      font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+    }
+    .box { text-align: center; }
+    .mark {
+      display: grid;
+      place-items: center;
+      width: 54px;
+      height: 54px;
+      margin: 0 auto 14px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #1f6feb, #3fb950);
+      font-size: 24px;
+      font-weight: 700;
+    }
+    p { margin: 6px 0 0; color: #8b949e; }
+    button {
+      margin-top: 14px;
+      padding: 7px 16px;
+      border: 1px solid #2a313c;
+      border-radius: 8px;
+      background: #21262d;
+      color: #e6edf3;
+      font: inherit;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="mark">N</div>
+    <strong id="status">Starting the Newton engine…</strong>
+    <p id="detail">The window opens when the local API answers.</p>
+  </div>
+  <script>
+    const ENGINE = "http://127.0.0.1:8422";
+    async function check() {
+      try {
+        const response = await window.__TAURI__.http.fetch(ENGINE + "/health");
+        if (response.ok) {
+          location.replace(ENGINE + "/");
+          return;
+        }
+        document.getElementById("detail").textContent =
+          "The engine answered HTTP " + response.status + ". Waiting…";
+      } catch (error) {
+        document.getElementById("detail").textContent =
+          "Waiting for newtond on 127.0.0.1:8422…";
+      }
+      setTimeout(check, 1200);
+    }
+    check();
+  </script>
+</body>
+</html>

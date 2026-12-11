@@ -1,0 +1,20 @@
+[package]
+name = "newton-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "newtond"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+newton-api.workspace = true
+newton-backends.workspace = true
+newton-core.workspace = true
+newton-hardware.workspace = true
+newton-models.workspace = true
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

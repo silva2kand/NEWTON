@@ -1,0 +1,11 @@
+[package]
+name = "newton-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+newton-core.workspace = true
+sysinfo = "0.30"
+tokio = { version = "1", features = ["process", "time"] }
+tracing = "0.1"

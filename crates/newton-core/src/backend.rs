@@ -1,0 +1,238 @@
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::capabilities::{BackendCapabilities, ModelFormat};
+use crate::error::{BackendError, Result};
+use crate::hardware::HardwareInfo;
+use crate::registry::RuntimeResourceDelta;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheType {
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelLoadConfig {
+    pub model_path: String,
+    /// Optional expected SHA-256. A backend that supports verification must
+    /// check it before it loads the file.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    pub format: ModelFormat,
+    /// 0 = CPU only, `None` = let the backend choose.
+    pub gpu_layers: Option<u32>,
+    pub context_length: Option<u32>,
+    pub threads: Option<u32>,
+    pub kv_cache_type: Option<KvCacheType>,
+    /// Backend-specific flags. Capability negotiation still applies.
+    #[serde(default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+    /// Cancels a load that has not finished. A backend that spawns a process
+    /// must stop that process tree before it returns. It is not serialized.
+    #[serde(skip)]
+    pub cancel: Option<CancellationToken>,
+}
+
+impl Default for ModelLoadConfig {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            expected_sha256: None,
+            format: ModelFormat::Gguf,
+            gpu_layers: None,
+            context_length: None,
+            threads: None,
+            kv_cache_type: None,
+            extra: BTreeMap::new(),
+            cancel: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelHandle {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerationRequest {
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    #[serde(default)]
+    pub stop: Vec<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GenerationEvent {
+    Started {
+        request_id: String,
+    },
+    Token {
+        request_id: String,
+        text: String,
+        index: u32,
+    },
+    Finished {
+        request_id: String,
+        finish_reason: FinishReason,
+        /// `None` means the backend did not report a count. Zero is a valid
+        /// count only for an empty prompt.
+        prompt_tokens: Option<u32>,
+        completion_tokens: u32,
+    },
+    Error {
+        request_id: String,
+        error: BackendError,
+    },
+}
+
+impl GenerationEvent {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Started { request_id }
+            | Self::Token { request_id, .. }
+            | Self::Finished { request_id, .. }
+            | Self::Error { request_id, .. } => request_id,
+        }
+    }
+}
+
+/// A live token stream. Dropping the stream cancels the generation.
+#[derive(Debug)]
+pub struct GenerationStream {
+    request_id: String,
+    receiver: mpsc::Receiver<GenerationEvent>,
+    cancel: CancellationToken,
+}
+
+impl GenerationStream {
+    pub fn new(
+        request_id: String,
+        receiver: mpsc::Receiver<GenerationEvent>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            request_id,
+            receiver,
+            cancel,
+        }
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub async fn recv(&mut self) -> Option<GenerationEvent> {
+        self.receiver.recv().await
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for GenerationStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackendMetrics {
+    pub models_loaded: u64,
+    pub requests_total: u64,
+    pub tokens_total: u64,
+    pub last_tokens_per_sec: Option<f64>,
+    pub vram_used_bytes: Option<u64>,
+}
+
+/// The replaceable inference backend contract.
+///
+/// Implementations must be safe to call from several tasks. `generate` returns
+/// before the first token; the caller reads tokens from [`GenerationStream`].
+#[async_trait]
+pub trait InferenceBackend: Send + Sync {
+    fn name(&self) -> &str;
+    fn capabilities(&self) -> BackendCapabilities;
+    fn metrics(&self) -> BackendMetrics;
+
+    async fn detect_hardware(&self) -> Result<HardwareInfo>;
+    async fn load_model(&self, config: ModelLoadConfig) -> Result<ModelHandle>;
+
+    /// Load the draft artifact for speculative decoding. The default rejects
+    /// it: a backend that does not declare `speculative_decoding` is never
+    /// asked, and a backend that does must override this.
+    async fn load_draft_model(&self, _config: ModelLoadConfig) -> Result<ModelHandle> {
+        Err(BackendError::new(
+            "speculative_unsupported",
+            "the backend cannot load a draft model",
+        ))
+    }
+
+    async fn generate(
+        &self,
+        handle: &ModelHandle,
+        request: GenerationRequest,
+        cancel: CancellationToken,
+    ) -> Result<GenerationStream>;
+    async fn unload_model(&self, handle: ModelHandle) -> Result<()>;
+
+    /// Stop the backend process tree after a cancellation timeout. Newton
+    /// reports `off` only when `process_alive` is false afterwards. A backend
+    /// with no child process keeps the default no-op.
+    async fn force_stop(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// True while a backend process that owns model memory is still alive.
+    fn process_alive(&self) -> bool {
+        false
+    }
+
+    /// Optional measured delta from the last run. A backend that cannot measure
+    /// returns `None`; Newton must not invent the values.
+    fn take_resource_delta(&self) -> Option<RuntimeResourceDelta> {
+        None
+    }
+
+    /// The SHA-256 the backend verified for the loaded artifact, if it can
+    /// report one. Newton compares this with the registry value; it never
+    /// trusts it on its own.
+    fn loaded_artifact_sha256(&self) -> Option<String> {
+        None
+    }
+}

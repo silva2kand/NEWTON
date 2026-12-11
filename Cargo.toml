@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/newton-core",
+    "crates/newton-hardware",
+    "crates/newton-models",
+    "crates/newton-model-catalog",
+    "crates/newton-scheduler",
+    "crates/newton-moe",
+    "crates/newton-autotune",
+    "crates/newton-backends",
+    "crates/newton-api",
+    "crates/newton-cli",
+    "crates/newton-mock-sidecar",
+    "crates/newton-test-support",
+    "app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+# MSVC 14.5x fails with D8050 when a long C command line is stored in
+# debug records (SQLite bundled build). Dev and test builds use no C debug
+# info; release builds are unaffected.
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[workspace.dependencies]
+newton-core = { path = "crates/newton-core" }
+newton-hardware = { path = "crates/newton-hardware" }
+newton-models = { path = "crates/newton-models" }
+newton-scheduler = { path = "crates/newton-scheduler" }
+newton-moe = { path = "crates/newton-moe" }
+newton-autotune = { path = "crates/newton-autotune" }
+newton-backends = { path = "crates/newton-backends" }
+newton-api = { path = "crates/newton-api" }

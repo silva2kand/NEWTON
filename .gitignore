@@ -1,0 +1,6 @@
+/target
+/data
+/tools/llama.cpp
+*.db
+*.db-shm
+*.db-wal

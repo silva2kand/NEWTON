@@ -1,0 +1,22 @@
+[package]
+name = "newton-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+futures-util = "0.3"
+newton-core.workspace = true
+newton-moe.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt", "net", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+newton-autotune.workspace = true
+tokio = { version = "1", features = ["full"] }

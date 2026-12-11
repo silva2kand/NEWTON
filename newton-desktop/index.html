@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Newton</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="mark">N</span>
+      <div>
+        <h1>Newton</h1>
+        <p>Local runtime control</p>
+      </div>
+    </div>
+    <div class="engine">
+      <span id="engine-state" class="pill" data-state="unknown">unknown</span>
+      <button id="unload" class="ghost">Unload</button>
+      <button id="switch" class="primary" data-intent="on" disabled>Turn engine on</button>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="Sections">
+    <button class="tab active" data-tab="chat">Chat</button>
+    <button class="tab" data-tab="overview">Overview</button>
+    <button class="tab" data-tab="models">Models</button>
+    <button class="tab" data-tab="schedule">Scheduling</button>
+    <button class="tab" data-tab="telemetry">Telemetry</button>
+    <button class="tab" data-tab="connect">Connect</button>
+  </nav>
+
+  <main>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section id="tab-chat" class="panel active">
+      <div id="chat-shell" class="chat-shell">
+        <aside class="chat-side" aria-label="Chat side cards">
+          <section class="side-card">
+            <div class="side-head">
+              <h2>Chats</h2>
+              <button id="side-new-chat" class="side-link" type="button">New</button>
+            </div>
+            <div id="side-chats" class="side-list"></div>
+          </section>
+          <section class="side-card">
+            <h2>Work</h2>
+            <div id="side-work" class="side-facts"></div>
+            <div class="side-actions">
+              <button class="ghost small" type="button" data-side-pane="terminal">Terminal</button>
+              <button class="ghost small" type="button" data-side-pane="preview">Preview</button>
+              <button class="ghost small" type="button" data-side-pane="files">Files</button>
+            </div>
+          </section>
+          <section class="side-card">
+            <h2>History</h2>
+            <div id="side-history" class="side-list side-history"></div>
+          </section>
+        </aside>
+
+        <div class="chat-main">
+          <div class="chat-head">
+            <div class="chat-heading">
+              <h2 id="chat-title">New chat</h2>
+              <p id="chat-meta" class="muted">Checking the engine…</p>
+              <p id="chat-model-note" class="hint model-note" hidden></p>
+            </div>
+            <div class="row wrap">
+              <button id="chat-new" class="ghost">New chat</button>
+              <button id="toggle-terminal" class="ghost">Terminal</button>
+              <button id="toggle-preview" class="ghost">Preview</button>
+              <button id="toggle-files" class="ghost">Files</button>
+            </div>
+          </div>
+
+          <div class="chat-modelbar">
+            <button id="chat-model-btn" class="model-chip" type="button" title="Choose a model">
+              <span class="model-dot"></span>
+              <span id="chat-model-name" class="model-chip-name">No model loaded</span>
+              <span id="chat-model-quant" class="model-chip-quant"></span>
+              <span class="chevron">▾</span>
+            </button>
+            <span id="chat-usage" class="chat-usage muted">Reading this PC…</span>
+          </div>
+
+          <div id="messages" class="messages">
+            <div id="chat-empty" class="chat-empty">
+              <span class="mark big">N</span>
+              <h2>How can Newton help?</h2>
+              <p class="muted">Ask a question, attach files or a folder, and use Terminal or Preview when you need them.</p>
+              <div class="chips">
+                <button class="chip" data-suggest="What model is loaded, and how much VRAM does it use?">About the loaded model</button>
+                <button class="chip" data-suggest="Write a short Python script that lists the files in this folder.">Write a script</button>
+                <button class="chip" data-suggest="Explain the scheduler ledger in simple words.">Explain the scheduler</button>
+              </div>
+            </div>
+          </div>
+
+          <form id="composer" class="composer">
+            <div id="attachments" class="attachments" hidden></div>
+            <div class="composer-box">
+              <textarea id="prompt" rows="1" placeholder="Message Newton…"></textarea>
+              <div class="composer-row">
+                <div class="row wrap">
+                  <button type="button" id="attach-files" class="ghost small" title="Attach files">Files</button>
+                  <button type="button" id="attach-folder" class="ghost small" title="Attach a folder">Folder</button>
+                  <button type="button" id="attach-image" class="ghost small" title="Attach images">Image</button>
+                  <input id="file-input" type="file" multiple hidden>
+                  <input id="folder-input" type="file" webkitdirectory multiple hidden>
+                  <input id="image-input" type="file" accept="image/*" multiple hidden>
+                </div>
+                <div class="row">
+                  <label class="field inline" title="Behaviour profile from Scheduling">Profile
+                    <select id="chat-profile"><option value="">none</option></select>
+                  </label>
+                  <label class="field inline" title="Higher values give more varied text. Use 0.2 for facts and code.">Temp
+                    <input id="chat-temp" type="number" step="0.1" min="0" max="2" value="0.7">
+                  </label>
+                  <label class="field inline" title="Longest answer the engine may write">Max tokens
+                    <input id="chat-max" type="number" min="1" max="32768" value="512">
+                  </label>
+                  <button id="mic" class="ghost small icon-button" type="button" title="Speak your message" aria-label="Voice input" aria-pressed="false">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                      <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"></path>
+                      <path d="M5 11a7 7 0 0 0 14 0"></path>
+                      <path d="M12 18v3"></path>
+                      <path d="M9 21h6"></path>
+                    </svg>
+                  </button>
+                  <button id="tts-toggle" class="ghost small" type="button" title="Read each answer aloud automatically" aria-pressed="false">Auto read</button>
+                  <button id="send" class="primary" type="submit">Send</button>
+                  <button id="cancel" class="ghost" type="button" hidden>Stop</button>
+                </div>
+              </div>
+            </div>
+            <p class="hint">Enter sends. Shift+Enter adds a line. Drop files on the box to attach them.</p>
+          </form>
+        </div>
+
+        <aside id="workspace" class="workspace" aria-label="Workspace" hidden>
+          <div class="ws-tabs">
+            <button class="ws-tab active" data-ws="terminal" type="button">Terminal</button>
+            <button class="ws-tab" data-ws="preview" type="button">Preview</button>
+            <button class="ws-tab" data-ws="files" type="button">Files</button>
+            <button id="ws-close" class="ws-close" type="button" title="Close panel">×</button>
+          </div>
+
+          <div id="ws-terminal" class="ws-pane">
+            <pre id="terminal-out" class="term-out" aria-live="polite">Newton terminal — runs on this computer.
+</pre>
+            <form id="terminal-form" class="term-form">
+              <span>$</span>
+              <input id="terminal-cmd" autocomplete="off" spellcheck="false" placeholder="dir">
+              <button class="small" type="submit">Run</button>
+            </form>
+          </div>
+
+          <div id="ws-preview" class="ws-pane" hidden>
+            <div class="ws-bar">
+              <span id="preview-name" class="muted">Nothing to preview</span>
+              <button id="preview-refresh" class="ghost small" type="button">Refresh</button>
+            </div>
+            <iframe id="preview-frame" class="preview-frame" sandbox="allow-scripts" hidden title="Preview"></iframe>
+            <img id="preview-image" class="preview-image" alt="" hidden>
+            <pre id="preview-text" class="term-out" hidden></pre>
+          </div>
+
+          <div id="ws-files" class="ws-pane" hidden>
+            <div id="file-list" class="file-list"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="tab-overview" class="panel">
+      <section class="stats" aria-label="Engine status">
+        <div class="stat"><span>Loaded model</span><strong id="stat-model">none</strong></div>
+        <div class="stat"><span>Variant</span><strong id="stat-variant">none</strong></div>
+        <div class="stat"><span>Active runs</span><strong id="stat-runs">0</strong></div>
+        <div class="stat"><span>Reservations</span><strong id="stat-res">0</strong></div>
+        <div class="stat"><span>Engine uptime</span><strong id="stat-uptime">0s</strong></div>
+        <div class="stat"><span>Process uptime</span><strong id="stat-process">0s</strong></div>
+      </section>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head"><h2>Hardware</h2><button id="reload-hardware" class="ghost">Refresh</button></div>
+          <div id="hardware" class="kv muted">Loading…</div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Backends</h2><button id="reload-backends" class="ghost">Refresh</button></div>
+          <div id="backends" class="list muted">Loading…</div>
+        </section>
+      </div>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head"><h2>Scheduler ledger</h2><button id="reload-scheduler" class="ghost">Refresh</button></div>
+          <div id="scheduler-summary" class="kv muted">Loading…</div>
+          <div class="scroll"><table id="reservations"><thead></thead><tbody></tbody></table></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Resource delta</h2><button id="reload-delta" class="ghost">Refresh</button></div>
+          <pre id="delta" class="output">—</pre>
+        </section>
+      </div>
+    </section>
+
+    <section id="tab-models" class="panel">
+      <section class="card">
+        <div class="card-head">
+          <h2>Models</h2>
+          <div class="row">
+            <button id="browse-models" class="ghost">Browse models</button>
+            <button id="import-model" class="ghost">Import GGUF</button>
+            <button id="reload-models" class="ghost">Refresh</button>
+          </div>
+        </div>
+        <div class="scroll"><table id="models-table"><thead></thead><tbody></tbody></table></div>
+        <p class="hint">Load accepts a placement profile and an optional behaviour profile. Strict verify hashes the file again before it loads.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>OpenAI model list</h2><button id="reload-openai" class="ghost">Refresh</button></div>
+        <pre id="openai-models" class="output">—</pre>
+      </section>
+    </section>
+
+    <section id="tab-schedule" class="panel">
+      <section class="card">
+        <div class="card-head">
+          <h2>Placement preview</h2>
+          <div class="row">
+            <button id="preview" class="ghost">Preview plan</button>
+          </div>
+        </div>
+        <p class="hint">Preview builds a placement plan without reserving memory. Load admits the plan first.</p>
+        <pre id="preview-out" class="output">—</pre>
+      </section>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>Profiles</h2>
+            <div class="row">
+              <button id="new-profile" class="ghost">New</button>
+              <button id="reload-profiles" class="ghost">Refresh</button>
+            </div>
+          </div>
+          <div class="scroll"><table id="profiles-table"><thead></thead><tbody></tbody></table></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Virtual models</h2>
+            <div class="row">
+              <button id="new-virtual" class="ghost">New</button>
+              <button id="resolve" class="ghost">Resolve</button>
+              <button id="reload-virtual" class="ghost">Refresh</button>
+            </div>
+          </div>
+          <div class="scroll"><table id="virtual-table"><thead></thead><tbody></tbody></table></div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>MoE route history</h2>
+          <button id="add-route" class="ghost">Add route</button>
+        </div>
+        <p class="hint">Adds routed-expert history for one MoE layer. The history resets on restart and is used by the cache planner.</p>
+      </section>
+    </section>
+
+    <section id="tab-telemetry" class="panel">
+      <section class="card">
+        <div class="card-head"><h2>Plan outcomes</h2><button id="reload-telemetry" class="ghost">Refresh</button></div>
+        <div class="scroll"><table id="outcomes"><thead></thead><tbody></tbody></table></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Runs</h2></div>
+        <div class="scroll"><table id="runs"><thead></thead><tbody></tbody></table></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Benchmarks</h2></div>
+        <div class="scroll"><table id="benchmarks"><thead></thead><tbody></tbody></table></div>
+      </section>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head"><h2>MoE plans</h2></div>
+          <div class="scroll"><table id="moe"><thead></thead><tbody></tbody></table></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Restore events</h2></div>
+          <div class="scroll"><table id="restores"><thead></thead><tbody></tbody></table></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="tab-connect" class="panel">
+      <section class="card">
+        <div class="card-head">
+          <h2>Connect other apps</h2>
+          <div class="row">
+            <button id="copy-base" class="ghost">Copy base URL</button>
+            <button id="copy-model" class="ghost">Copy model</button>
+          </div>
+        </div>
+        <div id="connect-facts" class="kv muted">Loading…</div>
+        <p class="hint">Newton speaks the OpenAI chat-completions API. The engine listens on 127.0.0.1 only, so apps on this computer can connect. No API key is needed.</p>
+      </section>
+
+      <div class="grid">
+        <section class="card">
+          <div class="card-head"><h2>curl</h2><button class="ghost small" data-copy="snippet-curl">Copy</button></div>
+          <pre id="snippet-curl" class="output"></pre>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Python (openai)</h2><button class="ghost small" data-copy="snippet-python">Copy</button></div>
+          <pre id="snippet-python" class="output"></pre>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="card-head"><h2>Environment variables</h2><button class="ghost small" data-copy="snippet-env">Copy</button></div>
+        <pre id="snippet-env" class="output"></pre>
+        <p class="hint">Point an OpenAI-compatible client at this base URL. Set any non-empty key: the engine does not check it.</p>
+      </section>
+    </section>
+  </main>
+
+  <div id="model-sheet" class="sheet" hidden>
+    <div class="sheet-box" role="dialog" aria-modal="true" aria-label="Models">
+      <div class="sheet-head">
+        <div>
+          <h2>Models</h2>
+          <p class="muted">Search, check the fit on this PC, download a GGUF and load it.</p>
+        </div>
+        <div class="row">
+          <button id="model-refresh" class="ghost" type="button">Refresh</button>
+          <button id="sheet-close" class="ghost" type="button">Close</button>
+        </div>
+      </div>
+      <div class="sheet-tools">
+        <input id="model-search" type="search" placeholder="Search local models or Hugging Face repos…">
+        <label class="field inline">Fit profile
+          <select id="model-fit-profile">
+            <option value="performance">performance</option>
+            <option value="balanced" selected>balanced</option>
+            <option value="capacity">capacity</option>
+          </select>
+        </label>
+      </div>
+      <div class="sheet-body">
+        <div class="sheet-main">
+          <div id="model-list" class="model-list"></div>
+          <div id="hub-panel" class="hub-panel" hidden>
+            <div class="hub-head">
+              <h3>Hugging Face</h3>
+              <span id="hub-state" class="muted"></span>
+            </div>
+            <div id="hub-list" class="model-list"></div>
+          </div>
+          <section class="card catalog-card">
+            <div class="card-head">
+              <h2>Catalog</h2>
+              <div class="row">
+                <button id="catalog-discover" class="primary small" type="button">Discover</button>
+                <button id="catalog-refresh" class="ghost small" type="button">Refresh</button>
+              </div>
+            </div>
+            <p class="hint">Metadata only. No weight downloads in this phase.</p>
+            <div id="catalog-run"></div>
+            <div id="catalog-list" class="catalog-list">Loading…</div>
+          </section>
+        </div>
+        <aside class="sheet-side">
+          <section class="card">
+            <div class="card-head"><h2>This PC</h2></div>
+            <div id="model-usage" class="kv muted">Reading…</div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h2>Download</h2></div>
+            <p class="hint">Paste a direct .gguf link. The file saves in data/models and is imported when the download ends.</p>
+            <label class="field">GGUF URL
+              <input id="download-url" placeholder="https://huggingface.co/…/model.Q4_K_M.gguf">
+            </label>
+            <div class="row end">
+              <button id="download-clear" class="ghost small" type="button">Clear finished</button>
+              <button id="download-start" class="primary" type="button">Download</button>
+            </div>
+            <div id="download-list" class="download-list"></div>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <div class="card-head">
+        <h2 id="modal-title">Details</h2>
+        <button id="modal-close" class="ghost">Close</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/catalog-panel.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+[package]
+name = "newton-moe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+newton-core.workspace = true
+serde = { version = "1", features = ["derive"] }

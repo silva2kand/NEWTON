@@ -1,0 +1,20 @@
+[package]
+name = "newton-mock-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "newton-mock-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+newton-core.workspace = true
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+newton-backends.workspace = true
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }

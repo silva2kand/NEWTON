@@ -1,0 +1,41 @@
+{
+  "build": {
+    "devPath": "dist",
+    "distDir": "dist",
+    "beforeDevCommand": "",
+    "beforeBuildCommand": "",
+    "withGlobalTauri": true
+  },
+  "package": {
+    "productName": "Newton",
+    "version": "0.1.0"
+  },
+  "tauri": {
+    "allowlist": {
+      "http": {
+        "all": true,
+        "request": true,
+        "scope": [
+          "http://127.0.0.1:8422/*",
+          "http://localhost:8422/*"
+        ]
+      }
+    },
+    "bundle": {
+      "identifier": "com.newton.engine",
+      "icon": ["icons/icon.ico"]
+    },
+    "windows": [
+      {
+        "title": "Newton",
+        "width": 1220,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

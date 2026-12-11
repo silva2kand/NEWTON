@@ -1,0 +1,995 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use newton_core::{
+    draft_compatible, tokenizer_identity_drift, ClaimInput, CombinedClaim, DraftClaim,
+    DraftIncompatibilityReason, HardwareSnapshot, PlacementPlan, Reservation, ReservationSummary,
+    ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest, TokenizerWarning,
+};
+
+use crate::memory::MemoryLedger;
+
+const MIB: u64 = 1024 * 1024;
+const SAFETY_BYTES: u64 = 512 * MIB;
+const MIN_CONTEXT: u32 = 512;
+
+/// Why a combined claim was rejected. The caller records this reason and
+/// takes no reservation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimRejection {
+    /// The backend does not declare speculative decoding.
+    SpeculativeUnsupported,
+    /// The verified draft hash does not match the requested plan.
+    DraftArtifactMismatch,
+    /// The target and draft tokenizers cannot share tokens.
+    TokenizerIncompatible(DraftIncompatibilityReason),
+    /// One identity is missing or partial.
+    TokenizerIdentityMissing,
+    /// The target fits but the draft does not.
+    DraftOutOfMemory,
+    /// The draft GGUF does not declare the KV metadata needed for a cost.
+    DraftKvMetadataMissing,
+    /// The load endpoint is blocked until admission-before-unload lands.
+    SpeculativeNotReady,
+    /// The target does not fit.
+    OutOfMemory,
+}
+
+impl ClaimRejection {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::SpeculativeUnsupported => "speculative_unsupported",
+            Self::DraftArtifactMismatch => "draft_artifact_mismatch",
+            Self::TokenizerIncompatible(_) => "tokenizer_incompatible",
+            Self::TokenizerIdentityMissing => "tokenizer_identity_missing",
+            Self::DraftOutOfMemory => "draft_out_of_memory",
+            Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
+            Self::SpeculativeNotReady => "speculative_not_ready",
+            Self::OutOfMemory => "out_of_memory",
+        }
+    }
+
+    /// The inner tokenizer reason, when there is one. It is never flattened
+    /// into a generic string.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::TokenizerIncompatible(reason) => Some(reason.as_str().to_string()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimDecision {
+    pub claim: CombinedClaim,
+    /// Typed codes for the load outcome. `tokenizer_identity_drift` is audit
+    /// data, not a silent repair.
+    pub warnings: Vec<TokenizerWarning>,
+}
+
+/// Build the full combined claim before any reservation is taken. The caller
+/// must resolve and verify both artifacts first.
+///
+/// When speculative decoding is absent or disabled, `draft` is `None` and the
+/// result is identical to the target-only claim.
+pub fn claim_for(
+    input: &ClaimInput,
+    available: &ResourceClaim,
+) -> Result<ClaimDecision, ClaimRejection> {
+    let target = target_claim(
+        input.target.weights_bytes,
+        input.target.kv_cache_bytes,
+        input.target.total_layers,
+        input.target.gpu_layers,
+        input.target.overhead_bytes,
+    );
+    let target = ResourceClaim {
+        vram_bytes: target
+            .vram_bytes
+            .saturating_add(input.target.expert_cache_bytes),
+        expert_cache_bytes: input.target.expert_cache_bytes,
+        ..target
+    };
+    let mut warnings = Vec::new();
+    if tokenizer_identity_drift(
+        &input.target.model_tokenizer,
+        &input.target.artifact_tokenizer,
+    ) {
+        warnings.push(TokenizerWarning::IdentityDrift);
+    }
+    let draft = match &input.speculative {
+        Some(speculative) if speculative.plan.enabled => {
+            if !speculative.backend_supports_speculative {
+                return Err(ClaimRejection::SpeculativeUnsupported);
+            }
+            let requested = speculative.plan.draft_artifact_sha256.as_deref();
+            let verified = speculative.draft_artifact_sha256.as_deref();
+            if requested.is_none() || verified.is_none() || requested != verified {
+                return Err(ClaimRejection::DraftArtifactMismatch);
+            }
+            match draft_compatible(
+                &input.target.artifact_tokenizer,
+                &speculative.draft_artifact_tokenizer,
+            ) {
+                Ok(()) => {}
+                Err(DraftIncompatibilityReason::TokenizerIdentityMissing) => {
+                    return Err(ClaimRejection::TokenizerIdentityMissing);
+                }
+                Err(reason) => return Err(ClaimRejection::TokenizerIncompatible(reason)),
+            }
+            let kv_cache_bytes = u64::from(speculative.plan.draft_ctx)
+                .saturating_mul(speculative.draft_kv_per_token_bytes);
+            let vram_bytes = speculative
+                .draft_weights_bytes
+                .saturating_add(kv_cache_bytes);
+            Some(DraftClaim {
+                vram_bytes,
+                ram_bytes: speculative.draft_ram_bytes,
+                kv_cache_bytes,
+            })
+        }
+        _ => None,
+    };
+    let claim = CombinedClaim {
+        target,
+        draft,
+        streaming: input.streaming,
+    };
+    if claim.vram_bytes() > available.vram_bytes || claim.ram_bytes() > available.ram_bytes {
+        let target_fits = target.vram_bytes <= available.vram_bytes
+            && target.ram_bytes <= available.ram_bytes;
+        if draft.is_some() && target_fits {
+            return Err(ClaimRejection::DraftOutOfMemory);
+        }
+        return Err(ClaimRejection::OutOfMemory);
+    }
+    Ok(ClaimDecision { claim, warnings })
+}
+
+pub struct AdmissionScheduler {
+    ledger: Mutex<MemoryLedger>,
+    next_id: AtomicU64,
+}
+
+impl Default for AdmissionScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdmissionScheduler {
+    pub fn new() -> Self {
+        Self {
+            ledger: Mutex::new(MemoryLedger::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn build_plan(
+        &self,
+        request: &ScheduleRequest,
+        hardware: &HardwareSnapshot,
+        context: u32,
+        gpu_layers: u32,
+        kv_cache_bytes: u64,
+        claim: ResourceClaim,
+        warnings: Vec<String>,
+    ) -> PlacementPlan {
+        let total_layers = request.requirements.total_layers.max(1);
+        PlacementPlan {
+            backend: request.backend.name.clone(),
+            model_id: request.model_id,
+            variant_id: request.variant_id.clone(),
+            profile_id: request.profile_id.clone(),
+            gpu_layers,
+            total_layers,
+            context_tokens: context,
+            threads: hardware.cpu_physical_cores.max(1).min(32) as u32,
+            mmap: request.backend.capabilities.mmap,
+            managed_memory: false,
+            speculative_decoding: false,
+            kv_cache_bytes,
+            kv_on_ssd_bytes: 0,
+            claim,
+            draft_claim: None,
+            streaming_claim: None,
+            warnings,
+        }
+    }
+}
+
+impl ResourceScheduler for AdmissionScheduler {
+    fn plan(
+        &self,
+        request: &ScheduleRequest,
+        hardware: &HardwareSnapshot,
+    ) -> Result<PlacementPlan, ScheduleError> {
+        let capabilities = &request.backend.capabilities;
+        let requirements = &request.requirements;
+        let total_layers = requirements.total_layers.max(1);
+
+        if !capabilities.gpu_layer_offload && !capabilities.cpu_offload {
+            return Err(ScheduleError::UnsupportedCapability(
+                "backend declares neither GPU nor CPU offload".into(),
+            ));
+        }
+
+        let base_context = requirements.context_tokens.max(MIN_CONTEXT);
+        let kv_per_token = requirements.kv_cache_bytes / u64::from(base_context);
+        let overhead = target_overhead(requirements.weights_bytes);
+
+        let available = {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+            ledger.available(hardware)
+        };
+
+        let mut context = base_context;
+        let mut reduced = false;
+        let mut warnings = Vec::new();
+
+        loop {
+            let kv_cache_bytes = kv_per_token.saturating_mul(u64::from(context));
+            let mut gpu_layers = if capabilities.gpu_layer_offload {
+                max_gpu_layers(
+                    requirements.weights_bytes,
+                    kv_cache_bytes,
+                    overhead,
+                    available.vram_bytes,
+                    total_layers,
+                )
+            } else {
+                0
+            };
+
+            if gpu_layers < total_layers && !capabilities.cpu_offload {
+                gpu_layers = 0;
+            }
+
+            if gpu_layers == 0 && !capabilities.cpu_offload {
+                // A GPU-only backend can only fit the whole model. Try a
+                // smaller context; at the floor, report the real gap.
+                if context > MIN_CONTEXT {
+                    context = (context / 2).max(MIN_CONTEXT);
+                    reduced = true;
+                    continue;
+                }
+                let required = requirements
+                    .weights_bytes
+                    .saturating_add(kv_cache_bytes)
+                    .saturating_add(overhead)
+                    .saturating_add(SAFETY_BYTES);
+                return Err(ScheduleError::InsufficientVram {
+                    required,
+                    available: available.vram_bytes,
+                });
+            }
+
+            let claim = target_claim(
+                requirements.weights_bytes,
+                kv_cache_bytes,
+                total_layers,
+                gpu_layers,
+                overhead,
+            );
+
+            if claim.vram_bytes <= available.vram_bytes && claim.ram_bytes <= available.ram_bytes {
+                if reduced {
+                    warnings.push(format!(
+                        "context reduced from {base_context} to {context} to fit memory"
+                    ));
+                }
+                if gpu_layers > 0 && gpu_layers < total_layers {
+                    warnings.push(format!(
+                        "partial offload: {gpu_layers} of {total_layers} layers on GPU"
+                    ));
+                }
+                if gpu_layers == 0 && capabilities.gpu_layer_offload {
+                    warnings.push("no GPU layers fit; using CPU".into());
+                }
+                if gpu_layers == 0 && capabilities.mmap {
+                    warnings.push(
+                        "CPU weights may be file-backed by mmap; the RAM claim is conservative"
+                            .into(),
+                    );
+                }
+                warnings.push(
+                    "resource claim is an estimate; the backend must validate and may reject it"
+                        .into(),
+                );
+                return Ok(self.build_plan(
+                    request,
+                    hardware,
+                    context,
+                    gpu_layers,
+                    kv_cache_bytes,
+                    claim,
+                    warnings,
+                ));
+            }
+
+            if context > MIN_CONTEXT {
+                context = (context / 2).max(MIN_CONTEXT);
+                reduced = true;
+                continue;
+            }
+
+            if gpu_layers > 0 && capabilities.cpu_offload {
+                let cpu_claim = target_claim(
+                    requirements.weights_bytes,
+                    kv_cache_bytes,
+                    total_layers,
+                    0,
+                    overhead,
+                );
+                if cpu_claim.ram_bytes <= available.ram_bytes {
+                    warnings.push(
+                        "GPU placement does not fit; falling back to CPU at the minimum context"
+                            .into(),
+                    );
+                    warnings.push(
+                        "resource claim is an estimate; the backend must validate and may reject it"
+                            .into(),
+                    );
+                    return Ok(self.build_plan(
+                        request,
+                        hardware,
+                        context,
+                        0,
+                        kv_cache_bytes,
+                        cpu_claim,
+                        warnings,
+                    ));
+                }
+            }
+
+            if claim.ram_bytes > available.ram_bytes {
+                return Err(ScheduleError::InsufficientRam {
+                    required: claim.ram_bytes,
+                    available: available.ram_bytes,
+                });
+            }
+            return Err(ScheduleError::InsufficientVram {
+                required: claim.vram_bytes,
+                available: available.vram_bytes,
+            });
+        }
+    }
+
+    /// Plan as if `replace` were already released. Planning is a proposal, so
+    /// the old reservation goes back before this returns. The API holds its
+    /// load lock; no other load can plan in the short gap.
+    fn plan_replacing(
+        &self,
+        request: &ScheduleRequest,
+        hardware: &HardwareSnapshot,
+        replace: Option<&str>,
+    ) -> Result<PlacementPlan, ScheduleError> {
+        let Some(replace) = replace else {
+            return self.plan(request, hardware);
+        };
+        let old = {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+            ledger.remove(replace)
+        };
+        let result = self.plan(request, hardware);
+        if let Some(old) = old {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                ledger.insert(old);
+            }
+        }
+        result
+    }
+
+    fn admit(
+        &self,
+        plan: PlacementPlan,
+        hardware: &HardwareSnapshot,
+    ) -> Result<Reservation, ScheduleError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+        ledger.validate(&plan)?;
+
+        let available = ledger.available(hardware);
+        let required_vram = plan.total_vram_bytes();
+        let required_ram = plan.total_ram_bytes();
+        if required_vram > available.vram_bytes || required_ram > available.ram_bytes {
+            return Err(ScheduleError::InsufficientResources {
+                required: ResourceClaim {
+                    vram_bytes: required_vram,
+                    ram_bytes: required_ram,
+                    expert_cache_bytes: plan.claim.expert_cache_bytes,
+                },
+                available,
+            });
+        }
+
+        let id = format!("res-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let reservation = Reservation {
+            id,
+            plan,
+            created_at: now_secs(),
+        };
+        ledger.insert(reservation.clone());
+        Ok(reservation)
+    }
+
+    /// Admit while treating the old reservation as released. The old entry
+    /// stays until the caller releases it after a successful unload, so a
+    /// failed swap cannot lose it.
+    fn admit_replacing(
+        &self,
+        plan: PlacementPlan,
+        replace: Option<&str>,
+        hardware: &HardwareSnapshot,
+    ) -> Result<Reservation, ScheduleError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+        ledger.validate(&plan)?;
+
+        let available = match replace {
+            Some(id) => ledger.available_excluding(hardware, id),
+            None => ledger.available(hardware),
+        };
+        let required_vram = plan.total_vram_bytes();
+        let required_ram = plan.total_ram_bytes();
+        if required_vram > available.vram_bytes || required_ram > available.ram_bytes {
+            return Err(ScheduleError::InsufficientResources {
+                required: ResourceClaim {
+                    vram_bytes: required_vram,
+                    ram_bytes: required_ram,
+                    expert_cache_bytes: plan.claim.expert_cache_bytes,
+                },
+                available,
+            });
+        }
+
+        let id = format!("res-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let reservation = Reservation {
+            id,
+            plan,
+            created_at: now_secs(),
+        };
+        ledger.insert(reservation.clone());
+        Ok(reservation)
+    }
+
+    fn release(&self, reservation_id: &str) {
+        if let Ok(mut ledger) = self.ledger.lock() {
+            ledger.remove(reservation_id);
+        }
+    }
+
+    fn reservations(&self) -> Vec<ReservationSummary> {
+        self.ledger
+            .lock()
+            .map(|ledger| ledger.list())
+            .unwrap_or_default()
+    }
+
+    fn available(&self, hardware: &HardwareSnapshot) -> ResourceClaim {
+        self.ledger
+            .lock()
+            .map(|ledger| ledger.available(hardware))
+            .unwrap_or_default()
+    }
+
+    fn available_excluding(
+        &self,
+        hardware: &HardwareSnapshot,
+        exclude: &str,
+    ) -> ResourceClaim {
+        self.ledger
+            .lock()
+            .map(|ledger| ledger.available_excluding(hardware, exclude))
+            .unwrap_or_default()
+    }
+
+    fn reserve_expert_cache(
+        &self,
+        reservation_id: &str,
+        bytes: u64,
+        hardware: &HardwareSnapshot,
+    ) -> Result<ResourceClaim, ScheduleError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+        ledger.reserve_expert_cache(reservation_id, bytes, hardware)
+    }
+}
+
+fn max_gpu_layers(
+    weights_bytes: u64,
+    kv_cache_bytes: u64,
+    overhead: u64,
+    available_vram: u64,
+    total_layers: u32,
+) -> u32 {
+    let full = weights_bytes
+        .saturating_add(kv_cache_bytes)
+        .saturating_add(overhead)
+        .saturating_add(SAFETY_BYTES);
+    if full <= available_vram {
+        return total_layers;
+    }
+
+    let usable = available_vram.saturating_sub(SAFETY_BYTES.saturating_add(overhead));
+    let per_layer = weights_bytes
+        .saturating_add(kv_cache_bytes)
+        / u64::from(total_layers.max(1));
+    if per_layer == 0 {
+        return 0;
+    }
+    (usable / per_layer).min(u64::from(total_layers)) as u32
+}
+
+/// The per-load overhead that `target_claim` adds. Callers that rebuild the
+/// target claim from a placement plan must use this exact value.
+pub fn target_overhead(weights_bytes: u64) -> u64 {
+    (weights_bytes / 20).max(256 * MIB)
+}
+
+fn target_claim(
+    weights_bytes: u64,
+    kv_cache_bytes: u64,
+    total_layers: u32,
+    gpu_layers: u32,
+    overhead: u64,
+) -> ResourceClaim {
+    let total_layers = u64::from(total_layers.max(1));
+    let gpu_layers = u64::from(gpu_layers.min(total_layers as u32));
+    let gpu_weights = weights_bytes.saturating_mul(gpu_layers) / total_layers;
+    let gpu_kv = kv_cache_bytes.saturating_mul(gpu_layers) / total_layers;
+    let ram_weights = weights_bytes.saturating_sub(gpu_weights);
+    let ram_kv = kv_cache_bytes.saturating_sub(gpu_kv);
+
+    let vram_bytes = if gpu_layers > 0 {
+        gpu_weights
+            .saturating_add(gpu_kv)
+            .saturating_add(overhead)
+            .saturating_add(SAFETY_BYTES)
+    } else {
+        0
+    };
+    let ram_bytes = ram_weights
+        .saturating_add(ram_kv)
+        .saturating_add(if gpu_layers == 0 {
+            overhead.saturating_add(SAFETY_BYTES)
+        } else {
+            0
+        });
+
+    ResourceClaim {
+        vram_bytes,
+        ram_bytes,
+        expert_cache_bytes: 0,
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use newton_core::{
+        Accelerator, BackendCapabilities, BackendCandidate, ModelFormat, ModelRequirements,
+    };
+
+    fn capabilities() -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            accelerators: vec![Accelerator::Cuda, Accelerator::Cpu],
+            gpu_layer_offload: true,
+            cpu_offload: true,
+            kv_cache_control: true,
+            mmap: true,
+            ..Default::default()
+        }
+    }
+
+    fn hardware(vram: u64, ram: u64) -> HardwareSnapshot {
+        HardwareSnapshot {
+            ram_total: 64 * 1024 * MIB,
+            ram_available: ram,
+            vram_total: vram,
+            vram_free: vram,
+            cpu_physical_cores: 8,
+            cpu_logical_cores: 16,
+            ..Default::default()
+        }
+    }
+
+    fn request(weights: u64, kv: u64, context: u32) -> ScheduleRequest {
+        ScheduleRequest {
+            model_id: 1,
+            variant_id: None,
+            profile_id: Some("balanced".into()),
+            requirements: ModelRequirements {
+                weights_bytes: weights,
+                kv_cache_bytes: kv,
+                context_tokens: context,
+                total_layers: 32,
+                needs_vision: false,
+                needs_audio: false,
+            },
+            backend: BackendCandidate {
+                name: "mock".into(),
+                capabilities: capabilities(),
+            },
+        }
+    }
+
+    #[test]
+    fn plans_full_gpu_offload() {
+        let scheduler = AdmissionScheduler::new();
+        let plan = scheduler
+            .plan(
+                &request(4 * 1024 * MIB, 1024 * MIB, 8192),
+                &hardware(16 * 1024 * MIB, 32 * 1024 * MIB),
+            )
+            .unwrap();
+        assert_eq!(plan.gpu_layers, 32);
+        assert_eq!(plan.context_tokens, 8192);
+        assert_eq!(plan.threads, 8);
+        assert!(plan.claim.vram_bytes > 0);
+    }
+
+    #[test]
+    fn reduces_context_when_memory_is_tight() {
+        let scheduler = AdmissionScheduler::new();
+        let plan = scheduler
+            .plan(
+                &request(4 * 1024 * MIB, 8 * 1024 * MIB, 8192),
+                &hardware(2 * 1024 * MIB, 8 * 1024 * MIB),
+            )
+            .unwrap();
+        assert!(plan.context_tokens < 8192);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("context reduced")));
+    }
+
+    #[test]
+    fn admission_rejects_overcommit_and_release_frees_it() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(12 * 1024 * MIB, 32 * 1024 * MIB);
+        let plan = scheduler
+            .plan(&request(6 * 1024 * MIB, 1024 * MIB, 8192), &hardware)
+            .unwrap();
+        let reservation = scheduler.admit(plan.clone(), &hardware).unwrap();
+        assert_eq!(scheduler.reservations().len(), 1);
+
+        let error = scheduler.admit(plan, &hardware).unwrap_err();
+        assert!(matches!(
+            error,
+            ScheduleError::InsufficientResources { .. } | ScheduleError::InsufficientVram { .. }
+        ));
+
+        scheduler.release(&reservation.id);
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn expert_cache_bytes_join_the_existing_reservation() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(12 * 1024 * MIB, 32 * 1024 * MIB);
+        let budget = scheduler.available(&hardware).vram_bytes;
+        let plan = scheduler
+            .plan(&request(4 * 1024 * MIB, 1024 * MIB, 8192), &hardware)
+            .unwrap();
+        let reservation = scheduler.admit(plan, &hardware).unwrap();
+        let before = reservation.plan.claim.vram_bytes;
+        let available_before = scheduler.available(&hardware).vram_bytes;
+
+        let claim = scheduler
+            .reserve_expert_cache(&reservation.id, 256 * MIB, &hardware)
+            .unwrap();
+        assert_eq!(claim.expert_cache_bytes, 256 * MIB);
+        assert_eq!(claim.vram_bytes, before + 256 * MIB);
+        assert_eq!(
+            scheduler.available(&hardware).vram_bytes,
+            available_before - 256 * MIB
+        );
+
+        assert!(scheduler
+            .reserve_expert_cache(&reservation.id, MIB, &hardware)
+            .is_err());
+
+        scheduler.release(&reservation.id);
+        assert!(scheduler.reservations().is_empty());
+        assert_eq!(scheduler.available(&hardware).vram_bytes, budget);
+    }
+
+    #[test]
+    fn cpu_only_plan_uses_ram() {
+        let mut caps = capabilities();
+        caps.gpu_layer_offload = false;
+        let scheduler = AdmissionScheduler::new();
+        let request = ScheduleRequest {
+            model_id: 2,
+            variant_id: None,
+            profile_id: None,
+            requirements: ModelRequirements {
+                weights_bytes: 1024 * MIB,
+                kv_cache_bytes: 256 * MIB,
+                context_tokens: 4096,
+                total_layers: 32,
+                needs_vision: false,
+                needs_audio: false,
+            },
+            backend: BackendCandidate {
+                name: "cpu".into(),
+                capabilities: caps,
+            },
+        };
+        let plan = scheduler
+            .plan(&request, &hardware(0, 32 * 1024 * MIB))
+            .unwrap();
+        assert_eq!(plan.gpu_layers, 0);
+        assert_eq!(plan.claim.vram_bytes, 0);
+        assert!(plan.claim.ram_bytes > 0);
+    }
+
+    use newton_core::{
+        AcceptancePolicy, SpeculativeClaimInput, SpeculativePlan, StreamSlot, StreamingClaim,
+        TargetClaimInput, TokenizerIdentity, TokenizerWarning,
+    };
+
+    fn tokenizer_identity(label: &str, special: Option<&str>) -> TokenizerIdentity {
+        TokenizerIdentity {
+            model_type: "llama".into(),
+            vocab_size: 3,
+            tokenizer_hash: format!("v1:{label}"),
+            special_tokens_hash: special.map(|value| format!("v1:{value}")),
+        }
+    }
+
+    fn claim_input(artifact: &TokenizerIdentity) -> ClaimInput {
+        ClaimInput {
+            target: TargetClaimInput {
+                target_artifact_sha256: Some("target".into()),
+                weights_bytes: 4 * MIB,
+                kv_cache_bytes: MIB,
+                total_layers: 32,
+                gpu_layers: 32,
+                overhead_bytes: 256 * MIB,
+                expert_cache_bytes: 0,
+                artifact_tokenizer: Some(artifact.clone()),
+                model_tokenizer: Some(artifact.clone()),
+            },
+            speculative: None,
+            streaming: None,
+        }
+    }
+
+    fn speculative(
+        _target: &TokenizerIdentity,
+        draft: &TokenizerIdentity,
+    ) -> SpeculativeClaimInput {
+        SpeculativeClaimInput {
+            plan: SpeculativePlan {
+                enabled: true,
+                draft_artifact_id: Some("sha256:draft".into()),
+                draft_artifact_sha256: Some("draft".into()),
+                draft_variant_id: None,
+                draft_tokenizer_identity: Some(draft.clone()),
+                draft_ngl: 32,
+                draft_ctx: 4096,
+                max_draft_tokens: 4,
+                acceptance_policy: AcceptancePolicy::Greedy,
+                fallback_allowed: false,
+            },
+            draft_artifact_sha256: Some("draft".into()),
+            draft_artifact_tokenizer: Some(draft.clone()),
+            draft_weights_bytes: 2 * MIB,
+            draft_ram_bytes: 0,
+            draft_kv_per_token_bytes: 64,
+            backend_supports_speculative: true,
+            backend_draft_separate_process: true,
+        }
+    }
+
+    #[test]
+    fn no_speculative_plan_keeps_the_old_claim() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let decision = claim_for(&claim_input(&identity), &available).unwrap();
+        assert!(decision.claim.draft.is_none());
+        assert!(decision.claim.streaming.is_none());
+        assert!(decision.warnings.is_empty());
+        let old = target_claim(4 * MIB, MIB, 32, 32, 256 * MIB);
+        assert_eq!(decision.claim.target, old);
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn draft_artifact_mismatch_is_rejected_before_any_reservation() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&identity);
+        let mut spec = speculative(&identity, &identity);
+        spec.draft_artifact_sha256 = Some("other".into());
+        input.speculative = Some(spec);
+        assert_eq!(
+            claim_for(&input, &available).unwrap_err(),
+            ClaimRejection::DraftArtifactMismatch
+        );
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn missing_target_tokenizer_is_rejected_before_any_reservation() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&identity);
+        input.target.artifact_tokenizer = None;
+        input.speculative = Some(speculative(&identity, &identity));
+        assert_eq!(
+            claim_for(&input, &available).unwrap_err(),
+            ClaimRejection::TokenizerIdentityMissing
+        );
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn tokenizer_mismatch_preserves_the_inner_reason() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let other = tokenizer_identity("other", Some("special"));
+        let mut input = claim_input(&identity);
+        input.speculative = Some(speculative(&identity, &other));
+        let rejection = claim_for(&input, &available).unwrap_err();
+        assert_eq!(
+            rejection,
+            ClaimRejection::TokenizerIncompatible(
+                DraftIncompatibilityReason::TokenizerHashMismatch
+            )
+        );
+        assert_eq!(rejection.reason(), "tokenizer_incompatible");
+        assert_eq!(rejection.detail().as_deref(), Some("tokenizer_hash_mismatch"));
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn legacy_tokenizer_hash_is_rejected_without_a_reservation() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let mut artifact = tokenizer_identity("tokens", Some("special"));
+        artifact.tokenizer_hash = "plainhex".into();
+        let draft = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&artifact);
+        input.speculative = Some(speculative(&artifact, &draft));
+        assert_eq!(
+            claim_for(&input, &available).unwrap_err(),
+            ClaimRejection::TokenizerIncompatible(
+                DraftIncompatibilityReason::TokenizerHashVersionUnsupported
+            )
+        );
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn missing_model_mirror_uses_the_artifact_identity() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let artifact = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&artifact);
+        input.target.model_tokenizer = None;
+        input.speculative = Some(speculative(&artifact, &artifact));
+        let decision = claim_for(&input, &available).unwrap();
+        assert!(decision.warnings.contains(&TokenizerWarning::IdentityDrift));
+    }
+
+    #[test]
+    fn draft_out_of_memory_is_rejected_without_a_reservation() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(1024 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&identity);
+        let mut spec = speculative(&identity, &identity);
+        spec.draft_weights_bytes = 512 * MIB;
+        input.speculative = Some(spec);
+        assert_eq!(
+            claim_for(&input, &available).unwrap_err(),
+            ClaimRejection::DraftOutOfMemory
+        );
+        assert!(scheduler.reservations().is_empty());
+    }
+
+    #[test]
+    fn artifact_tokenizer_wins_over_the_model_mirror() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let artifact = tokenizer_identity("tokens", Some("special"));
+        let mirror = tokenizer_identity("mirror", Some("special"));
+        let mut input = claim_input(&artifact);
+        input.target.model_tokenizer = Some(mirror);
+        input.speculative = Some(speculative(&artifact, &artifact));
+        let decision = claim_for(&input, &available).unwrap();
+        assert!(decision.warnings.contains(&TokenizerWarning::IdentityDrift));
+
+        let changed = tokenizer_identity("changed", Some("special"));
+        let mut input = claim_input(&artifact);
+        input.target.artifact_tokenizer = Some(changed);
+        input.speculative = Some(speculative(&artifact, &artifact));
+        assert!(matches!(
+            claim_for(&input, &available),
+            Err(ClaimRejection::TokenizerIncompatible(_))
+        ));
+    }
+
+    #[test]
+    fn draft_and_streaming_claims_stay_outside_expert_cache_bytes() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let available = scheduler.available(&hardware);
+        let identity = tokenizer_identity("tokens", Some("special"));
+        let mut input = claim_input(&identity);
+        input.speculative = Some(speculative(&identity, &identity));
+        input.streaming = Some(StreamingClaim {
+            ssd_stream: true,
+            slot: StreamSlot::Single,
+        });
+        let decision = claim_for(&input, &available).unwrap();
+        assert_eq!(decision.claim.target.expert_cache_bytes, 0);
+        let draft = decision.claim.draft.unwrap();
+        assert_eq!(draft.vram_bytes, 2 * MIB + 256 * 1024);
+        assert_eq!(draft.kv_cache_bytes, 256 * 1024);
+        assert_eq!(
+            decision.claim.vram_bytes(),
+            target_claim(4 * MIB, MIB, 32, 32, 256 * MIB).vram_bytes + draft.vram_bytes
+        );
+    }
+
+    #[test]
+    fn admission_accounts_for_the_draft_claim() {
+        let scheduler = AdmissionScheduler::new();
+        let hardware = hardware(2048 * MIB, 32 * 1024 * MIB);
+        let mut plan = scheduler
+            .plan(&request(4 * MIB, MIB, 8192), &hardware)
+            .unwrap();
+        plan.draft_claim = Some(DraftClaim {
+            vram_bytes: 128 * MIB,
+            ram_bytes: 0,
+            kv_cache_bytes: 0,
+        });
+        let before = scheduler.available(&hardware).vram_bytes;
+        let required = plan.total_vram_bytes();
+        let reservation = scheduler.admit(plan, &hardware).unwrap();
+        assert_eq!(
+            scheduler.available(&hardware).vram_bytes,
+            before - required
+        );
+        scheduler.release(&reservation.id);
+        assert_eq!(scheduler.available(&hardware).vram_bytes, before);
+    }
+}

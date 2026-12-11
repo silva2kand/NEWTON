@@ -1,0 +1,308 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use newton_api::AppState;
+use newton_backends::{
+    BackendRegistry, LlamaCppBackend, LlamaCppConfig, LlamaGpu, MockBackend, SidecarBackend,
+    SidecarCommand,
+};
+use newton_core::InferenceBackend;
+use newton_hardware::detect;
+use newton_models::{ModelStore, Profile};
+
+struct Args {
+    port: u16,
+    db: PathBuf,
+    mock: bool,
+    sidecar: Option<PathBuf>,
+    sidecar_args: Vec<String>,
+    llama_server: Option<PathBuf>,
+    llama_port: u16,
+    llama_gpu: LlamaGpu,
+    llama_device: Option<String>,
+    llama_mlock: bool,
+    llama_no_mmap: bool,
+    strict_verify: bool,
+    model: Option<PathBuf>,
+    profile: Profile,
+    variant_id: Option<String>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            port: 8422,
+            db: PathBuf::from("data/newton.db"),
+            mock: false,
+            sidecar: None,
+            sidecar_args: Vec::new(),
+            llama_server: None,
+            llama_port: 8423,
+            llama_gpu: LlamaGpu::None,
+            llama_device: None,
+            llama_mlock: false,
+            llama_no_mmap: false,
+            strict_verify: false,
+            model: None,
+            profile: Profile::Balanced,
+            variant_id: None,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+
+    let args = parse_args()?;
+    let store = ModelStore::open(&args.db)
+        .with_context(|| format!("open model database {}", args.db.display()))?;
+    let hardware = detect().await;
+    tracing::info!(
+        cpu = %hardware.cpu.brand,
+        physical_cores = hardware.cpu.physical_cores,
+        ram_gib = hardware.memory.total_bytes as f64 / 1024.0 / 1024.0 / 1024.0,
+        gpus = hardware.gpus.len(),
+        "hardware detected"
+    );
+    for gpu in &hardware.gpus {
+        tracing::info!(
+            gpu = %gpu.name,
+            vram_total_bytes = gpu.vram_total_bytes.unwrap_or(0),
+            vram_free_bytes = gpu.vram_free_bytes.unwrap_or(0),
+            "gpu detected"
+        );
+    }
+
+    let mut backends = BackendRegistry::new();
+    if let Some(program) = &args.sidecar {
+        let backend = SidecarBackend::spawn(
+            "sidecar",
+            SidecarCommand {
+                program: program.clone(),
+                args: args.sidecar_args.clone(),
+                env: Vec::new(),
+                cwd: None,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .with_context(|| format!("start sidecar {}", program.display()))?;
+        tracing::info!(backend = %backend.name(), "sidecar backend ready");
+        backends.register(Arc::new(backend));
+    } else if let Some(program) = &args.llama_server {
+        let ledger = backend_ledger_path(&args.db);
+        match newton_backends::scan_startup_orphans(args.llama_port, program, Some(&ledger)).await
+        {
+            Ok(Some(message)) => tracing::warn!("{message}"),
+            Ok(None) => {}
+            Err(error) => bail!("{}: {}", error.code, error.message),
+        }
+        let backend = LlamaCppBackend::new(LlamaCppConfig {
+            program: program.clone(),
+            port: args.llama_port,
+            gpu: args.llama_gpu,
+            device: args.llama_device.clone(),
+            no_mmap: args.llama_no_mmap,
+            mlock: args.llama_mlock,
+            pid_ledger: Some(ledger),
+        });
+        tracing::info!(
+            program = %program.display(),
+            port = args.llama_port,
+            gpu = gpu_name(args.llama_gpu),
+            device = args.llama_device.as_deref().unwrap_or("auto"),
+            "llama.cpp backend configured"
+        );
+        backends.register(Arc::new(backend));
+    } else if args.mock {
+        backends.register(Arc::new(MockBackend::new()));
+        tracing::warn!("using the mock backend; generated text is not from a real model");
+    } else {
+        bail!(
+            "no inference backend configured; use --mock for a test backend or \
+             --sidecar <program> for a real engine"
+        );
+    }
+
+    let state = Arc::new(AppState::new(hardware, backends, store));
+
+    if let Some(path) = &args.model {
+        let record = state
+            .models
+            .import_gguf(path)
+            .with_context(|| format!("import model {}", path.display()))?;
+        let loaded = state
+            .load_model(record, args.profile, args.variant_id.clone(), args.strict_verify)
+            .await
+            .context("load model")?;
+        tracing::info!(
+            model = %loaded.record.name,
+            backend = %loaded.backend_name,
+            gpu_layers = loaded.plan.gpu_layers,
+            context_length = loaded.plan.context_tokens,
+            threads = loaded.plan.threads,
+            reservation = %loaded.reservation_id,
+            "model loaded"
+        );
+        for warning in &loaded.plan.warnings {
+            tracing::info!("{warning}");
+        }
+    }
+
+    let address = SocketAddr::from(([127, 0, 0, 1], args.port));
+    println!("newton API listening on http://{address}");
+    newton_api::serve(state, address).await?;
+    Ok(())
+}
+
+/// The PID record lives next to the model database, so every newtond started
+/// with the same `--db` can find the child that an earlier crash left behind.
+fn backend_ledger_path(db: &PathBuf) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("backend-owner.json")
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args::default();
+    let mut iterator = std::env::args().skip(1);
+    while let Some(argument) = iterator.next() {
+        match argument.as_str() {
+            "--port" => {
+                let value = iterator.next().context("--port needs a value")?;
+                args.port = value
+                    .parse()
+                    .with_context(|| format!("invalid port '{value}'"))?;
+            }
+            "--db" => {
+                args.db = PathBuf::from(iterator.next().context("--db needs a path")?);
+            }
+            "--mock" => args.mock = true,
+            "--sidecar" => {
+                args.sidecar =
+                    Some(PathBuf::from(iterator.next().context("--sidecar needs a program path")?));
+            }
+            "--llama-server" => {
+                args.llama_server = Some(PathBuf::from(
+                    iterator
+                        .next()
+                        .context("--llama-server needs a program path")?,
+                ));
+            }
+            "--llama-port" => {
+                let value = iterator.next().context("--llama-port needs a value")?;
+                args.llama_port = value
+                    .parse()
+                    .with_context(|| format!("invalid llama port '{value}'"))?;
+            }
+            "--llama-cuda" => set_llama_gpu(&mut args, LlamaGpu::Cuda)?,
+            "--llama-vulkan" => set_llama_gpu(&mut args, LlamaGpu::Vulkan)?,
+            "--llama-device" => {
+                args.llama_device = Some(
+                    iterator
+                        .next()
+                        .context("--llama-device needs a device name")?,
+                );
+            }
+            "--llama-mlock" => args.llama_mlock = true,
+            "--llama-no-mmap" => args.llama_no_mmap = true,
+            "--strict-verify" => args.strict_verify = true,
+            "--sidecar-arg" => {
+                args.sidecar_args.push(
+                    iterator
+                        .next()
+                        .context("--sidecar-arg needs a value")?,
+                );
+            }
+            "--model" => {
+                args.model =
+                    Some(PathBuf::from(iterator.next().context("--model needs a path")?));
+            }
+            "--profile" => {
+                let value = iterator.next().context("--profile needs a value")?;
+                args.profile = value.parse().map_err(|error: String| anyhow!(error))?;
+            }
+            "--variant" => {
+                args.variant_id = Some(
+                    iterator
+                        .next()
+                        .context("--variant needs a variant id")?,
+                );
+            }
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument '{other}'; use --help"),
+        }
+    }
+
+    if args.sidecar.is_some() && args.llama_server.is_some() {
+        bail!("use --sidecar or --llama-server, not both");
+    }
+    if args.mock && args.sidecar.is_some() {
+        bail!("use --mock or --sidecar, not both");
+    }
+
+    Ok(args)
+}
+
+fn set_llama_gpu(args: &mut Args, gpu: LlamaGpu) -> Result<()> {
+    if args.llama_gpu != LlamaGpu::None && args.llama_gpu != gpu {
+        bail!("use --llama-cuda or --llama-vulkan, not both");
+    }
+    args.llama_gpu = gpu;
+    Ok(())
+}
+
+fn gpu_name(gpu: LlamaGpu) -> &'static str {
+    match gpu {
+        LlamaGpu::None => "none",
+        LlamaGpu::Cuda => "cuda",
+        LlamaGpu::Vulkan => "vulkan",
+    }
+}
+
+fn print_help() {
+    println!(
+        "newtond - Newton local AI runtime\n\n\
+         Usage: newtond [options]\n\n\
+         Options:\n\
+           --port <PORT>          API port (default 8422, loopback only)\n\
+           --db <PATH>            SQLite database (default data/newton.db)\n\
+           --mock                 use the in-process mock backend\n\
+           --sidecar <PROGRAM>    start an inference sidecar process\n\
+           --sidecar-arg <ARG>    argument for the sidecar (repeatable)\n\
+           --llama-server <PROG>  start llama-server (path or PATH name)\n\
+           --llama-port <PORT>    llama-server port (default 8423)\n\
+           --llama-cuda           declare a CUDA llama.cpp build\n\
+           --llama-vulkan         declare a Vulkan llama.cpp build\n\
+           --llama-device <NAME>  offload to one device (for example Vulkan1)\n\
+           --llama-no-mmap        add --no-mmap (mmap is the default)\n\
+           --llama-mlock          add --mlock (opt-in; may fail on Windows)\n\
+           --strict-verify        full SHA-256 at load, never the fast cache\n\
+           --model <GGUF>         import and load this model at startup\n\
+           --profile <NAME>       performance, balanced or capacity\n\
+           --variant <ID>         registry variant to load (for example variant_1_abliterated)\n\
+           --help                 show this help"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_gpu_flags_are_rejected() {
+        let mut args = Args::default();
+        set_llama_gpu(&mut args, LlamaGpu::Cuda).unwrap();
+        assert!(set_llama_gpu(&mut args, LlamaGpu::Vulkan).is_err());
+        assert_eq!(args.llama_gpu, LlamaGpu::Cuda);
+    }
+}

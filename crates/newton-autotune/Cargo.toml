@@ -1,0 +1,9 @@
+[package]
+name = "newton-autotune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+newton-core.workspace = true
+newton-moe.workspace = true
