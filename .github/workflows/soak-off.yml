@@ -1,0 +1,74 @@
+name: Off-flake soak
+
+# Option A for the flaky off gate in RFC 0012. Twenty parallel legs each run
+# the full newton-api suite on the same commit. All twenty must pass.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  api-suite:
+    name: newton-api suite ${{ matrix.run }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+          - 9
+          - 10
+          - 11
+          - 12
+          - 13
+          - 14
+          - 15
+          - 16
+          - 17
+          - 18
+          - 19
+          - 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The catalog panel test runs `node --test` from cargo and fails when
+      # Node is missing.
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: off-soak
+
+      # The gate evidence names this fingerprint. Keep it in RFC 0012.
+      - name: Record the run identity
+        shell: bash
+        run: |
+          echo "commit=${GITHUB_SHA}"
+          echo "runner=${RUNNER_OS} ${RUNNER_ARCH} ${RUNNER_NAME}"
+          echo "leg=${GITHUB_JOB} matrix=${{ matrix.run }}"
+          echo "parallelism=20 jobs, default cargo test threads, default order"
+
+      # No --test-threads override: the goal is the parallel path.
+      - name: Full newton-api suite
+        run: cargo test -p newton-api --locked
