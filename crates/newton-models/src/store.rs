@@ -775,6 +775,40 @@ impl ModelStore {
         let native_variant_json = serde_json::to_string(&ModelVariant::Native)
             .map_err(|error| ModelError::Invalid(format!("cannot encode native variant: {error}")))?;
         if sha256 == model.sha256 {
+            // The bytes did not change, but the header reader can improve (for
+            // example a looped model reports block_count * num_loops). Refresh
+            // the stored metadata so a re-register repairs an old row.
+            let connection = self.lock()?;
+            connection.execute(
+                "UPDATE models SET architecture = ?1, parameter_count = ?2,
+                     context_length = ?3, block_count = ?4, embedding_length = ?5,
+                     head_count = ?6, head_count_kv = ?7, key_length = ?8,
+                     value_length = ?9, license = ?10, quantization = ?11,
+                     expert_count = ?12, expert_used_count = ?13,
+                     moe_layer_count = ?14, expert_bytes_min = ?15,
+                     expert_bytes_max = ?16
+                 WHERE id = ?17",
+                params![
+                    info.architecture,
+                    opt_i64(info.parameter_count),
+                    opt_i64_u32(info.context_length),
+                    opt_i64_u32(info.block_count),
+                    opt_i64_u32(info.embedding_length),
+                    opt_i64_u32(info.head_count),
+                    opt_i64_u32(info.head_count_kv),
+                    opt_i64_u32(info.key_length),
+                    opt_i64_u32(info.value_length),
+                    info.license,
+                    info.quantization,
+                    opt_i64_u32(info.expert_count),
+                    opt_i64_u32(info.expert_used_count),
+                    opt_i64_u32(info.moe_layer_count),
+                    opt_i64(info.expert_bytes_min),
+                    opt_i64(info.expert_bytes_max),
+                    model_id,
+                ],
+            )?;
+            drop(connection);
             let variant = old_variant.unwrap_or_else(|| VariantRecord {
                 id: variant_id.clone(),
                 artifact_id: artifact_id.clone(),
@@ -784,7 +818,7 @@ impl ModelStore {
                 artifact: Some(old_artifact.clone()),
             });
             return Ok(ReregisterOutcome {
-                model,
+                model: self.get(model_id)?,
                 artifact: old_artifact,
                 variant,
                 profiles_migrated: 0,
@@ -2786,6 +2820,30 @@ mod tests {
             .artifact(&format!("sha256:{}", fixture.old_sha))
             .is_ok());
 
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn reregister_refreshes_metadata_when_the_bytes_do_not_change() {
+        let fixture = ReregisterFixture::new();
+        {
+            let connection = fixture.store.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE models SET block_count = 1 WHERE id = ?1",
+                    rusqlite::params![fixture.model_id],
+                )
+                .unwrap();
+        }
+
+        let outcome = fixture
+            .store
+            .reregister_artifact(fixture.model_id, Some(&fixture.old_path), false)
+            .unwrap();
+
+        assert_eq!(outcome.profiles_migrated, 0);
+        assert_eq!(outcome.model.block_count, Some(32));
+        assert_eq!(outcome.model.name, "Old Model");
         fixture.cleanup();
     }
 

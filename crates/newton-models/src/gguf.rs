@@ -294,6 +294,21 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         .map(|value| value as u32);
     let expert_count = get_u32("expert_count");
     let expert_used_count = get_u32("expert_used_count");
+    // Some architectures run the same block stack more than once. llama.cpp
+    // reports `n_layer = block_count * num_loops` and offloads that many
+    // layer passes. Newton must use the same count, or half the passes stay on
+    // the CPU and generation runs at CPU speed.
+    let num_loops = get_u32("num_loops").unwrap_or(1).max(1);
+    // A multi-token-prediction block is an extra block that llama.cpp ignores
+    // for normal generation. Its `n_layer` is block_count - nextn layers, and
+    // `n_layer_all` keeps the extra block. Use the same repeating count.
+    let nextn_layers = get_u32("nextn_predict_layers").unwrap_or(0);
+    let block_count = get_u32("block_count").map(|count| {
+        count
+            .saturating_sub(nextn_layers)
+            .max(1)
+            .saturating_mul(num_loops)
+    });
     let (moe_layer_count, expert_bytes_min, expert_bytes_max) = if version >= 2 {
         read_expert_tensor_info(reader, tensor_count, expert_count)?
     } else {
@@ -317,7 +332,7 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         file_type,
         quantization: file_type.map(quantization_name),
         context_length: get_u32("context_length"),
-        block_count: get_u32("block_count"),
+        block_count,
         embedding_length: get_u32("embedding_length"),
         head_count: get_u32("attention.head_count"),
         head_count_kv: get_u32("attention.head_count_kv"),
@@ -462,6 +477,8 @@ fn is_relevant_key(key: &str) -> bool {
             ".attention.key_length",
             ".attention.value_length",
             ".expert_count",
+            ".num_loops",
+            ".nextn_predict_layers",
             ".expert_used_count",
         ]
         .iter()
@@ -904,6 +921,47 @@ mod tests {
             }
         }
         buffer
+    }
+
+    fn looped_gguf() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"GGUF");
+        buffer.extend_from_slice(&3u32.to_le_bytes());
+        buffer.extend_from_slice(&0u64.to_le_bytes());
+        buffer.extend_from_slice(&5u64.to_le_bytes());
+        push_text_value(&mut buffer, "general.architecture", "nanbeige");
+        push_u32_value(&mut buffer, "nanbeige.block_count", 2);
+        push_u32_value(&mut buffer, "nanbeige.num_loops", 3);
+        push_u32_value(&mut buffer, "nanbeige.context_length", 4096);
+        push_u32_value(&mut buffer, "nanbeige.embedding_length", 64);
+        buffer
+    }
+
+    fn nextn_gguf() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"GGUF");
+        buffer.extend_from_slice(&3u32.to_le_bytes());
+        buffer.extend_from_slice(&0u64.to_le_bytes());
+        buffer.extend_from_slice(&4u64.to_le_bytes());
+        push_text_value(&mut buffer, "general.architecture", "qwen4exp");
+        push_u32_value(&mut buffer, "qwen4exp.block_count", 4);
+        push_u32_value(&mut buffer, "qwen4exp.nextn_predict_layers", 1);
+        push_u32_value(&mut buffer, "qwen4exp.context_length", 4096);
+        buffer
+    }
+
+    #[test]
+    fn a_nextn_block_is_not_a_repeating_layer() {
+        let mut reader = std::io::Cursor::new(nextn_gguf());
+        let info = read_gguf_info_from(&mut reader).unwrap();
+        assert_eq!(info.block_count, Some(3));
+    }
+
+    #[test]
+    fn looped_blocks_count_every_pass() {
+        let mut reader = std::io::Cursor::new(looped_gguf());
+        let info = read_gguf_info_from(&mut reader).unwrap();
+        assert_eq!(info.block_count, Some(6));
     }
 
     #[test]
