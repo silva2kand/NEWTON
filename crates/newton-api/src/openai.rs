@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use newton_core::{
     GenerationEvent, GenerationRequest, MetricSource, ModelProfile, Role, RuntimeResourceDelta,
 };
 use newton_models::{
-    OutcomeStage, OutcomeStatus, PeakMeasurementSource, PlanErrorKind, PlanOutcomeFinish,
-    PlanOutcomeStart, RunRecordInput,
+    ModelRecord, OutcomeStage, OutcomeStatus, PeakMeasurementSource, PlanErrorKind,
+    PlanOutcomeFinish, PlanOutcomeStart, Profile, RunRecordInput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -66,6 +67,7 @@ pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
     let models = state.models.list()?;
+    let duplicates = duplicate_names(&models);
     let loaded_id = state
         .loaded
         .read()
@@ -77,7 +79,7 @@ pub async fn list_models(
         .iter()
         .map(|model| {
             json!({
-                "id": model.name,
+                "id": public_model_id(model, &duplicates),
                 "object": "model",
                 "created": model.imported_at,
                 "owned_by": "newton",
@@ -90,6 +92,175 @@ pub async fn list_models(
         "object": "list",
         "data": data,
     })))
+}
+
+/// How many models carry each name. Two artifacts of the same model share a
+/// name, and an OpenAI model list needs a unique id for each one.
+fn duplicate_names(models: &[ModelRecord]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for model in models {
+        *counts.entry(model.name.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The id a client sees and sends back. A duplicate name gets its registry
+/// id, so both Qwen4 artifacts appear in a model picker.
+fn public_model_id(model: &ModelRecord, duplicates: &HashMap<String, usize>) -> String {
+    if duplicates.get(&model.name).copied().unwrap_or(0) > 1 {
+        format!("{} (#{})", model.name, model.id)
+    } else {
+        model.name.clone()
+    }
+}
+
+/// A cheap, conservative token estimate. Newton has no tokenizer for the
+/// model, so count characters. English is about 4 characters per token; use 3
+/// so a large prompt grows the context instead of failing.
+fn estimated_prompt_tokens(messages: &[ChatMessage]) -> u32 {
+    let characters: usize = messages
+        .iter()
+        .map(|message| message.content.chars().count())
+        .sum();
+    let estimate = characters / 3 + messages.len() * 8;
+    estimate.min(u32::MAX as usize) as u32
+}
+
+/// Pick a placement profile that covers the prompt. The balanced profile stops
+/// at 8192 tokens; performance goes to 32768 and may move a few layers to RAM.
+fn profile_for_prompt(record: &ModelRecord, needed: u32) -> Result<Profile, ApiError> {
+    let balanced = newton_models::target_context(record, Profile::Balanced);
+    let performance = newton_models::target_context(record, Profile::Performance);
+    if needed > performance {
+        return Err(ApiError::bad_request(format!(
+            "the prompt is about {needed} tokens, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt"
+        )));
+    }
+    Ok(if needed > balanced {
+        Profile::Performance
+    } else {
+        Profile::Balanced
+    })
+}
+
+/// Grow the context when the loaded plan is too small for the prompt. A model
+/// loaded with the balanced profile stops at 8192 tokens, and a client can
+/// send more. When the request named a model, grow only that model.
+async fn ensure_context_for_prompt(
+    state: &Arc<AppState>,
+    messages: &[ChatMessage],
+    target: Option<i64>,
+) -> Result<(), ApiError> {
+    let Some(loaded) = ({ state.loaded.read().await.clone() }) else {
+        return Ok(());
+    };
+    if target.is_some_and(|id| id != loaded.record.id) {
+        // The named model is not loaded. The gate check retries the load; do
+        // not grow a model that this request did not name.
+        return Ok(());
+    }
+    let needed = estimated_prompt_tokens(messages);
+    if needed <= loaded.plan.context_tokens {
+        return Ok(());
+    }
+    let profile = profile_for_prompt(&loaded.record, needed)?;
+    if state.active_generation_count() > 0 {
+        return Err(ApiError::conflict(
+            "a generation is active; wait for it or call POST /v1/newton/cancel before a larger context is loaded",
+        ));
+    }
+    tracing::info!(
+        needed,
+        from = loaded.plan.context_tokens,
+        profile = profile.as_str(),
+        "reloading the model with a larger context"
+    );
+    state
+        .load_model(loaded.record.clone(), profile, None, false)
+        .await?;
+    Ok(())
+}
+
+/// Load the model a chat request names, when it is registered and is not the
+/// loaded one. Unknown names keep the old behaviour: the loaded model answers.
+/// Returns the id of the named model when Newton knows it.
+async fn load_requested_model(
+    state: &Arc<AppState>,
+    requested: Option<&str>,
+    needed: u32,
+) -> Result<Option<i64>, ApiError> {
+    let Some(requested) = requested.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    let models = state.models.list()?;
+    let duplicates = duplicate_names(&models);
+    let loaded = { state.loaded.read().await.clone() };
+    if let Some(loaded) = &loaded {
+        if loaded.record.name == requested
+            || public_model_id(&loaded.record, &duplicates) == requested
+        {
+            return Ok(Some(loaded.record.id));
+        }
+    }
+    let target = match models
+        .iter()
+        .find(|model| public_model_id(model, &duplicates) == requested)
+    {
+        Some(model) => model.clone(),
+        None => {
+            let named: Vec<&ModelRecord> = models
+                .iter()
+                .filter(|model| model.name == requested)
+                .collect();
+            match named.as_slice() {
+                [] => return Ok(None),
+                [one] => (*one).clone(),
+                many => {
+                    let ids = many
+                        .iter()
+                        .map(|model| format!("{} (#{})", model.name, model.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(ApiError::bad_request(format!(
+                        "model '{requested}' is registered {} times; use one of: {ids}",
+                        many.len()
+                    )));
+                }
+            }
+        }
+    };
+    if loaded
+        .as_ref()
+        .is_some_and(|loaded| loaded.record.id == target.id)
+    {
+        return Ok(Some(target.id));
+    }
+    if state.active_generation_count() > 0 {
+        return Err(ApiError::conflict(
+            "a generation is active; wait for it or call POST /v1/newton/cancel before switching models",
+        ));
+    }
+    let profile = profile_for_prompt(&target, needed)?;
+    tracing::info!(
+        model_id = target.id,
+        model = %target.name,
+        profile = profile.as_str(),
+        "loading the model named by the chat request"
+    );
+    let target_id = target.id;
+    state.load_model(target, profile, None, false).await?;
+    Ok(Some(target_id))
+}
+
+/// True when the model under the engine gate is the one the request named and
+/// its plan can hold the prompt.
+fn load_still_matches(
+    target: Option<i64>,
+    loaded_id: i64,
+    context_tokens: u32,
+    needed: u32,
+) -> bool {
+    target.map_or(true, |id| id == loaded_id) && context_tokens >= needed
 }
 
 /// The outcome is the owner of the run, not the SSE consumer. The guard is
@@ -299,7 +470,7 @@ pub async fn chat_completions(
     Json(body): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
     let ChatRequest {
-        model: _,
+        model,
         messages,
         stream: want_stream,
         temperature,
@@ -315,21 +486,51 @@ pub async fn chat_completions(
         return Err(ApiError::bad_request("messages must not be empty"));
     }
 
-    // Hold the engine read gate until the run registers. Engine off takes the
-    // write lock, so it cannot unload between this check and registration.
-    let engine = state
-        .engine_gate()
-        .await
-        .map_err(|error| state.reject_chat_for_engine(error))?;
-    let profile = resolve_profile(&state, profile_id, virtual_model_id, capability)?;
+    // A client changes the model by naming another registered model. Load it
+    // before the engine gate, because a load takes the engine write lock.
+    let needed = estimated_prompt_tokens(&messages);
+    let mut attempt = 0u8;
+    let (engine, loaded) = loop {
+        let target = load_requested_model(&state, model.as_deref(), needed).await?;
+        // A model loaded with a small context must grow before it can read a
+        // long prompt. This also covers a profile the user chose by hand.
+        ensure_context_for_prompt(&state, &messages, target).await?;
 
-    let loaded = {
-        let guard = state.loaded.read().await;
-        guard.clone()
-    }
-    .ok_or_else(|| {
-        ApiError::conflict("no model is loaded; call POST /v1/newton/load first")
-    })?;
+        // Hold the engine read gate until the run registers. Engine off takes
+        // the write lock, so it cannot unload between this check and
+        // registration. A model load takes the same lock, so the model cannot
+        // change while the guard is held.
+        let engine = state
+            .engine_gate()
+            .await
+            .map_err(|error| state.reject_chat_for_engine(error))?;
+        let loaded = { state.loaded.read().await.clone() };
+        let Some(loaded) = loaded else {
+            return Err(ApiError::conflict(
+                "no model is loaded; call POST /v1/newton/load first",
+            ));
+        };
+        if load_still_matches(target, loaded.record.id, loaded.plan.context_tokens, needed) {
+            break (engine, loaded);
+        }
+        // Another request changed the loaded model, or reloaded it with a
+        // smaller context, between our load and the gate. Load again.
+        drop(engine);
+        attempt += 1;
+        if attempt >= 2 {
+            return Err(ApiError::conflict(
+                "another request changed the loaded model; send the chat request again",
+            ));
+        }
+        tracing::warn!(
+            requested = ?target,
+            loaded = loaded.record.id,
+            loaded_context = loaded.plan.context_tokens,
+            needed,
+            "the loaded model changed before the chat started; retrying"
+        );
+    };
+    let profile = resolve_profile(&state, profile_id, virtual_model_id, capability)?;
 
     if let Some(profile) = &profile {
         if profile.model_id != loaded.record.id {
@@ -911,6 +1112,36 @@ mod tests {
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn a_swapped_model_or_smaller_context_is_not_ready() {
+        assert!(load_still_matches(Some(2), 2, 8192, 8000));
+        assert!(load_still_matches(None, 3, 8192, 8000));
+        assert!(!load_still_matches(Some(2), 3, 8192, 8000));
+        assert!(!load_still_matches(Some(2), 2, 8192, 9000));
+        assert!(!load_still_matches(None, 3, 8192, 9000));
+    }
+
+    #[tokio::test]
+    async fn a_load_is_rejected_while_a_run_is_active_and_keeps_the_engine_on() {
+        let (state, db_path, record) = test_state();
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let loaded = loaded(backend, record.clone());
+        let run = RunGuard::start(&state, &loaded, None, CancellationToken::new()).unwrap();
+
+        let error = match state
+            .load_model(record, Profile::Balanced, None, false)
+            .await
+        {
+            Ok(_) => panic!("a load must not start while a run is active"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(state.engine_state().await, EngineState::On);
+
+        drop(run);
+        cleanup(state, &db_path);
     }
 
     #[tokio::test]

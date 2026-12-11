@@ -765,6 +765,12 @@ The scenario tests are in `newton-autotune`. The end-to-end mock test is
 | GET | `/v1/newton/resource-delta` | Measured VRAM delta from the loaded backend, when available |
 | GET | `/v1/newton/benchmarks` | Explicit benchmark rows |
 
+`GET /v1/models` lists every imported model. When two artifacts share a name,
+the id adds the registry number, for example
+`Qwen4-35B-A3B-Uncensored (#2)`. A chat request that names another imported
+model loads it first, when no run is active. A 35B model takes about 20-30
+seconds to load.
+
 The engine starts in the `on` state. `on` does not start a backend process. It
 only permits loads; the next load starts the backend. The state table is:
 

@@ -1686,6 +1686,22 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(startup.clone());
         *self.engine.write().await = EngineState::Starting;
+        // A run can register after the caller's check and before this write
+        // lock is free. Starting blocks new runs, so this count is final. If a
+        // run is active, stop before any unload and give a clean conflict.
+        if self.active_generation_count() > 0 {
+            *self
+                .startup_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            let mut state = self.engine.write().await;
+            if *state == EngineState::Starting {
+                *state = EngineState::On;
+            }
+            return Err(ApiError::conflict(
+                "a generation is active; wait for it or call POST /v1/newton/cancel before switching models",
+            ));
+        }
         let result = self
             .load_model_inner(
                 record,
