@@ -1,0 +1,218 @@
+# RFC 0012 — Universal Brain Model as a perception sidecar
+
+Status: Proposed. Design only. No code is written yet. Phase 0 does not start
+until the four gates in **Blockers** close.
+
+## Scope
+
+Universal Brain Model (UBM) decodes brain recordings into embeddings. It does
+not generate text. It is not an LLM backend and it is not served by
+`llama-server`. Newton adds it as a separate, managed perception sidecar with
+its own panel, its own claim and its own license gate.
+
+## What UBM is
+
+- A PyTorch transformer encoder for EEG, MEG, iEEG, fMRI and fNIRS.
+- Device-specific input layers and `load_processor` handle montages and
+  coordinate systems.
+- The `base` encoder has 85M parameters, or 130M with the input projections.
+  `xtiny` has 1.6M. The small sizes run on a CPU.
+- It returns embeddings for a downstream classifier.
+
+It is not a GGUF artifact. It cannot be loaded by the llama.cpp backend and
+cannot be selected by the virtual model router.
+
+## Safety and privacy
+
+This is research software. It is not a medical device. The text below appears
+in the Brain Signals panel before any file is read, in the README, and here.
+
+> Do not use this to diagnose a condition, choose a treatment, or interpret a
+> person's brain state for care. A clinician decides health questions.
+
+Mechanisms, not policy alone:
+
+- **Consent before read.** A dialog shows the file path and the data types in
+  the file. The user confirms. Newton records a consent event with a timestamp
+  and the file hash before it opens the file. No event, no read.
+- **Local only.** Processing stays on this machine. Raw recordings are never
+  uploaded.
+- **Separation.** Strip file metadata before storage. Store a hash of the file
+  name, not the name. Store embeddings without subject identifiers.
+- **Delete.** One action deletes the raw file and its embeddings together. The
+  panel shows the result and the time. No silent delete.
+
+## Tier 3 decision: license gate (sealed 2026-12-11)
+
+This section is append-only. A change adds a new section with a new date. Do not
+edit this one.
+
+The decision: Newton must not bundle the UBM weights. The weights are
+CC BY-NC 4.0, non-commercial. The code is MIT. The user starts the download.
+
+Mechanism:
+
+- **Record.** A license record stores the revision, the license string and the
+  source URL. It lives on the catalog entry and on the model row. A revision
+  with another license is a new row, not an edit.
+- **Warning and confirm.** The panel shows `CC BY-NC 4.0, non-commercial` and
+  requires an explicit confirm before any bytes download.
+- **No record, no load.** The sidecar refuses to start without a license record
+  for the exact weight revision it is asked to load.
+- **Build gate.** A build without the weights has no Brain Signals panel and no
+  sidecar route. It does not show a dead UI.
+
+## Sidecar contract
+
+These are requirements, not references.
+
+- The sidecar is a sibling of `LoadedModel`. It has its own handle and its own
+  claim.
+- It implements `force_stop` and `process_alive`.
+- `engine/off` treats it identically to the draft helper.
+- If the sidecar survives, `off` returns `500 engine_off_failed`, keeps
+  `PerceptionClaim` and the outcome rows, and sets state `error`. `on` returns
+  `503 engine_error`. A second off retries. This is the RFC 0010 rule.
+- Port ownership follows the llama.cpp rules: a recorded child PID, an orphan
+  scan on start, and an alias exchange with the weight hash. A listener that
+  answers the health check but is not Newton's child is a foreign process. Do
+  not trust it and do not embed with it.
+
+Phase 0 exit is a named test:
+`engine_off_during_an_active_embed_stops_the_tree`.
+
+The test asserts all of these:
+
+- `engine/off` returns `off` within the grace window;
+- the Python process tree is dead;
+- `PerceptionClaim` is released;
+- exactly one outcome row exists, with the mapping in the next section.
+
+A promise in prose does not pass this gate. The test does.
+
+A successful `engine/off` during an active `/embed` writes exactly one outcome
+row with the canonical off mapping in the next section. It releases
+`PerceptionClaim` only after `process_alive` returns false for the Python tree.
+
+## Claim and admission
+
+Claims are a RAM claim only. They must not touch VRAM, the KV cache or
+`expert_cache_bytes`.
+
+| Size | Parameters | Claim |
+| --- | --- | --- |
+| `xtiny` | 1.6M | 0.5 GB |
+| `tiny` | not set | 1.0 GB |
+| `small` | not set | 1.5 GB |
+| `base` | 85M, 130M with projections | 2.0 GB |
+
+The table is the starting estimate, not a measurement. Phase 0 measures peak
+RSS for each size that it runs and replaces the number. The claim is not final
+before that measurement.
+
+- Admission takes one fresh RAM probe at request time. It does not use the
+  catalog snapshot and does not use the startup values.
+- A claim that does not fit `ram_budget_bytes` is rejected with
+  `perception_out_of_memory`. A failed probe is rejected the same way. The
+  rejection writes the canonical admission row: `rejected`, `rejected`, typed
+  `error_kind`, stage `admission`, `finish_reason` null. No reservation is taken
+  and the sidecar does not start.
+- `perception_out_of_memory` joins `ADMISSION_ONLY_ERROR_KINDS`, so the RFC 0010
+  invariant covers it.
+- The claim is held until the process tree is dead.
+
+## Terminal vocabulary for `/embed` runs
+
+Perception rows use the same resolver and the same invariant as chat rows.
+`canonical_vocabulary_counts` must include them.
+
+| Condition | status | outcome | error_kind | finish_reason | cancel_reason |
+| --- | --- | --- | --- | --- | --- |
+| Off during `/embed` | `failed` | `failed` | `interrupted_by_engine_off` | `error` | null |
+| User cancel | `cancelled` | `cancelled` | null | `cancel` | `user` |
+| Client disconnect | `cancelled` | `cancelled` | null | `cancel` | `client_disconnect` |
+| Shutdown | `cancelled` | `cancelled` | null | `cancel` | `shutdown` |
+| Success | `ok` | `ok` | null | `stop` | null |
+
+Stage is `generate` in v1. A new stage value would need its own migration and is
+out of scope. One embed run writes exactly one row.
+
+## Panel
+
+A separate **Brain Signals** panel. It does not join the chat composer.
+
+- Show the license warning and the confirm before the download.
+- Show the research disclaimer before any file is read.
+- Accept supported device formats and show the required montage and coordinate
+  system for each.
+- Record consent before the file is opened.
+- Show the embedding and one tutorial task, for example the four-stimulus
+  decoding example.
+- Show the delete action for the raw file and its embeddings, with the result.
+
+## Phases
+
+**Phase 0, spike.** A minimal sidecar loads `xtiny` or `tiny` on CPU and
+exposes `/embed` for a pre-processed tensor. Add `PerceptionClaim`, the
+`perception_out_of_memory` rejection and one outcome row through the resolver.
+Measure peak RSS. No UI.
+
+Exit: `engine_off_during_an_active_embed_stops_the_tree` passes, the process
+tree is dead, the claim is released, one outcome row has the canonical mapping,
+and the claim table is updated with measured values.
+
+**Phase 1, panel.** Consent, license gate, file upload, `load_processor`,
+encoder, embeddings and delete. Run one tutorial task end to end with a fixed
+input file, for example the EEG or MEG "which of 4 stimuli" example. The task
+proves that preprocessing works. Without it, the panel shows numbers that
+nobody can check.
+
+**v1 scope.** UBM does not run next to an LLM in v1. Phase 2 is removed, not
+deferred. A later RFC can add concurrency when a named user workflow needs a
+perception run and a chat run at the same time.
+
+## What not to do
+
+- Do not add UBM as a llama.cpp backend or a GGUF artifact.
+- Do not wire it into the virtual model router.
+- Do not let catalog discovery import it.
+- Do not treat a catalog card as a measured capability.
+- Do not ship the weights with Newton.
+- Do not show the panel before the license and consent gates.
+- Do not start the sidecar when the claim is rejected.
+
+## Blockers
+
+Phase 0 does not start until all four gates close. The state below is as of
+2026-12-11. A closed gate reopens if its test fails.
+
+| Gate | Acceptance | State |
+| --- | --- | --- |
+| Port ownership | PID ownership, startup orphan scan, and the alias plus weight hash handshake. `handshake_alias_must_match`, `alias_verdict_names_the_mismatch`, `verify_alias_rejects_another_weight_hash_with_a_typed_reason` and `verify_alias_rejects_a_stale_server_for_the_same_weights` pass. The load path returns `alias_mismatch` or `weight_hash_mismatch` before it marks the model loaded. | Closed |
+| Multi-page pagination | Catalog discovery writes every page, stores the resume cursor and reaches `Complete` on a multi-page run (`pagination_writes_every_page_and_stores_the_run_cursor`). | Closed |
+| Flaky `chat_rejected_while_off` | Option A below. | Open |
+| `complete` reachability | A `FakeHub` test writes every candidate and asserts `RunStatus::Complete` (`a_clean_run_with_every_candidate_written_is_complete`). | Closed |
+
+### Flaky off gate (Option A)
+
+- Gate: `chat_rejected_while_off_records_an_admission_outcome`.
+- Status: open.
+- Close criterion: 20 runs of the full suite on the same runner class that
+  produced the original failure, the parallel CI path, with zero failures.
+  Local runs alone do not close it.
+- If any run fails, reopen at once with the captured trace, even if the failure
+  does not reproduce.
+- No root cause is required to close under Option A. A failure artifact with a
+  timestamp, runner and trace is required to reopen.
+
+The sidecar's stop guarantee and its counters depend on these rules. A
+perception process that cannot be trusted to stop is not acceptable for health
+data.
+
+## Open questions
+
+- Sidecar wire protocol: HTTP on localhost or newline JSON over stdio.
+- Which device format comes first. EEG with a public fixture is the smallest
+  start.
+- Where embeddings live and how the UI proves deletion.
+- How to pin the PyTorch and processor versions without a large CPU wheel.

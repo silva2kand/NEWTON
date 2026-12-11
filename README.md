@@ -84,8 +84,22 @@ Design decisions are in the RFCs:
 - [RFC 0009](docs/rfc-0009-learning-loop-validation.md) — end-to-end mock learning loop.
 - [RFC 0010](docs/rfc-0010-speculative-lifecycle.md) — speculative decoding lifecycle.
 - [RFC 0011](docs/rfc-0011-model-catalog.md) — catalog snapshot, fit bands and import re-check.
+- [RFC 0012](docs/rfc-0012-ubm-perception-sidecar.md) — brain-signal perception sidecar (proposed).
 
 The sidecar wire format is in [PROTOCOL.md](protocol/PROTOCOL.md).
+
+## Brain signals (planned)
+
+[RFC 0012](docs/rfc-0012-ubm-perception-sidecar.md) plans a separate perception
+sidecar for brain recordings: EEG, MEG, iEEG, fMRI and fNIRS. This is research
+software, not a medical device. Do not use it to diagnose a condition, choose a
+treatment, or interpret a person's brain state for care. A clinician decides
+health questions.
+
+Processing stays on this machine. The user consents before a file is read, and
+raw files and embeddings are deleted together on request. The weights are
+CC BY-NC 4.0, non-commercial. Newton does not bundle them. The user starts the
+download after a clear warning.
 
 ## Build
 
