@@ -2598,6 +2598,8 @@ fn backend_failure_kind(error: &BackendError) -> PlanErrorKind {
     match error.failure() {
         Some(BackendFailure::Oom) => PlanErrorKind::Oom,
         Some(BackendFailure::ArtifactMismatch) => PlanErrorKind::ArtifactMismatch,
+        Some(BackendFailure::AliasMismatch) => PlanErrorKind::AliasMismatch,
+        Some(BackendFailure::WeightHashMismatch) => PlanErrorKind::WeightHashMismatch,
         Some(BackendFailure::Cancelled) => PlanErrorKind::Cancelled,
         Some(BackendFailure::RestoreFailed) => PlanErrorKind::RestoreFailed,
         Some(BackendFailure::BackendExited) => PlanErrorKind::BackendExited,
@@ -2800,6 +2802,7 @@ mod tests {
         separate_draft: AtomicBool,
         fail_draft: AtomicBool,
         long_stream: AtomicBool,
+        load_error_code: StdMutex<Option<String>>,
     }
 
     impl FlakyBackend {
@@ -2821,6 +2824,7 @@ mod tests {
                 separate_draft: AtomicBool::new(true),
                 fail_draft: AtomicBool::new(false),
                 long_stream: AtomicBool::new(false),
+                load_error_code: StdMutex::new(None),
             }
         }
 
@@ -2834,6 +2838,13 @@ mod tests {
 
         fn set_fail_oom(&self, value: bool) {
             self.fail_oom.store(value, Ordering::SeqCst);
+        }
+
+        fn set_load_error_code(&self, code: &str) {
+            *self
+                .load_error_code
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(code.to_string());
         }
 
         fn set_separate_draft(&self, value: bool) {
@@ -2913,6 +2924,14 @@ mod tests {
                         .open(&path)
                         .and_then(|mut file| file.write_all(b"changed"));
                     self.record("file_changed");
+                }
+                if let Some(code) = self
+                    .load_error_code
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    return Err(BackendError::new(code, "forced handshake failure"));
                 }
                 if self.fail_oom.load(Ordering::SeqCst) {
                     return Err(BackendError::new(
@@ -4931,6 +4950,41 @@ mod tests {
 
         let _ = std::fs::remove_file(variant_path);
         env.cleanup();
+    }
+
+    async fn assert_handshake_failure_row(code: &str) {
+        let env = TestEnv::new();
+        env.backend.fail_next.store(true, Ordering::SeqCst);
+        env.backend.set_load_error_code(code);
+        let error = env.load_fails().await;
+        assert_eq!(error.code, code, "the API must carry the typed code");
+
+        let outcomes = env.state.models.list_plan_outcomes(10).unwrap();
+        let row = outcomes
+            .iter()
+            .find(|row| row.stage == "backend_load" && row.status == "failed")
+            .expect("a failed load row");
+        assert_eq!(row.outcome, "failed");
+        assert_eq!(row.error_kind.as_deref(), Some(code));
+        assert_ne!(
+            row.error_kind.as_deref(),
+            Some("backend_exited"),
+            "a handshake failure is not a process exit"
+        );
+        assert_eq!(row.finish_reason, None);
+        assert_eq!(row.cancel_reason, None);
+        assert!(env.state.scheduler.reservations().is_empty());
+        env.cleanup();
+    }
+
+    #[tokio::test]
+    async fn alias_mismatch_is_recorded_as_a_typed_load_error() {
+        assert_handshake_failure_row("alias_mismatch").await;
+    }
+
+    #[tokio::test]
+    async fn weight_hash_mismatch_is_recorded_as_a_typed_load_error() {
+        assert_handshake_failure_row("weight_hash_mismatch").await;
     }
 
     #[tokio::test]

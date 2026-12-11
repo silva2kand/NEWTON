@@ -124,6 +124,7 @@ impl PeakMeasurementSource {
 #[serde(rename_all = "snake_case")]
 pub enum PlanErrorKind {
     InvalidRequest,
+    AliasMismatch,
     ArtifactMismatch,
     BackendExited,
     BackendUnavailable,
@@ -142,6 +143,7 @@ pub enum PlanErrorKind {
     EngineStopping,
     IncompleteStream,
     InterruptedByEngineOff,
+    WeightHashMismatch,
     #[serde(rename = "out_of_memory")]
     Oom,
     RestoreFailed,
@@ -160,6 +162,7 @@ impl PlanErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
+            Self::AliasMismatch => "alias_mismatch",
             Self::ArtifactMismatch => "artifact_mismatch",
             Self::BackendExited => "backend_exited",
             Self::BackendUnavailable => "backend_unavailable",
@@ -178,6 +181,7 @@ impl PlanErrorKind {
             Self::EngineStopping => "engine_stopping",
             Self::IncompleteStream => "incomplete_stream",
             Self::InterruptedByEngineOff => "interrupted_by_engine_off",
+            Self::WeightHashMismatch => "weight_hash_mismatch",
             Self::Oom => "out_of_memory",
             Self::RestoreFailed => "restore_failed",
             Self::SpeculativeNotReady => "speculative_not_ready",
@@ -393,6 +397,17 @@ pub struct PlanOutcomeFinish {
     pub completion_tokens: Option<u32>,
     pub actual_sha256: Option<String>,
     pub finished_at: i64,
+}
+
+/// Kinds that can only come from a backend load attempt. A row at another
+/// stage must not borrow them, and an admission row must not record them.
+fn load_only_error_kind(kind: PlanErrorKind) -> Option<OutcomeStage> {
+    match kind {
+        PlanErrorKind::AliasMismatch | PlanErrorKind::WeightHashMismatch => {
+            Some(OutcomeStage::BackendLoad)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1170,6 +1185,17 @@ impl ModelStore {
         outcome_id: i64,
         finish: &PlanOutcomeFinish,
     ) -> Result<(), ModelError> {
+        if let Some(kind) = finish.error_kind {
+            if let Some(required) = load_only_error_kind(kind) {
+                if finish.stage != required {
+                    return Err(ModelError::Invalid(format!(
+                        "{} is only valid at the {} stage",
+                        kind.as_str(),
+                        required.as_str()
+                    )));
+                }
+            }
+        }
         let connection = self.lock()?;
         let error_kind = finish.error_kind.map(PlanErrorKind::as_str);
         let peak_vram_mb = finish.peak_vram.map(|bytes| bytes / (1024 * 1024));
@@ -2699,6 +2725,60 @@ mod tests {
         for path in [first_path, second_path, variant_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn alias_error_kinds_are_backend_load_only() {
+        let (store, path) = open_store();
+        let start = PlanOutcomeStart {
+            plan_signature: "alias".into(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::BackendLoad,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: 0,
+        };
+        let id = store.start_plan_outcome(&start).unwrap();
+        let finish = |stage, kind| PlanOutcomeFinish {
+            status: OutcomeStatus::Failed,
+            stage,
+            outcome: "failed".into(),
+            error_kind: Some(kind),
+            cancel_reason: None,
+            finish_reason: None,
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: 0,
+        };
+
+        assert!(store
+            .finish_plan_outcome(
+                id,
+                &finish(OutcomeStage::Admission, PlanErrorKind::AliasMismatch)
+            )
+            .is_err());
+        assert!(store
+            .finish_plan_outcome(
+                id,
+                &finish(OutcomeStage::Admission, PlanErrorKind::WeightHashMismatch)
+            )
+            .is_err());
+        assert!(store
+            .finish_plan_outcome(
+                id,
+                &finish(OutcomeStage::BackendLoad, PlanErrorKind::AliasMismatch)
+            )
+            .is_ok());
+        cleanup(store, &path);
     }
 
     #[test]

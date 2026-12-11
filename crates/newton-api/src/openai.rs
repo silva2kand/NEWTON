@@ -851,6 +851,8 @@ fn error_kind_for(error: &BackendError) -> Option<PlanErrorKind> {
     match error.failure()? {
         BackendFailure::Oom => Some(PlanErrorKind::Oom),
         BackendFailure::ArtifactMismatch => Some(PlanErrorKind::ArtifactMismatch),
+        BackendFailure::AliasMismatch => Some(PlanErrorKind::AliasMismatch),
+        BackendFailure::WeightHashMismatch => Some(PlanErrorKind::WeightHashMismatch),
         BackendFailure::Cancelled => Some(PlanErrorKind::Cancelled),
         BackendFailure::RestoreFailed => Some(PlanErrorKind::RestoreFailed),
         BackendFailure::BackendExited => Some(PlanErrorKind::BackendExited),

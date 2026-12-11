@@ -7,6 +7,8 @@ use std::fmt;
 pub enum BackendFailure {
     Oom,
     ArtifactMismatch,
+    AliasMismatch,
+    WeightHashMismatch,
     Cancelled,
     RestoreFailed,
     BackendExited,
@@ -18,6 +20,8 @@ impl BackendFailure {
         match self {
             Self::Oom => "out_of_memory",
             Self::ArtifactMismatch => "artifact_mismatch",
+            Self::AliasMismatch => "alias_mismatch",
+            Self::WeightHashMismatch => "weight_hash_mismatch",
             Self::Cancelled => "cancelled",
             Self::RestoreFailed => "restore_failed",
             Self::BackendExited => "backend_exited",
@@ -105,6 +109,8 @@ impl BackendError {
         match self.code.as_str() {
             "out_of_memory" => Some(BackendFailure::Oom),
             "artifact_mismatch" => Some(BackendFailure::ArtifactMismatch),
+            "alias_mismatch" => Some(BackendFailure::AliasMismatch),
+            "weight_hash_mismatch" => Some(BackendFailure::WeightHashMismatch),
             "cancelled" => Some(BackendFailure::Cancelled),
             "restore_failed" => Some(BackendFailure::RestoreFailed),
             "backend_exited" => Some(BackendFailure::BackendExited),
@@ -151,6 +157,18 @@ mod tests {
             BackendError::new("load_failed", tail).failure(),
             Some(BackendFailure::Oom),
             "the classifier must inspect the tail, not one exact word"
+        );
+    }
+
+    #[test]
+    fn handshake_codes_keep_their_typed_kind() {
+        assert_eq!(
+            BackendError::new("alias_mismatch", "another process holds the port").failure(),
+            Some(BackendFailure::AliasMismatch)
+        );
+        assert_eq!(
+            BackendError::new("weight_hash_mismatch", "another artifact").failure(),
+            Some(BackendFailure::WeightHashMismatch)
         );
     }
 
