@@ -491,6 +491,7 @@ fn main() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => stop_engine(),
+                _ => {}
             }
         })
         .run(tauri::generate_context!());
