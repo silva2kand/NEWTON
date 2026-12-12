@@ -2597,6 +2597,7 @@ fn claim_rejection_error(rejection: &ClaimRejection, outcome_id: i64) -> ApiErro
 fn backend_failure_kind(error: &BackendError) -> PlanErrorKind {
     match error.failure() {
         Some(BackendFailure::Oom) => PlanErrorKind::Oom,
+        Some(BackendFailure::PerceptionOutOfMemory) => PlanErrorKind::PerceptionOutOfMemory,
         Some(BackendFailure::ArtifactMismatch) => PlanErrorKind::ArtifactMismatch,
         Some(BackendFailure::AliasMismatch) => PlanErrorKind::AliasMismatch,
         Some(BackendFailure::WeightHashMismatch) => PlanErrorKind::WeightHashMismatch,

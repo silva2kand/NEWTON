@@ -6,6 +6,7 @@ use std::fmt;
 #[serde(rename_all = "snake_case")]
 pub enum BackendFailure {
     Oom,
+    PerceptionOutOfMemory,
     ArtifactMismatch,
     AliasMismatch,
     WeightHashMismatch,
@@ -19,6 +20,7 @@ impl BackendFailure {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Oom => "out_of_memory",
+            Self::PerceptionOutOfMemory => "perception_out_of_memory",
             Self::ArtifactMismatch => "artifact_mismatch",
             Self::AliasMismatch => "alias_mismatch",
             Self::WeightHashMismatch => "weight_hash_mismatch",
@@ -108,6 +110,7 @@ impl BackendError {
     pub fn failure(&self) -> Option<BackendFailure> {
         match self.code.as_str() {
             "out_of_memory" => Some(BackendFailure::Oom),
+            "perception_out_of_memory" => Some(BackendFailure::PerceptionOutOfMemory),
             "artifact_mismatch" => Some(BackendFailure::ArtifactMismatch),
             "alias_mismatch" => Some(BackendFailure::AliasMismatch),
             "weight_hash_mismatch" => Some(BackendFailure::WeightHashMismatch),
@@ -169,6 +172,15 @@ mod tests {
         assert_eq!(
             BackendError::new("weight_hash_mismatch", "another artifact").failure(),
             Some(BackendFailure::WeightHashMismatch)
+        );
+    }
+
+    #[test]
+    fn perception_out_of_memory_keeps_its_kind() {
+        assert_eq!(
+            BackendError::new("perception_out_of_memory", "the perception claim does not fit")
+                .failure(),
+            Some(BackendFailure::PerceptionOutOfMemory)
         );
     }
 

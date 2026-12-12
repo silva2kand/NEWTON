@@ -146,6 +146,7 @@ pub enum PlanErrorKind {
     WeightHashMismatch,
     #[serde(rename = "out_of_memory")]
     Oom,
+    PerceptionOutOfMemory,
     RestoreFailed,
     SpeculativeNotReady,
     SpeculativeUnsupported,
@@ -183,6 +184,7 @@ impl PlanErrorKind {
             Self::InterruptedByEngineOff => "interrupted_by_engine_off",
             Self::WeightHashMismatch => "weight_hash_mismatch",
             Self::Oom => "out_of_memory",
+            Self::PerceptionOutOfMemory => "perception_out_of_memory",
             Self::RestoreFailed => "restore_failed",
             Self::SpeculativeNotReady => "speculative_not_ready",
             Self::SpeculativeUnsupported => "speculative_unsupported",
@@ -409,6 +411,7 @@ pub const ADMISSION_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
     PlanErrorKind::DraftArtifactMismatch,
     PlanErrorKind::DraftKvMetadataMissing,
     PlanErrorKind::DraftOutOfMemory,
+    PlanErrorKind::PerceptionOutOfMemory,
     PlanErrorKind::SpeculativeNotReady,
     PlanErrorKind::SpeculativeUnsupported,
     PlanErrorKind::TokenizerHashVersionMismatch,
@@ -2838,6 +2841,71 @@ mod tests {
         for path in [first_path, second_path, variant_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn perception_out_of_memory_is_admission_only() {
+        assert!(VocabularyInvariant::check_row(
+            "rejected",
+            "admission",
+            Some("perception_out_of_memory"),
+            None,
+            None,
+        )
+        .is_ok());
+        assert!(VocabularyInvariant::check_row(
+            "failed",
+            "backend_load",
+            Some("perception_out_of_memory"),
+            None,
+            None,
+        )
+        .is_err());
+
+        let (store, path) = open_store();
+        let start = PlanOutcomeStart {
+            plan_signature: "perception".into(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Admission,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: 0,
+        };
+        let id = store.start_plan_outcome(&start).unwrap();
+        let finish = PlanOutcomeFinish {
+            status: OutcomeStatus::Rejected,
+            stage: OutcomeStage::Admission,
+            outcome: "rejected".into(),
+            error_kind: Some(PlanErrorKind::PerceptionOutOfMemory),
+            cancel_reason: None,
+            finish_reason: None,
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: 0,
+        };
+        store.finish_plan_outcome(id, &finish).unwrap();
+
+        let rows = store.list_plan_outcomes(1).unwrap();
+        let row = &rows[0];
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.outcome, "rejected");
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some("perception_out_of_memory")
+        );
+        assert_eq!(row.stage, "admission");
+        assert_eq!(row.finish_reason, None);
+        assert_eq!(row.cancel_reason, None);
+        cleanup(store, &path);
     }
 
     #[test]

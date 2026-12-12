@@ -850,6 +850,7 @@ fn resolve_profile(
 fn error_kind_for(error: &BackendError) -> Option<PlanErrorKind> {
     match error.failure()? {
         BackendFailure::Oom => Some(PlanErrorKind::Oom),
+        BackendFailure::PerceptionOutOfMemory => Some(PlanErrorKind::PerceptionOutOfMemory),
         BackendFailure::ArtifactMismatch => Some(PlanErrorKind::ArtifactMismatch),
         BackendFailure::AliasMismatch => Some(PlanErrorKind::AliasMismatch),
         BackendFailure::WeightHashMismatch => Some(PlanErrorKind::WeightHashMismatch),
