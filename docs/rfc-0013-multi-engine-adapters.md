@@ -298,7 +298,30 @@ adapter starts:
   `weights_paged_in_bytes` is the subtree's read-from-storage byte delta
   for that run. mmap'd weights read through page faults land in that
   counter; the value is defined the same way cold and warm, which is what
-  the ratio's cause comparison needs.
+  the ratio's cause comparison needs. Three interpretation rules pin what
+  the number means before the adapter is built:
+- What the number counts. The adapter launches the engine directly, so the
+  sampled tree is the engine and its workers. The counter is therefore
+  "read bytes by the `strata-poly` process tree": weight page-ins dominate
+  it, but tokenizer, config and log reads are in there too and are bounded
+  and identical cold-to-warm. The interpretation is storage-read
+  amplification of the engine tree across one run — the delta between cold
+  and warm is what carries the cause, not an absolute weights-byte claim.
+  It is never presented as "exactly the weights that were paged in".
+- What "cold" means. After any previous run the OS page cache holds the
+  weights, and Windows gives Newton no reliable per-file cache purge, so a
+  "cold" run that was actually warm is a real failure mode. The cold
+  condition is: first generation after engine start, following at least
+  10 minutes idle with no runs — and `weights_paged_in_bytes` is recorded
+  on BOTH the cold and the warm row, so a reader can see whether the cache
+  was warm. A near-zero cold delta next to a near-zero warm delta proves
+  the cache was warm and that pair is not evidence about the resident
+  tier; the row says so instead of hiding it.
+- Sampling and lifetime. The counters are 64-bit and monotonic for the
+  process lifetime; the adapter samples at generation start and end, never
+  across the process lifetime, and an engine restart begins a new process
+  with fresh counters. Phase 1's magnitudes do not approach a wrap.
+
 - Fallback, and it must be stated this plainly if it is ever taken: the
   exit criterion is the ratio alone, and the cause is inferred from the
   design — the resident tier exists and is configured — rather than
