@@ -85,6 +85,12 @@ pub struct BackendCapabilities {
     /// capability it has not declared.
     #[serde(default)]
     pub exact_token_count: bool,
+    /// True when `count_prompt_tokens` is local and cheap: the backend keeps
+    /// its own tokenizer, so counting a prompt costs no round trip and the
+    /// 80 percent estimate gate does not apply — Newton counts always. A
+    /// round-trip backend keeps the gate.
+    #[serde(default)]
+    pub counts_locally: bool,
     #[serde(default)]
     pub max_context_length: Option<u32>,
     /// Speculation the backend runs inside the target model itself, such as

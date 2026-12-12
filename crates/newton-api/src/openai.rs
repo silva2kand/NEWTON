@@ -180,14 +180,19 @@ async fn ensure_context_for_prompt(
         // not grow a model that this request did not name.
         return Ok(CountMethod::Estimated);
     }
+    let capabilities = loaded.backend.capabilities();
     let mut needed = estimated_prompt_tokens(messages);
     let mut method = CountMethod::Estimated;
     // The estimate overcounts by a third or more. Ask the backend's tokenizer
     // once the estimate is near the decision that matters, so a short prompt
     // never pays the round trip: below 80 percent of the loaded context the
-    // estimate cannot change the outcome.
+    // estimate cannot change the outcome. A backend that counts locally pays
+    // no round trip at all, so the gate does not apply to it and it counts
+    // always.
     let threshold = loaded.plan.context_tokens * 4 / 5;
-    if needed >= threshold && loaded.backend.capabilities().exact_token_count {
+    if (capabilities.counts_locally || needed >= threshold)
+        && capabilities.exact_token_count
+    {
         if let Some(count) = loaded.backend.count_prompt_tokens(messages).await {
             tracing::info!(estimate = needed, exact = count, "the backend counted the prompt");
             needed = count;
@@ -1266,6 +1271,9 @@ mod tests {
         spec_source_mtp: bool,
         /// When set, the backend declares the prompt-slot-cache capability.
         reports_prompt_cache: bool,
+        /// When set, the backend declares `counts_locally`: the estimate
+        /// gate does not apply and every prompt is counted.
+        counts_locally: bool,
         /// The slot-cache count the Finished event reports. `None` keeps the
         /// event's `None`.
         reported_prompt_cache: Option<u32>,
@@ -1286,6 +1294,7 @@ mod tests {
                 max_prompt_tokens: None,
                 spec_source_mtp: false,
                 reports_prompt_cache: false,
+                counts_locally: false,
                 reported_prompt_cache: None,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
@@ -1313,6 +1322,7 @@ mod tests {
                 capabilities.spec_source = Some(SpecSource::BackendMtp);
             }
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
+            capabilities.counts_locally = self.counts_locally;
             capabilities
         }
 
@@ -2015,6 +2025,39 @@ mod tests {
         cleanup(state, &db_path);
     }
 
+
+    #[tokio::test]
+    async fn a_local_counter_counts_always_without_the_gate() {
+        let (state, db_path, record) = test_state();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        let token_calls = scripted.token_calls.clone();
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(3_000);
+        scripted.counts_locally = true;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        // The same short prompt that skips the round trip for an HTTP
+        // backend is counted here: local counting is free, so the gate does
+        // not apply and the row says exact.
+        let response = crate::app(state.clone())
+            .oneshot(chat_request(false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            1,
+            "a local counter counts every prompt, short ones included"
+        );
+        let row = inference_row(&state);
+        assert_eq!(row.count_method.as_deref(), Some("exact"));
+
+        cleanup(state, &db_path);
+    }
 
     #[tokio::test]
     async fn near_limit_prompt_calls_tokenize() {

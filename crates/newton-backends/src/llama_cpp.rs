@@ -661,6 +661,9 @@ impl InferenceBackend for LlamaCppBackend {
             // The Finished event carries the slot-cache count, so the row can
             // say what the cache served.
             reports_prompt_cache: true,
+            // Counting goes through the /tokenize round trip, so the 80
+            // percent estimate gate applies.
+            counts_locally: false,
         }
     }
 
