@@ -95,8 +95,13 @@ Exit test, all on this machine:
    - Cold: first run after `newtond` start, after at least 10 minutes idle
      with no runs, resident tier enabled.
    - Warm: the second run immediately after, same prompt.
-   - Targets on the 35B MoE on this card: cold TTFT 12–15 s, warm TTFT
-     7–8 s, gap 5–8 s.
+   - Primary target, a ratio so the test does not bake this machine's model
+     load time in: `cold_ttft_after_idle / warm_ttft <= 2x`. Today's
+     baseline is 4.2x (29.6 s cold against 7.1 s warm); Phase 1 must halve
+     it.
+   - Secondary, a sanity cap on this machine: cold TTFT at most 20 s for the
+     35B MoE at 30/40 layers. A slower disk must not fail the ratio for the
+     wrong reason, and a fast disk must not hide a missing resident tier.
    - Fail if cold TTFT stays at 29.6 s even when warm improves from 7.1 s to
      6 s. Warm improvement alone does not solve the agent problem: the slot
      cache covered 26.6% of the prompt, and the other 73.4% is re-prefilled
@@ -104,6 +109,10 @@ Exit test, all on this machine:
    - Also assert the `resident_bytes` the adapter reports stays above the
      configured resident threshold after the idle period. The OS page cache
      alone does not count as a resident tier; the adapter must pin its own.
+   - Record the cause beside the ratio when the backend exposes it:
+     `weights_paged_in_bytes` or major page faults. Today llama.cpp exposes
+     neither, so the ratio runs without the cause — a `strata_poly` run must
+     supply it, because a ratio without the cause is still a symptom.
 
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
@@ -195,7 +204,12 @@ the estimated warning. No adapter may return an exact rejection body with
 
 Every adapter in this RFC — `strata_poly`, `edge0_pack`, `basalt_pack`,
 `airllm_sidecar` — must either implement `count_prompt_tokens` or declare
-`exact_token_count = false` with its fallback behaviour spelled out.
+`exact_token_count = false` with its fallback behaviour spelled out. When the
+Rust BPE tokenizer lands, the declaration becomes per-format rather than
+per-backend (`gguf_with_bpe`): a backend whose formats all ship the BPE
+metadata counts exactly; one that also serves formats without it must keep
+the per-format split, so the adapter table in this RFC does not need a
+rewrite.
 
 A rejection for a prompt that cannot fit is machine-actionable, and the
 arithmetic is pinned:

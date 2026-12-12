@@ -707,6 +707,21 @@ pub async fn chat_completions(
             "the loaded model changed before the chat started; retrying"
         );
     };
+    // A switch decided on an estimate, because the new model's tokenizer was
+    // not loaded yet. Now it is: one count against the loaded backend turns
+    // the row's `estimated` into an honest `exact` for the near-limit case,
+    // and feeds the real size into the context floor. The generation itself
+    // stays with the backend's own judgment.
+    if count_used == CountMethod::Estimated
+        && needed >= loaded.plan.context_tokens * 4 / 5
+        && loaded.backend.capabilities().exact_token_count
+    {
+        if let Some(exact) = loaded.backend.count_prompt_tokens(&messages).await {
+            tracing::info!(estimate = needed, exact, "the loaded backend counted the prompt");
+            state.note_prompt_context(exact);
+            count_used = CountMethod::Exact;
+        }
+    };
     let profile = resolve_profile(&state, profile_id, virtual_model_id, capability)?;
 
     if let Some(profile) = &profile {
@@ -1893,12 +1908,36 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Db", 8_192))
             .unwrap();
-        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend::new());
+        // The switch resolves the backend from the registry, so the scripted
+        // backend must be the one the registry holds. Its tokenizer counts
+        // the prompt after the load.
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(7_000);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        // Rebuild the state with the scripted backend in the registry: the
+        // switch resolves the backend from the registry, so the registry
+        // must hold the one that counts.
+        let db_file = db_path.clone();
+        drop(state);
+        let store = ModelStore::open(&db_file).unwrap();
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend.clone());
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
         *state.loaded.write().await = Some(loaded(backend, first));
 
-        // The estimate overshoots model B's largest context, and the mock
-        // cannot count. An estimate alone must never refuse: load B, and the
-        // backend judges.
+        // The estimate overshoots model B's largest context. An estimate
+        // alone must never refuse: load B, count exactly, and the backend
+        // judges.
         let request = json!({
             "model": second.name,
             "messages": [{ "role": "user", "content": "x".repeat(60_000) }],
@@ -1919,6 +1958,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let loaded_id = state.loaded.read().await.as_ref().unwrap().record.id;
         assert_eq!(loaded_id, second.id, "the switch must have happened");
+        // The request decided on an estimate, but the backend counted after
+        // the load: the row must say exact, never estimated.
+        let rows = state.models.list_plan_outcomes(10).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.status == "ok" && row.model_id == Some(second.id))
+            .expect("the run must own a row");
+        assert_eq!(row.count_method.as_deref(), Some("exact"));
 
         cleanup(state, &db_path);
     }
