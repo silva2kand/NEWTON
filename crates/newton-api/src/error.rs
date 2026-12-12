@@ -14,6 +14,9 @@ pub struct ApiError {
     pub code: String,
     pub message: String,
     pub details: BTreeMap<String, serde_json::Value>,
+    /// Seconds the client should wait before it retries. Set on a 429 the
+    /// client is expected to retry, and rendered as a `Retry-After` header.
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -27,6 +30,23 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             details: BTreeMap::new(),
+            retry_after: None,
+        }
+    }
+
+    /// A request the client should retry later. Agent frameworks retry a 429
+    /// that carries `Retry-After`; they do not retry a 409.
+    pub fn retry_later(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retry_after: u64,
+    ) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: code.into(),
+            message: message.into(),
+            details: BTreeMap::new(),
+            retry_after: Some(retry_after),
         }
     }
 
@@ -75,7 +95,16 @@ impl IntoResponse for ApiError {
                 map.insert(key, value);
             }
         }
-        (self.status, Json(json!({ "error": error }))).into_response()
+        let body = Json(json!({ "error": error }));
+        match self.retry_after {
+            Some(seconds) => (
+                self.status,
+                [("retry-after", seconds.to_string())],
+                body,
+            )
+                .into_response(),
+            None => (self.status, body).into_response(),
+        }
     }
 }
 
@@ -102,6 +131,7 @@ impl From<BackendError> for ApiError {
             code: error.code,
             message: error.message,
             details,
+            retry_after: None,
         }
     }
 }

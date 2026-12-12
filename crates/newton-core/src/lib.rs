@@ -10,6 +10,7 @@ pub mod error;
 pub mod hardware;
 pub mod profile;
 pub mod protocol;
+pub mod process_tree;
 pub mod registry;
 pub mod scheduler;
 pub mod speculative;

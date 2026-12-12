@@ -783,6 +783,17 @@ impl InferenceBackend for LlamaCppBackend {
                 ),
             )
         })?;
+        // A killed `newtond` cannot run cleanup, so a plain kill orphaned
+        // llama-server with the port and the GPU memory held. The job object
+        // dies with this process and takes the whole server tree with it.
+        match child.raw_handle() {
+            Some(handle) => {
+                if let Err(error) = newton_core::process_tree::bind_raw_handle_to_job(handle) {
+                    tracing::warn!(error = %error, "llama-server is not in a job object");
+                }
+            }
+            None => tracing::warn!("llama-server has no process handle for a job object"),
+        }
         if let Some(stderr) = child.stderr.take() {
             let tail = stderr_tail.clone();
             tokio::spawn(async move {
@@ -953,6 +964,10 @@ impl InferenceBackend for LlamaCppBackend {
             "top_p": request.top_p,
             "max_tokens": request.max_tokens,
             "stop": request.stop,
+            // An agent resends the whole conversation every turn. The slot
+            // cache keeps the common prefix, so each turn prefills only the
+            // new suffix instead of the full history again.
+            "cache_prompt": true,
             "stream_options": { "include_usage": true },
         });
         // Tool schemas go to the engine unchanged. A model that was not trained
@@ -996,6 +1011,7 @@ impl InferenceBackend for LlamaCppBackend {
             let mut buffer = String::new();
             let mut completion_tokens = 0u32;
             let mut prompt_tokens: Option<u32> = None;
+            let mut cached_tokens: Option<u32> = None;
             let mut reported_completion: Option<u32> = None;
             let mut finish_reason = FinishReason::Stop;
             let mut tool_calls: Vec<Value> = Vec::new();
@@ -1041,12 +1057,15 @@ impl InferenceBackend for LlamaCppBackend {
                         let Ok(value) = serde_json::from_str::<Value>(data) else {
                             continue;
                         };
-                        let (usage_prompt, usage_completion) = parse_usage(&value);
+                        let (usage_prompt, usage_completion, usage_cached) = parse_usage(&value);
                         if usage_prompt.is_some() {
                             prompt_tokens = usage_prompt;
                         }
                         if usage_completion.is_some() {
                             reported_completion = usage_completion;
+                        }
+                        if usage_cached.is_some() {
+                            cached_tokens = usage_cached;
                         }
                         if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
                             finish_reason = if reason == "length" {
@@ -1109,6 +1128,7 @@ impl InferenceBackend for LlamaCppBackend {
                     request_id,
                     finish_reason,
                     prompt_tokens,
+                    prompt_tokens_cached: cached_tokens,
                     completion_tokens: reported_completion.unwrap_or(completion_tokens),
                 })
                 .await;
@@ -1279,11 +1299,14 @@ fn delta_text(delta: &Value) -> Option<&str> {
         .find_map(|field| delta[field].as_str().filter(|text| !text.is_empty()))
 }
 
-fn parse_usage(value: &Value) -> (Option<u32>, Option<u32>) {
+fn parse_usage(value: &Value) -> (Option<u32>, Option<u32>, Option<u32>) {
     let usage = &value["usage"];
     (
         usage["prompt_tokens"].as_u64().map(|value| value as u32),
         usage["completion_tokens"].as_u64().map(|value| value as u32),
+        usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .map(|value| value as u32),
     )
 }
 
@@ -1647,12 +1670,21 @@ mod tests {
     #[test]
     fn parses_stream_usage_without_inventing_zero() {
         let without = json!({ "choices": [] });
-        assert_eq!(parse_usage(&without), (None, None));
+        assert_eq!(parse_usage(&without), (None, None, None));
         let with = json!({
             "choices": [],
             "usage": { "prompt_tokens": 44, "completion_tokens": 16, "total_tokens": 60 }
         });
-        assert_eq!(parse_usage(&with), (Some(44), Some(16)));
+        assert_eq!(parse_usage(&with), (Some(44), Some(16), None));
+        let cached = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 44,
+                "completion_tokens": 16,
+                "prompt_tokens_details": { "cached_tokens": 40 }
+            }
+        });
+        assert_eq!(parse_usage(&cached), (Some(44), Some(16), Some(40)));
     }
 
     #[test]

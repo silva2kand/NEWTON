@@ -185,6 +185,7 @@ impl InferenceBackend for MockBackend {
                     finish_reason,
                     prompt_tokens: Some(prompt.split_whitespace().count() as u32),
                     completion_tokens: produced,
+                    prompt_tokens_cached: None,
                 })
                 .await;
         });

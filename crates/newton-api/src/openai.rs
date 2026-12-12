@@ -170,8 +170,15 @@ async fn ensure_context_for_prompt(
     }
     let profile = profile_for_prompt(&loaded.record, needed)?;
     if state.active_generation_count() > 0 {
-        return Err(ApiError::conflict(
-            "a generation is active; wait for it or call POST /v1/newton/cancel before a larger context is loaded",
+        // A 409 reads as fatal to an agent client; a 429 with `Retry-After`
+        // is the one error every framework retries.
+        return Err(state.reject_chat_for_busy(
+            PlanErrorKind::ContextGrowRequired,
+            ApiError::retry_later(
+                "context_grow_required",
+                "a generation is active; the context grow waits for it, so send this request again",
+                RETRY_AFTER_SECS,
+            ),
         ));
     }
     tracing::info!(
@@ -241,8 +248,13 @@ async fn load_requested_model(
         return Ok(Some(target.id));
     }
     if state.active_generation_count() > 0 {
-        return Err(ApiError::conflict(
-            "a generation is active; wait for it or call POST /v1/newton/cancel before switching models",
+        return Err(state.reject_chat_for_busy(
+            PlanErrorKind::ModelSwitchInProgress,
+            ApiError::retry_later(
+                "model_switch_in_progress",
+                "a generation is active; the model switch waits for it, so send this request again",
+                RETRY_AFTER_SECS,
+            ),
         ));
     }
     // Keep the context a long prompt needed, capped by what this model can
@@ -286,6 +298,9 @@ struct RunGuard {
     streamed_tokens: AtomicU32,
     ttft_ms: AtomicU64,
     finished: AtomicBool,
+    /// Prompt tokens the backend reported as served from its slot cache.
+    /// `-1` is unknown; the backend may not report the count at all.
+    prompt_tokens_cached: std::sync::atomic::AtomicI32,
     started: Instant,
 }
 
@@ -321,6 +336,7 @@ impl RunGuard {
             streamed_tokens: AtomicU32::new(0),
             ttft_ms: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            prompt_tokens_cached: std::sync::atomic::AtomicI32::new(-1),
             started,
         };
         state.register_generation(
@@ -345,6 +361,13 @@ impl RunGuard {
         self.streamed_tokens.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The backend reported how much of the prompt came from its slot cache.
+    /// `None` means it did not report a count.
+    fn note_prompt_cache(&self, cached: Option<u32>) {
+        let value = cached.map_or(-1, |cached| i32::try_from(cached).unwrap_or(-1));
+        self.prompt_tokens_cached.store(value, Ordering::SeqCst);
+    }
+
     fn finish(
         &self,
         signal: TerminalSignal,
@@ -361,6 +384,12 @@ impl RunGuard {
         let commit = self.resolver.resolve(signal);
         if !commit.first {
             return commit.row;
+        }
+        // The usage count from the backend is the real prompt size, not the
+        // chars-over-three estimate. It raises the context floor for the next
+        // load, so a later switch keeps the room this prompt needed.
+        if let Some(prompt) = prompt_tokens {
+            self.state.note_prompt_context(prompt);
         }
         let now = Instant::now();
         let ttft_ms = match self.ttft_ms.load(Ordering::SeqCst) {
@@ -394,6 +423,10 @@ impl RunGuard {
             peak_ram,
             peak_measurement_source: peak_source,
             prompt_tokens,
+            prompt_tokens_cached: match self.prompt_tokens_cached.load(Ordering::SeqCst) {
+                -1 => None,
+                value => Some(value.max(0) as u32),
+            },
             completion_tokens: Some(completion_tokens),
             actual_sha256: None,
             finished_at: now_secs() as i64,
@@ -477,13 +510,27 @@ fn peaks_from_delta(
 
 /// The answer cap when neither the request nor the profile sets one.
 /// Reasoning tokens count toward this cap, so 512 cut Qwen-style models off.
-const DEFAULT_CHAT_MAX_TOKENS: u32 = 8_192;
+/// Seconds a deferred chat tells the client to wait before it retries. A load
+/// takes tens of seconds, so the client retries a few times before the switch
+/// or grow finishes.
+const RETRY_AFTER_SECS: u64 = 5;
 
-fn resolve_max_tokens(requested: Option<u32>, profile_default: Option<u32>) -> u32 {
+/// The reply cap. The request wins, then the profile default. With neither,
+/// the model gets the rest of its context: an agent that writes a long file
+/// must not stop at 8,192 with `finish_reason: length`. Every cap stays under
+/// the context minus the prompt, so a runaway generation cannot overrun the
+/// window the engine planned for.
+fn resolve_max_tokens(
+    requested: Option<u32>,
+    profile_default: Option<u32>,
+    context_tokens: u32,
+    prompt_tokens: u32,
+) -> u32 {
+    let ceiling = context_tokens.saturating_sub(prompt_tokens).max(1);
     requested
         .or(profile_default)
-        .unwrap_or(DEFAULT_CHAT_MAX_TOKENS)
-        .clamp(1, 32_768)
+        .unwrap_or(ceiling)
+        .clamp(1, ceiling)
 }
 
 pub async fn chat_completions(
@@ -584,6 +631,8 @@ pub async fn chat_completions(
     let max_tokens = resolve_max_tokens(
         max_tokens,
         generation_defaults.and_then(|generation| generation.max_tokens),
+        loaded.plan.context_tokens,
+        needed,
     );
     let temperature = temperature
         .or_else(|| generation_defaults.and_then(|generation| generation.temperature))
@@ -701,9 +750,11 @@ pub async fn chat_completions(
                     Some(GenerationEvent::Finished {
                         finish_reason,
                         prompt_tokens,
+                        prompt_tokens_cached,
                         completion_tokens,
                         ..
                     }) => {
+                        run.note_prompt_cache(prompt_tokens_cached);
                         let signal = if finish_reason == FinishReason::Cancelled {
                             TerminalSignal::Ended
                         } else {
@@ -773,7 +824,15 @@ pub async fn chat_completions(
         };
 
         return Ok(Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
+            .keep_alive(
+                // A slow prefill leaves the stream silent for tens of seconds.
+                // An agent client that reads nothing for that long drops the
+                // connection, and the drop cancels a run that was alive. The
+                // comment line is valid SSE and every parser skips it.
+                KeepAlive::new()
+                    .interval(std::time::Duration::from_secs(5))
+                    .text("keepalive"),
+            )
             .into_response());
     }
 
@@ -781,6 +840,7 @@ pub async fn chat_completions(
     let mut content = String::new();
     let mut finish_reason = FinishReason::Stop;
     let mut prompt_tokens: Option<u32> = None;
+    let mut prompt_tokens_cached: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut backend_error: Option<BackendError> = None;
     let mut tool_calls: Vec<Value> = Vec::new();
@@ -799,12 +859,14 @@ pub async fn chat_completions(
             GenerationEvent::Finished {
                 finish_reason: reason,
                 prompt_tokens: prompt,
+                prompt_tokens_cached: cached,
                 completion_tokens: completion,
                 ..
             } => {
                 saw_finished = reason != FinishReason::Cancelled;
                 finish_reason = reason;
                 prompt_tokens = prompt;
+                prompt_tokens_cached = cached;
                 completion_tokens = completion;
             }
             GenerationEvent::Error { error, .. } => {
@@ -833,6 +895,7 @@ pub async fn chat_completions(
     } else {
         TerminalSignal::Ended
     };
+    run.note_prompt_cache(prompt_tokens_cached);
     let terminal = run.finish(signal, prompt_tokens, completion_tokens);
 
     // A client that gets a call must see `tool_calls` and no prose. OpenAI
@@ -991,6 +1054,9 @@ mod tests {
         FinishThenCloseOnCancel,
         ToolCall,
         Answer,
+        /// Sleep before the first token, so the SSE layer must keep the client
+        /// alive while the prefill runs.
+        SlowFirstToken,
     }
 
     /// A backend that scripts the end of a run without a real model.
@@ -1106,6 +1172,29 @@ mod tests {
                                 finish_reason: FinishReason::Stop,
                                 prompt_tokens: Some(1),
                                 completion_tokens: 2,
+                                prompt_tokens_cached: None,
+                            })
+                            .await;
+                        finished.store(true, Ordering::SeqCst);
+                    }
+                    ScriptMode::SlowFirstToken => {
+                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        for (index, text) in ["It is ", "22 C."].into_iter().enumerate() {
+                            let _ = sender
+                                .send(GenerationEvent::Token {
+                                    request_id: task_id.clone(),
+                                    text: text.to_string(),
+                                    index: index as u32,
+                                })
+                                .await;
+                        }
+                        let _ = sender
+                            .send(GenerationEvent::Finished {
+                                request_id: task_id,
+                                finish_reason: FinishReason::Stop,
+                                prompt_tokens: Some(1),
+                                completion_tokens: 2,
+                                prompt_tokens_cached: None,
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1130,6 +1219,7 @@ mod tests {
                                 finish_reason: FinishReason::Stop,
                                 prompt_tokens: Some(1),
                                 completion_tokens: 1,
+                                prompt_tokens_cached: None,
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1141,6 +1231,7 @@ mod tests {
                                 finish_reason: FinishReason::Stop,
                                 prompt_tokens: Some(1),
                                 completion_tokens: 1,
+                                prompt_tokens_cached: None,
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1266,6 +1357,16 @@ mod tests {
         rows.into_iter().next().unwrap()
     }
 
+    fn rejected_row(state: &Arc<AppState>) -> PlanOutcomeRecord {
+        state
+            .models
+            .list_plan_outcomes(10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.status == "rejected")
+            .expect("one rejected admission row")
+    }
+
     fn cleanup(state: Arc<AppState>, db_path: &std::path::Path) {
         drop(state);
         let _ = std::fs::remove_file(db_path);
@@ -1275,10 +1376,17 @@ mod tests {
 
     #[test]
     fn requested_or_profile_max_tokens_win_and_stay_in_range() {
-        assert_eq!(resolve_max_tokens(Some(64), None), 64);
-        assert_eq!(resolve_max_tokens(None, Some(2_048)), 2_048);
-        assert_eq!(resolve_max_tokens(Some(0), None), 1);
-        assert_eq!(resolve_max_tokens(Some(40_000), None), 32_768);
+        // The context minus the prompt is the ceiling for every cap.
+        assert_eq!(resolve_max_tokens(Some(64), None, 32_768, 0), 64);
+        assert_eq!(resolve_max_tokens(None, Some(2_048), 32_768, 0), 2_048);
+        assert_eq!(resolve_max_tokens(Some(0), None, 32_768, 0), 1);
+        // Without a request or a profile, the model gets the rest of its
+        // context, not a fixed 8,192.
+        assert_eq!(resolve_max_tokens(None, None, 32_768, 1_000), 31_768);
+        // A cap never exceeds the context, even when the request asks for it.
+        assert_eq!(resolve_max_tokens(Some(40_000), None, 32_768, 1_000), 31_768);
+        // A prompt that fills the context leaves at least one token.
+        assert_eq!(resolve_max_tokens(None, None, 4_096, 4_096), 1);
     }
 
     #[test]
@@ -1306,6 +1414,119 @@ mod tests {
         };
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(state.engine_state().await, EngineState::On);
+
+        drop(run);
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_context_grow_while_a_run_is_active_is_a_429_with_retry_after() {
+        let (state, db_path, _record) = test_state();
+        let dir = db_path.parent().unwrap();
+        // The fixture's own context is too small to grow within; a copy that
+        // declares 8,192 gives the prompt room between the 4,096 plan and the
+        // 8,192 performance target.
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cc", 8_192))
+            .unwrap();
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let loaded_model = loaded(backend, record);
+        let run = RunGuard::start(&state, &loaded_model, None, CancellationToken::new()).unwrap();
+        *state.loaded.write().await = Some(loaded_model);
+
+        // The test model loads with a 4,096-token context; a prompt far past
+        // it needs a grow, and the active run must defer it, not fail it.
+        let request = json!({
+            "model": "mock",
+            "messages": [{ "role": "user", "content": "x".repeat(16_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("5"),
+            "the client needs a retry-after it can honor"
+        );
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "context_grow_required");
+
+        let row = rejected_row(&state);
+        assert_eq!(row.stage, "admission");
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some("context_grow_required"),
+            "the deferral must leave a canonical admission row"
+        );
+
+        drop(run);
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_while_a_run_is_active_is_a_429_with_retry_after() {
+        let (state, db_path, _record) = test_state();
+        let dir = db_path.parent().unwrap();
+        // The fixture names itself "Hf", so each copy takes a two-letter name
+        // of the same length, and the store keeps two records.
+        let first = state
+            .models
+            .import_gguf(&model_with_context(dir, "Aa", 8_192))
+            .unwrap();
+        let second = state
+            .models
+            .import_gguf(&model_with_context(dir, "Bb", 8_192))
+            .unwrap();
+        assert_ne!(first.id, second.id, "the switch must name another model");
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let loaded_model = loaded(backend, first);
+        let run = RunGuard::start(&state, &loaded_model, None, CancellationToken::new()).unwrap();
+        *state.loaded.write().await = Some(loaded_model);
+
+        let request = json!({
+            "model": second.name,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "model_switch_in_progress");
+
+        let row = rejected_row(&state);
+        assert_eq!(row.stage, "admission");
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some("model_switch_in_progress")
+        );
 
         drop(run);
         cleanup(state, &db_path);
@@ -1644,7 +1865,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_without_max_tokens_sends_the_reasoning_safe_default() {
+    async fn chat_without_max_tokens_gets_the_rest_of_the_context() {
         let (state, db_path, record) = test_state();
         let backend = Arc::new(ScriptedBackend::new(ScriptMode::CloseImmediately));
         let as_trait: Arc<dyn InferenceBackend> = backend.clone();
@@ -1667,12 +1888,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        // Qwen4 used about 2,000 completion tokens on a long prompt. The old
-        // 512 cap cut it off, so the chat must send a much larger default.
+        // Without a cap the model gets the rest of its context: the plan
+        // holds 4,096 tokens and the prompt estimate is 9, so the backend
+        // must see 4,087, not a fixed default.
         assert_eq!(
             backend.last_max_tokens.load(Ordering::SeqCst),
-            8_192,
-            "the chat must send the default cap to the backend"
+            4_087,
+            "the chat must send the context-minus-prompt cap to the backend"
         );
 
         drop(response);
@@ -1953,6 +2175,34 @@ mod tests {
         }
         assert_eq!(streamed_index, Some(json!(0)), "the delta must carry its index");
         assert_eq!(finish_reason, Some(json!("tool_calls")));
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_token_still_streams_keepalives_and_the_answer() {
+        let (state, db_path, record) = test_state();
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(ScriptedBackend::new(ScriptMode::SlowFirstToken));
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let response = crate::app(state.clone())
+            .oneshot(chat_request(true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+
+        assert!(
+            text.contains(": keepalive"),
+            "the silent prefill must send keepalive comments: {text}"
+        );
+        assert!(
+            text.contains("It is "),
+            "the run must still answer after the keepalives: {text}"
+        );
+        assert!(text.contains("[DONE]"), "the stream must end: {text}");
 
         cleanup(state, &db_path);
     }

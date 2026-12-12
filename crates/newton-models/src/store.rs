@@ -133,6 +133,12 @@ pub enum PlanErrorKind {
     ClaimInvalidRequest,
     ClaimOutOfMemory,
     ClaimUnsupported,
+    /// A chat request asked for a context grow while a generation held the
+    /// engine. The client must retry after the reload.
+    ContextGrowRequired,
+    /// A chat request named another model while a generation held the engine.
+    /// The client must retry after the switch.
+    ModelSwitchInProgress,
     DraftArtifactMismatch,
     DraftKvMetadataMissing,
     DraftOutOfMemory,
@@ -172,6 +178,8 @@ impl PlanErrorKind {
             Self::ClaimInvalidRequest => "claim_invalid_request",
             Self::ClaimOutOfMemory => "claim_out_of_memory",
             Self::ClaimUnsupported => "claim_unsupported",
+            Self::ContextGrowRequired => "context_grow_required",
+            Self::ModelSwitchInProgress => "model_switch_in_progress",
             Self::DraftArtifactMismatch => "draft_artifact_mismatch",
             Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
             Self::DraftOutOfMemory => "draft_out_of_memory",
@@ -396,6 +404,9 @@ pub struct PlanOutcomeFinish {
     pub peak_ram: Option<u64>,
     pub peak_measurement_source: PeakMeasurementSource,
     pub prompt_tokens: Option<u32>,
+    /// How many prompt tokens the backend served from its slot cache. `None`
+    /// when the backend does not report it.
+    pub prompt_tokens_cached: Option<u32>,
     pub completion_tokens: Option<u32>,
     pub actual_sha256: Option<String>,
     pub finished_at: i64,
@@ -408,6 +419,8 @@ pub const ADMISSION_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
     PlanErrorKind::ClaimInvalidRequest,
     PlanErrorKind::ClaimOutOfMemory,
     PlanErrorKind::ClaimUnsupported,
+    PlanErrorKind::ContextGrowRequired,
+    PlanErrorKind::ModelSwitchInProgress,
     PlanErrorKind::DraftArtifactMismatch,
     PlanErrorKind::DraftKvMetadataMissing,
     PlanErrorKind::DraftOutOfMemory,
@@ -532,6 +545,7 @@ pub struct PlanOutcomeRecord {
     pub admission_free_vram_bytes: Option<u64>,
     pub load_free_ram_bytes: Option<u64>,
     pub load_free_vram_bytes: Option<u64>,
+    pub prompt_tokens_cached: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1323,10 +1337,10 @@ impl ModelStore {
                  ttft_ms = ?7, tok_per_s = ?8, peak_vram = ?9, peak_ram = ?10,
                  peak_vram_mb = ?11, peak_ram_mb = ?12,
                  peak_measurement_source = ?13, prompt_tokens = ?14,
-                 completion_tokens = ?15, actual_sha256 = ?16,
+                 prompt_tokens_cached = ?18, completion_tokens = ?15, actual_sha256 = ?16,
                  target_artifact_sha256 = COALESCE(target_artifact_sha256, expected_sha256),
                  finished_at = ?17
-             WHERE id = ?18",
+             WHERE id = ?19",
             params![
                 finish.outcome,
                 finish.status.as_str(),
@@ -1345,6 +1359,7 @@ impl ModelStore {
                 finish.completion_tokens,
                 finish.actual_sha256,
                 finish.finished_at,
+                finish.prompt_tokens_cached,
                 outcome_id
             ],
             outcome_id,
@@ -1558,7 +1573,8 @@ impl ModelStore {
                  finish_reason, moe_plan_id, moe_cap_reason, warnings_json,
                  draft_artifact_sha256, started_at, finished_at, recorded_at,
                  admission_free_ram_bytes, admission_free_vram_bytes,
-                 load_free_ram_bytes, load_free_vram_bytes
+                 load_free_ram_bytes, load_free_vram_bytes,
+                 prompt_tokens_cached
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -1609,6 +1625,9 @@ impl ModelStore {
                 load_free_vram_bytes: row
                     .get::<_, Option<i64>>(33)?
                     .map(|value| value as u64),
+                prompt_tokens_cached: row
+                    .get::<_, Option<i64>>(34)?
+                    .map(|value| value as u32),
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2039,6 +2058,12 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
         connection,
         "plan_outcomes",
         "load_free_vram_bytes",
+        "INTEGER",
+    )?;
+    ensure_column(
+        connection,
+        "plan_outcomes",
+        "prompt_tokens_cached",
         "INTEGER",
     )?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
@@ -2888,6 +2913,7 @@ mod tests {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: 0,
@@ -2985,6 +3011,7 @@ mod tests {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: 0,

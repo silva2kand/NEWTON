@@ -139,6 +139,11 @@ pub enum GenerationEvent {
         /// count only for an empty prompt.
         prompt_tokens: Option<u32>,
         completion_tokens: u32,
+        /// How many of the prompt tokens the backend served from its slot
+        /// cache. `None` means the backend does not report it. Zero with a
+        /// prompt means every token was prefilled fresh, which is where a
+        /// slow first token comes from.
+        prompt_tokens_cached: Option<u32>,
     },
     Error {
         request_id: String,

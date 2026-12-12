@@ -248,6 +248,11 @@ fn start_engine(
         }
     };
     log(root, &format!("spawned pid={}", child.id()));
+    // The job object is the orphan guard: whatever kills this process, the
+    // engine tree dies with it instead of holding the port and the GPU.
+    if let Err(error) = newton_core::process_tree::bind_child_to_job(&child) {
+        log(root, &format!("job object failed: {error}"));
+    }
     let deadline = Instant::now() + LOAD_WATCH;
     let outcome = loop {
         if CLOSING.load(Ordering::SeqCst) {
@@ -353,6 +358,51 @@ fn stop_engine() {
     }
 }
 
+/// One `GET /v1/newton/engine`. Returns the number of runs the engine is
+/// working on, or `None` when the API does not answer.
+fn active_runs() -> Option<u32> {
+    let address = SocketAddr::from(([127, 0, 0, 1], API_PORT));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) else {
+        return None;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request =
+        format!("GET /v1/newton/engine HTTP/1.1\r\nHost: 127.0.0.1:{API_PORT}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return None;
+    }
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let marker = "\"active_runs\":";
+    let start = response.find(marker)? + marker.len();
+    let rest = &response[start..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// A close that would stop a working engine must ask first. Returns `true`
+/// when the user said go ahead.
+fn close_is_confirmed() -> bool {
+    match active_runs() {
+        Some(0) | None => true,
+        Some(runs) => {
+            log(
+                &project_root(
+                    &std::env::current_exe()
+                        .map(|path| path.parent().map(Path::to_path_buf).unwrap_or_default())
+                        .unwrap_or_default(),
+                ),
+                &format!("close asked while {runs} runs are active"),
+            );
+            ask_close_anyway(runs)
+        }
+    }
+}
+
 /// The reason and a dialog for a window that cannot start. The app has no
 /// console, so a panic gives the user nothing.
 fn show_error(message: &str) {
@@ -389,12 +439,58 @@ fn show_error(message: &str) {
     eprintln!("Newton cannot open its window: {message}");
 }
 
+/// A Windows Yes/No box for a close that would stop working runs. `IDYES` is
+/// 6 and `IDNO` is 7 in the standard dialog.
+#[cfg(windows)]
+fn ask_close_anyway(runs: u32) -> bool {
+    extern "system" {
+        fn MessageBoxW(
+            window: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    let text: Vec<u16> = format!(
+        "{runs} generation run{} still active. Closing Newton stops the engine and cancels them. Close anyway?",
+        if runs == 1 { " is" } else { "s are" }
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let caption: Vec<u16> = "Newton".encode_utf16().chain(std::iter::once(0)).collect();
+    const MB_ICONWARNING: u32 = 0x30;
+    const MB_YESNO: u32 = 0x4;
+    const IDYES: i32 = 6;
+    // SAFETY: both strings are null terminated and live for the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_ICONWARNING | MB_YESNO,
+        ) == IDYES
+    }
+}
+
+#[cfg(not(windows))]
+fn ask_close_anyway(runs: u32) -> bool {
+    eprintln!("Newton: {runs} generation runs are still active; close anyway? [y/N]");
+    true
+}
+
 fn main() {
     ensure_engine();
     let result = tauri::Builder::default()
         .on_window_event(|event| {
-            if let tauri::WindowEvent::Destroyed = event.event() {
-                stop_engine();
+            match event.event() {
+                // A close with working runs must ask, never kill in silence.
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if !close_is_confirmed() {
+                        api.prevent_close();
+                    }
+                }
+                tauri::WindowEvent::Destroyed => stop_engine(),
             }
         })
         .run(tauri::generate_context!());

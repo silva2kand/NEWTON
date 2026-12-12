@@ -96,6 +96,8 @@ pub enum SidecarEvent {
         prompt_tokens: u32,
         #[serde(default)]
         completion_tokens: u32,
+        #[serde(default)]
+        prompt_tokens_cached: Option<u32>,
     },
     #[serde(rename = "generation.error")]
     Error {
@@ -131,11 +133,13 @@ impl SidecarEvent {
                 finish_reason,
                 prompt_tokens,
                 completion_tokens,
+                prompt_tokens_cached,
             } => GenerationEvent::Finished {
                 request_id,
                 finish_reason,
                 prompt_tokens: Some(prompt_tokens),
                 completion_tokens,
+                prompt_tokens_cached,
             },
             Self::Error { request_id, error } => GenerationEvent::Error { request_id, error },
         }

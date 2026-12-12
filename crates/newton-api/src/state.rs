@@ -290,6 +290,7 @@ impl LoadAttempt {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: self.actual_sha256.clone(),
             finished_at: now_secs() as i64,
@@ -863,12 +864,63 @@ impl AppState {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: now_secs() as i64,
         };
         if let Err(finish_error) = self.models.finish_plan_outcome(outcome_id, &finish) {
             tracing::warn!(error = %finish_error, "could not finish the rejected chat");
+            return error;
+        }
+        error
+            .details
+            .insert("outcome_id".to_string(), json!(outcome_id));
+        error
+    }
+
+    /// A chat request deferred because a generation holds the engine while a
+    /// model switch or a context grow must run. The client sees a 429 with
+    /// `Retry-After`, and the row keeps the typed kind for telemetry.
+    pub fn reject_chat_for_busy(&self, kind: PlanErrorKind, mut error: ApiError) -> ApiError {
+        let outcome = self.models.start_plan_outcome(&PlanOutcomeStart {
+            plan_signature: "chat:rejected".to_string(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Admission,
+            // The switch or grow has not resolved an artifact yet.
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: now_secs() as i64,
+        });
+        let Ok(outcome_id) = outcome else {
+            if let Err(record_error) = outcome {
+                tracing::warn!(error = %record_error, "could not record the deferred chat");
+            }
+            return error;
+        };
+        let finish = PlanOutcomeFinish {
+            status: OutcomeStatus::Rejected,
+            stage: OutcomeStage::Admission,
+            outcome: "rejected".to_string(),
+            error_kind: Some(kind),
+            cancel_reason: None,
+            finish_reason: None,
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            prompt_tokens_cached: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: now_secs() as i64,
+        };
+        if let Err(finish_error) = self.models.finish_plan_outcome(outcome_id, &finish) {
+            tracing::warn!(error = %finish_error, "could not finish the deferred chat");
             return error;
         }
         error
@@ -1105,6 +1157,7 @@ impl AppState {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: now_secs() as i64,
@@ -1150,6 +1203,7 @@ impl AppState {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: now_secs() as i64,
@@ -1377,6 +1431,7 @@ impl AppState {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256: None,
             finished_at: now_secs() as i64,
@@ -1753,6 +1808,7 @@ impl AppState {
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
             prompt_tokens: None,
+            prompt_tokens_cached: None,
             completion_tokens: None,
             actual_sha256,
             finished_at: now_secs() as i64,
@@ -3429,6 +3485,7 @@ mod tests {
                                     finish_reason: FinishReason::Cancelled,
                                     prompt_tokens: None,
                                     completion_tokens: 1,
+                                    prompt_tokens_cached: None,
                                 })
                                 .await;
                         }
@@ -3439,6 +3496,7 @@ mod tests {
                                     finish_reason: FinishReason::Stop,
                                     prompt_tokens: None,
                                     completion_tokens: 1,
+                                    prompt_tokens_cached: None,
                                 })
                                 .await;
                         }
@@ -3450,6 +3508,7 @@ mod tests {
                             finish_reason: FinishReason::Stop,
                             prompt_tokens: None,
                             completion_tokens: 1,
+                            prompt_tokens_cached: None,
                         })
                         .await;
                 }
@@ -4555,6 +4614,7 @@ mod tests {
                         finish_reason: FinishReason::Stop,
                         prompt_tokens: None,
                         completion_tokens: 0,
+                        prompt_tokens_cached: None,
                     })
                     .await;
             });

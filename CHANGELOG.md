@@ -2,6 +2,36 @@
 
 ## Fixed
 
+- A streamed chat that is still prefilling sends an SSE comment every 5
+  seconds, not every 15. An agent client that reads nothing for a long first
+  token dropped the connection, and the drop cancelled a run that was alive.
+  The comment line is valid SSE and every parser skips it.
+- A chat request that needs a model switch or a context grow while a
+  generation is running now answers `429` with `Retry-After` and a typed body
+  (`model_switch_in_progress`, `context_grow_required`). A `409` reads as
+  fatal to an agent client; a `429` with `Retry-After` is the one error every
+  framework retries. The deferral also records a canonical admission row.
+- The launcher binds the engine to a Windows Job Object that kills the whole
+  tree when the app dies, and `newtond` binds `llama-server` the same way. A
+  `TerminateProcess` cannot run cleanup, so a plain kill used to orphan
+  `llama-server` with the port and the GPU memory held. A close with active
+  generation runs now asks first instead of killing in silence.
+- The context floor rises on the real prompt-token count the backend reports,
+  not only on the characters-over-three estimate, so a later load keeps the
+  room a real prompt needed. Every outcome row records
+  `prompt_tokens_cached`, the tokens the backend served from its slot cache,
+  which is what separates a slow prefill from a cached one. `ttft_ms` already
+  measured the prefill; the cached count says how much of it was fresh work.
+- The chat request body sets `cache_prompt: true` explicitly. An agent
+  resends the whole conversation every turn; the slot cache keeps the common
+  prefix, so each turn prefills only the new suffix.
+- A chat request without `max_tokens` gets the rest of the model's context
+  instead of a fixed 8,192, and every cap stays under the context minus the
+  prompt. An agent that writes a long file no longer stops at 8,192 with
+  `finish_reason: length`, and a runaway generation cannot overrun the window.
+
+## Fixed
+
 - The desktop app no longer panics when the window cannot start. It stops the
   engine, writes the reason to `data/launcher.log` and shows a dialog. The cause
   here was a Low integrity label on `Newton.exe`, which makes WebView2 fail

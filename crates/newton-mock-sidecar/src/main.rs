@@ -281,6 +281,7 @@ async fn run_generation(
             finish_reason,
             prompt_tokens: prompt.split_whitespace().count() as u32,
             completion_tokens: produced,
+            prompt_tokens_cached: None,
         },
     )
     .await;

@@ -19,3 +19,4 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 tauri = { version = "1.5", features = ["http-all"] }
+newton-core.workspace = true
