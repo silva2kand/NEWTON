@@ -292,7 +292,13 @@ adapter starts:
   `weights_paged_in_bytes` (or major page faults) in the outcome row, even
   when the value is zero on a fully resident tier. Zero from a pinned
   resident tier is a measurement; a missing column is not. If the adapter
-  cannot report it, Phase 1 is not done.
+  cannot report it, Phase 1 is not done. Mechanism, pinned: no backend
+  cooperation is required — the adapter owns the engine's process tree
+  (Job Objects) and samples the subtree's IO counters around every run, so
+  `weights_paged_in_bytes` is the subtree's read-from-storage byte delta
+  for that run. mmap'd weights read through page faults land in that
+  counter; the value is defined the same way cold and warm, which is what
+  the ratio's cause comparison needs.
 - Fallback, and it must be stated this plainly if it is ever taken: the
   exit criterion is the ratio alone, and the cause is inferred from the
   design — the resident tier exists and is configured — rather than
