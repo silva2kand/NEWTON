@@ -2555,16 +2555,16 @@ async function refreshConnect() {
   const facts = [
     ["Base URL", base],
     ["Model", model],
-    ["API key", "not required"],
-    ["Access", "this computer only (127.0.0.1)"],
+    ["Same computer", "no API key needed"],
+    ["Other computers", "send the NEWTON_API_TOKEN value"],
   ];
   $("connect-facts").className = "kv";
   $("connect-facts").innerHTML = facts
     .map(([key, value]) => `<div><span>${escapeHtml(key)}</span><strong>${escapeHtml(value)}</strong></div>`)
     .join("");
-  $("snippet-curl").textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer local" \\\n  -d '{"model": ${JSON.stringify(model)}, "messages": [{"role": "user", "content": "Hello"}], "stream": false}'`;
-  $("snippet-python").textContent = `from openai import OpenAI\n\nclient = OpenAI(base_url="${base}", api_key="local")\nreply = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(reply.choices[0].message.content)`;
-  $("snippet-env").textContent = `OPENAI_BASE_URL=${base}\nOPENAI_API_KEY=local\nNEWTON_MODEL=${model}`;
+  $("snippet-curl").textContent = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <token>" \\\n  -d '{"model": ${JSON.stringify(model)}, "messages": [{"role": "user", "content": "Hello"}], "stream": false}'`;
+  $("snippet-python").textContent = `from openai import OpenAI\n\nclient = OpenAI(base_url="${base}", api_key="<token>")\nreply = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n)\nprint(reply.choices[0].message.content)`;
+  $("snippet-env").textContent = `OPENAI_BASE_URL=${base}\nOPENAI_API_KEY=<token>\nNEWTON_MODEL=${model}`;
 }
 
 async function copyText(text, label) {

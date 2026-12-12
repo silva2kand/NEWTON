@@ -45,6 +45,11 @@ pub struct ChatRequest {
     pub virtual_model_id: Option<String>,
     #[serde(default)]
     pub capability: Option<Capability>,
+    /// Tool schemas, passed to the engine unchanged.
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,7 +245,12 @@ async fn load_requested_model(
             "a generation is active; wait for it or call POST /v1/newton/cancel before switching models",
         ));
     }
-    let profile = profile_for_prompt(&target, needed)?;
+    // Keep the context a long prompt needed, capped by what this model can
+    // hold, so a switch after one long prompt does not drop back to 8,192.
+    let wanted = needed
+        .max(state.prompt_context_floor())
+        .min(newton_models::target_context(&target, Profile::Performance));
+    let profile = profile_for_prompt(&target, wanted)?;
     tracing::info!(
         model_id = target.id,
         model = %target.name,
@@ -491,6 +501,8 @@ pub async fn chat_completions(
         profile_id,
         virtual_model_id,
         capability,
+        tools,
+        tool_choice,
     } = body;
 
     if messages.is_empty() {
@@ -500,6 +512,7 @@ pub async fn chat_completions(
     // A client changes the model by naming another registered model. Load it
     // before the engine gate, because a load takes the engine write lock.
     let needed = estimated_prompt_tokens(&messages);
+    state.note_prompt_context(needed);
     let mut attempt = 0u8;
     let (engine, loaded) = loop {
         let target = load_requested_model(&state, model.as_deref(), needed).await?;
@@ -560,6 +573,8 @@ pub async fn chat_completions(
                 ChatMessage {
                     role: Role::System,
                     content: profile.system_prompt.clone(),
+                    tool_call_id: None,
+                    tool_calls: None,
                 },
             );
         }
@@ -592,6 +607,8 @@ pub async fn chat_completions(
         top_p,
         stop,
         seed: None,
+        tools,
+        tool_choice,
     };
 
     let run_profile_id = profile.as_ref().map(|profile| profile.id.clone());
@@ -640,6 +657,7 @@ pub async fn chat_completions(
             yield Ok::<Event, Infallible>(Event::default().data(role_chunk.to_string()));
 
             let mut stream_ended = false;
+            let mut streamed_calls = 0usize;
             loop {
                 match stream.recv().await {
                     Some(GenerationEvent::Token { text, .. }) => {
@@ -653,6 +671,28 @@ pub async fn chat_completions(
                             "choices": [{
                                 "index": 0,
                                 "delta": { "content": text },
+                                "finish_reason": Value::Null,
+                            }],
+                        });
+                        yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
+                    }
+                    // The engine sends a call whole, so a client can read the name
+                    // and the arguments at once. OpenAI puts the position in the
+                    // delta, and a client needs it to match the call.
+                    Some(GenerationEvent::ToolCall { mut call, .. }) => {
+                        let index = streamed_calls;
+                        streamed_calls += 1;
+                        if let Some(object) = call.as_object_mut() {
+                            object.insert("index".to_string(), json!(index));
+                        }
+                        let chunk = json!({
+                            "id": id_for_stream,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_for_stream,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "tool_calls": [call] },
                                 "finish_reason": Value::Null,
                             }],
                         });
@@ -684,7 +724,11 @@ pub async fn chat_completions(
                             "choices": [{
                                 "index": 0,
                                 "delta": {},
-                                "finish_reason": terminal.finish_reason,
+                                "finish_reason": if streamed_calls > 0 {
+                                    "tool_calls"
+                                } else {
+                                    terminal.finish_reason
+                                },
                             }],
                         });
                         if let Some(kind) = terminal.error_kind {
@@ -739,6 +783,7 @@ pub async fn chat_completions(
     let mut prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut backend_error: Option<BackendError> = None;
+    let mut tool_calls: Vec<Value> = Vec::new();
     let mut saw_finished = false;
 
     while let Some(event) = stream.recv().await {
@@ -747,6 +792,9 @@ pub async fn chat_completions(
                 run.mark_first_token();
                 run.note_token();
                 content.push_str(&text);
+            }
+            GenerationEvent::ToolCall { call, .. } => {
+                tool_calls.push(call);
             }
             GenerationEvent::Finished {
                 finish_reason: reason,
@@ -787,6 +835,14 @@ pub async fn chat_completions(
     };
     let terminal = run.finish(signal, prompt_tokens, completion_tokens);
 
+    // A client that gets a call must see `tool_calls` and no prose. OpenAI
+    // reports "tool_calls" as the finish reason for such a reply.
+    let answered_with_calls = !tool_calls.is_empty();
+    let message = if answered_with_calls {
+        json!({ "role": "assistant", "content": Value::Null, "tool_calls": tool_calls })
+    } else {
+        json!({ "role": "assistant", "content": content })
+    };
     let mut response = json!({
         "id": id,
         "object": "chat.completion",
@@ -794,11 +850,12 @@ pub async fn chat_completions(
         "model": model_name,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
+            "message": message,
+            "finish_reason": if answered_with_calls {
+                "tool_calls"
+            } else {
+                terminal.finish_reason
             },
-            "finish_reason": terminal.finish_reason,
         }],
         // An unknown prompt count stays null. A zero here would become training
         // data later and would claim the prompt was empty.
@@ -919,7 +976,7 @@ mod tests {
         let mut backends = newton_backends::BackendRegistry::new();
         backends.register(backend.clone());
         (
-            Arc::new(AppState::new(HardwareInfo::default(), backends, store)),
+            Arc::new(AppState::new(HardwareInfo::default(), backends, store, None)),
             path,
             record,
         )
@@ -932,6 +989,8 @@ mod tests {
         CloseOnCancel,
         CancelErrorOnCancel,
         FinishThenCloseOnCancel,
+        ToolCall,
+        Answer,
     }
 
     /// A backend that scripts the end of a run without a real model.
@@ -941,6 +1000,8 @@ mod tests {
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         last_max_tokens: Arc<AtomicU32>,
+        last_tools: Arc<AtomicU32>,
+        tool_message_ids: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl ScriptedBackend {
@@ -951,6 +1012,8 @@ mod tests {
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 last_max_tokens: Arc::new(AtomicU32::new(0)),
+                last_tools: Arc::new(AtomicU32::new(0)),
+                tool_message_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -988,6 +1051,18 @@ mod tests {
             }
             self.last_max_tokens
                 .store(request.max_tokens, Ordering::SeqCst);
+            self.last_tools
+                .store(request.tools.len() as u32, Ordering::SeqCst);
+            self.tool_message_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|message| message.role == Role::Tool)
+                        .filter_map(|message| message.tool_call_id.clone()),
+                );
             self.generating.store(true, Ordering::SeqCst);
             let (sender, receiver) = tokio::sync::mpsc::channel::<GenerationEvent>(8);
             let request_id = format!("scripted-{}", handle.id);
@@ -1014,6 +1089,50 @@ mod tests {
                                 error: BackendError::cancelled(),
                             })
                             .await;
+                    }
+                    ScriptMode::Answer => {
+                        for (index, text) in ["It is ", "22 C."].into_iter().enumerate() {
+                            let _ = sender
+                                .send(GenerationEvent::Token {
+                                    request_id: task_id.clone(),
+                                    text: text.to_string(),
+                                    index: index as u32,
+                                })
+                                .await;
+                        }
+                        let _ = sender
+                            .send(GenerationEvent::Finished {
+                                request_id: task_id,
+                                finish_reason: FinishReason::Stop,
+                                prompt_tokens: Some(1),
+                                completion_tokens: 2,
+                            })
+                            .await;
+                        finished.store(true, Ordering::SeqCst);
+                    }
+                    ScriptMode::ToolCall => {
+                        let _ = sender
+                            .send(GenerationEvent::ToolCall {
+                                request_id: task_id.clone(),
+                                call: json!({
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": "{\"city\":\"Lisbon\"}"
+                                    }
+                                }),
+                            })
+                            .await;
+                        let _ = sender
+                            .send(GenerationEvent::Finished {
+                                request_id: task_id,
+                                finish_reason: FinishReason::Stop,
+                                prompt_tokens: Some(1),
+                                completion_tokens: 1,
+                            })
+                            .await;
+                        finished.store(true, Ordering::SeqCst);
                     }
                     ScriptMode::FinishThenCloseOnCancel => {
                         let _ = sender
@@ -1090,6 +1209,28 @@ mod tests {
             "messages": [{ "role": "user", "content": "hello" }],
             "stream": stream,
             "max_tokens": 8,
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(request.to_string()))
+            .unwrap()
+    }
+
+    /// A chat request that offers one tool, so the reply shapes can be checked.
+    fn tool_request(stream: bool) -> Request<Body> {
+        let request = json!({
+            "model": "mock",
+            "messages": [{ "role": "user", "content": "weather in Lisbon?" }],
+            "stream": stream,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }],
         });
         Request::builder()
             .method("POST")
@@ -1539,6 +1680,281 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    /// A copy of the fixture with its own name and a larger declared context, so
+    /// the balanced and performance profiles differ and the store keeps two
+    /// records instead of one shared by equal bytes.
+    fn model_with_context(dir: &std::path::Path, name: &str, context: u32) -> std::path::PathBuf {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
+        let mut bytes = std::fs::read(&source).unwrap();
+        let key = b"context_length";
+        let at = bytes
+            .windows(key.len())
+            .position(|window| window == key)
+            .expect("the fixture must declare a context length")
+            + key.len();
+        // The key is followed by the GGUF value type (u32 = 4) and the value.
+        assert_eq!(&bytes[at..at + 4], &4u32.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&context.to_le_bytes());
+
+        let name_key = b"general.name";
+        let name_at = bytes
+            .windows(name_key.len())
+            .position(|window| window == name_key)
+            .expect("the fixture must declare a name")
+            + name_key.len();
+        // A string value: type (u32 = 8), then the length (u64), then the bytes.
+        assert_eq!(&bytes[name_at..name_at + 4], &8u32.to_le_bytes());
+        let length = u64::from_le_bytes(bytes[name_at + 4..name_at + 12].try_into().unwrap()) as usize;
+        assert_eq!(length, name.len(), "the new name must fit the old one");
+        bytes[name_at + 12..name_at + 12 + length].copy_from_slice(name.as_bytes());
+
+        let path = dir.join(format!("{name}.gguf"));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    async fn chat(state: &Arc<AppState>, model: &str, prompt: &str) -> Response {
+        let request = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }],
+            "stream": false,
+            // The mock backend sleeps before each token, so keep the answer
+            // short: the test is about the load, not the text.
+            "max_tokens": 4,
+        });
+        crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn loaded_model(state: &Arc<AppState>) -> (i64, u32) {
+        let loaded = state
+            .loaded
+            .read()
+            .await
+            .clone()
+            .expect("a model must be loaded");
+        (loaded.record.id, loaded.plan.context_tokens)
+    }
+
+    /// A state with real RAM, so a big context passes admission. The default
+    /// test hardware has none, and every load would fail with `insufficient_ram`.
+    fn roomy_state() -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = newton_test_support::test_tempdir("context-floor");
+        let path = dir.join("newton-floor.db");
+        let store = ModelStore::open(&path).unwrap();
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        (Arc::new(AppState::new(hardware, backends, store, None)), path)
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_after_a_long_prompt_keeps_the_big_context() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        // The fixture names itself "Hf", so each copy takes a new two-letter
+        // name of the same length.
+        let first = state
+            .models
+            .import_gguf(&model_with_context(dir, "Aa", 32_768))
+            .unwrap();
+        let second = state
+            .models
+            .import_gguf(&model_with_context(dir, "Bb", 32_768))
+            .unwrap();
+        assert_ne!(first.id, second.id, "each copy needs its own record");
+
+        // Start like a plain engine start: the balanced profile stops at 8,192.
+        let loaded = state
+            .load_model(first.clone(), Profile::Balanced, None, false)
+            .await
+            .unwrap();
+        assert_eq!(loaded.plan.context_tokens, 8_192);
+
+        // About 13,000 tokens: over the balanced 8,192 and under 32,768.
+        let long = "The engine keeps the ledger of every reservation in memory. ".repeat(600);
+        let response = chat(&state, &first.name, &long).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, plan) = loaded_model(&state).await;
+        assert!(plan > 8_192, "the long prompt must grow the context: {plan}");
+
+        // A small prompt that names another model must load it at the context
+        // the long prompt needed, not back at 8,192, so the next long prompt
+        // plans no reload.
+        let response = chat(&state, &second.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (switched, context) = loaded_model(&state).await;
+        assert_eq!(switched, second.id, "the named model must be the loaded one");
+        assert_eq!(
+            context, 32_768,
+            "the switch must keep the big context, not drop to 8,192"
+        );
+
+        let response = chat(&state, &second.name, &long).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            loaded_model(&state).await,
+            (second.id, 32_768),
+            "the long prompt must not plan a reload"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_reply_has_no_index_and_finishes_with_tool_calls() {
+        let (state, db_path, record) = test_state();
+        let backend = Arc::new(ScriptedBackend::new(ScriptMode::ToolCall));
+        let as_trait: Arc<dyn InferenceBackend> = backend.clone();
+        *state.loaded.write().await = Some(loaded(as_trait, record));
+
+        let response = crate::app(state.clone())
+            .oneshot(tool_request(false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            backend.last_tools.load(Ordering::SeqCst),
+            1,
+            "the schema must reach the backend"
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        let choice = &reply["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert!(choice["message"]["content"].is_null());
+        let calls = choice["message"]["tool_calls"]
+            .as_array()
+            .expect("message.tool_calls must be a list");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Lisbon\"}");
+        assert!(
+            calls[0].get("index").is_none(),
+            "a normal reply carries no index, as OpenAI sends it"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_gets_a_text_answer() {
+        let (state, db_path, record) = test_state();
+        let backend = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
+        let as_trait: Arc<dyn InferenceBackend> = backend.clone();
+        *state.loaded.write().await = Some(loaded(as_trait, record));
+
+        // The second turn of a tool loop: the model asked for a call, and the
+        // client sends the result back. `content: null` is what OpenAI clients
+        // send on the assistant message that carries the call.
+        let request = json!({
+            "model": "mock",
+            "messages": [
+                { "role": "user", "content": "weather in Lisbon?" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Lisbon\"}"
+                        }
+                    }],
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "22 C and clear sky" },
+            ],
+            "tools": [{ "type": "function", "function": { "name": "get_weather" } }],
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        assert_eq!(
+            *backend.tool_message_ids.lock().unwrap(),
+            vec!["call_1".to_string()],
+            "the tool result must reach the engine with its call id"
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        let choice = &reply["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["message"]["content"], "It is 22 C.");
+        assert!(
+            choice["message"]["tool_calls"].is_null(),
+            "the answer is text, not another call"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_tool_call_delta_carries_its_index() {
+        let (state, db_path, record) = test_state();
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(ScriptedBackend::new(ScriptMode::ToolCall));
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let response = crate::app(state.clone())
+            .oneshot(tool_request(true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+
+        let mut streamed_index: Option<Value> = None;
+        let mut finish_reason: Option<Value> = None;
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let chunk: Value = serde_json::from_str(data).unwrap();
+            let choice = &chunk["choices"][0];
+            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+                streamed_index = Some(calls[0]["index"].clone());
+            }
+            if !choice["finish_reason"].is_null() {
+                finish_reason = Some(choice["finish_reason"].clone());
+            }
+        }
+        assert_eq!(streamed_index, Some(json!(0)), "the delta must carry its index");
+        assert_eq!(finish_reason, Some(json!("tool_calls")));
+
+        cleanup(state, &db_path);
     }
 
     #[tokio::test]

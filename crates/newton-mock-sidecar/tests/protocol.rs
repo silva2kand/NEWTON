@@ -38,12 +38,16 @@ async fn sidecar_handshake_load_and_stream() {
         messages: vec![ChatMessage {
             role: Role::User,
             content: "hello sidecar world".into(),
+            tool_call_id: None,
+            tool_calls: None,
         }],
         max_tokens: 8,
         temperature: 0.0,
         top_p: 1.0,
         stop: Vec::new(),
         seed: None,
+        tools: Vec::new(),
+        tool_choice: None,
     };
     let mut stream = backend
         .generate(&handle, request, CancellationToken::new())
@@ -61,6 +65,9 @@ async fn sidecar_handshake_load_and_stream() {
             }
             GenerationEvent::Error { error, .. } => panic!("generation failed: {error}"),
             GenerationEvent::Started { .. } => {}
+            // The request asks for no tools, so a ToolCall here would be a
+            // sidecar bug; anything else may stream it out untouched.
+            GenerationEvent::ToolCall { .. } => {}
         }
     }
 

@@ -134,6 +134,54 @@ It uses the project folder as the engine's working directory, so the app and a
 manual run share `data/newton.db` and `tools/llama.cpp`. Closing the window stops
 the `newtond` process that the app started.
 
+A chat request that names another registered model loads that model, so an
+agent app can change the model. The largest prompt a request makes raises the
+context for the rest of the process: a later model switch keeps that context
+instead of loading 8,192 tokens again. Without this, one long prompt paid a
+reload after every switch.
+
+The OpenAI chat endpoint accepts `tools` and `tool_choice` and passes them to
+llama-server. A call comes back as `message.tool_calls` with `finish_reason`
+`tool_calls`, or as a `tool_calls` delta in a stream. Send the result back as a
+`tool` message with `tool_call_id`.
+
+The app starts the model at the largest context Newton plans for it
+(`--profile performance`, up to 32,768 tokens). The balanced default stops at
+8,192, so a client with a long agent prompt made the engine reload the model in
+the middle of a request. The app also passes `--llama-no-thinking`, so a model
+that writes its plan into the reply answers directly instead: the plan looked
+like noise and used up the answer tokens.
+
+The app always starts a real engine, so a restart needs no manual step. It finds
+`llama-server.exe` under `tools\llama.cpp` (CUDA, then Vulkan, then CPU), passes
+the newest GGUF file in `data/models` with `--model`, and uses `8423` or the next
+free port when another server holds it. It never starts the mock backend,
+because that backend echoes the prompt instead of answering. When it finds no
+`llama-server.exe`, it does not start the engine.
+
+The app writes `data/launcher.log` (what it started and how the start ended) and
+`data/newtond.log` (the engine output). The window has no console, so these two
+files are the only record of a start.
+
+If the window cannot start, the app writes the reason to `data/launcher.log`
+and shows a dialog. A common reason is a Low integrity label on `Newton.exe`:
+WebView2 then fails with `The requested resource is in use` (`0x800700AA`).
+The workspace folder gives new files a Low label. Every `build.cmd` build sets
+the Medium label on the `Newton.exe` it wrote, in `target\debug` or
+`target\release`, whatever the arguments. `build-desktop.cmd` uses `build.cmd`.
+A plain `cargo build` does not set the label.
+
+A running app cannot be replaced by a build. If `Newton.exe` is open, the link
+fails with `Access is denied`, and `build.cmd` then says to close the Newton
+window and build again.
+
+After the start the app watches `/health` in the background, so the window opens
+at once. A child that exits is a failed start, and the app starts once more
+without `--model`, so the shell and the Models tab stay usable when the model
+does not fit or does not load. A child that is still alive is a model that is
+still loading: the app keeps it and starts no second engine. The app never stops
+a live child on a timer.
+
 When Newton falls back to Vulkan, the launcher passes `--llama-device Vulkan1`,
 so the RTX A5000 is used, not the Intel iGPU.
 
@@ -180,7 +228,18 @@ A backend is required. Start with the in-process mock:
 build.cmd run -p newton-cli -- --mock
 ```
 
-The server binds to `127.0.0.1:8422` only.
+The server binds to `127.0.0.1:8422` only by default. Use `--host 0.0.0.0` to
+listen on other interfaces.
+
+Authentication is off when `NEWTON_API_TOKEN` is unset. Set it to require the
+token on requests from other computers; same-machine loopback requests stay
+open so the bundled UI keeps working. `/health` and CORS preflight stay open
+for everyone. Callers send `Authorization: Bearer <token>` or `X-API-Key`. The
+token is read from the environment only, so it does not show up in the command
+line.
+
+A reverse proxy that runs on this computer connects from loopback, so it
+bypasses the token. The token only checks direct requests from other computers.
 
 ```bash
 curl http://127.0.0.1:8422/health

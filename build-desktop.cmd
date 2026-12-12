@@ -21,9 +21,7 @@ if not exist "%ENGINE%" (
     exit /b 1
 )
 
-REM Files built inside this workspace can inherit a Low integrity label.
-REM Raise the app to Medium so WebView2 can write its profile.
-icacls "%EXE%" /setintegritylevel Medium >nul
+REM build.cmd gives Newton.exe the Medium integrity label that WebView2 needs.
 echo [newton] Built %EXE%
 
 REM Shortcuts start the app from the project folder, so it finds newtond,

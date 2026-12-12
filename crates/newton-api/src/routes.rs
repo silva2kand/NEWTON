@@ -45,6 +45,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/v1/newton/engine", get(engine_status))
         .route("/v1/newton/engine/on", post(engine_on))
         .route("/v1/newton/engine/off", post(engine_off))
+        .route(
+            "/v1/newton/perception/embed",
+            post(perception_embed),
+        )
         .route("/v1/newton/voice/status", get(voice_status))
         .route("/v1/newton/voice/speak", post(voice_speak))
         .route("/v1/newton/voice/listen", post(voice_listen))
@@ -599,6 +603,30 @@ async fn engine_off(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(state.engine_off().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct PerceptionEmbedRequest {
+    model: String,
+    tensor: Vec<f32>,
+    shape: Option<Vec<usize>>,
+    channel_positions: Option<Vec<Vec<f32>>>,
+}
+
+async fn perception_embed(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PerceptionEmbedRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        state
+            .embed_perception(
+                &request.model,
+                request.tensor,
+                request.shape,
+                request.channel_positions,
+            )
+            .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2115,6 +2143,7 @@ mod tests {
             HardwareInfo::default(),
             BackendRegistry::new(),
             store,
+            None,
         ));
 
         let outcomes = get_json(state.clone(), "/v1/newton/plan-outcomes").await;
@@ -2217,6 +2246,7 @@ mod tests {
             HardwareInfo::default(),
             BackendRegistry::new(),
             store,
+            None,
         ));
         let response = crate::app(state)
             .oneshot(
@@ -2322,6 +2352,7 @@ mod tests {
             HardwareInfo::default(),
             BackendRegistry::new(),
             store,
+            None,
         ));
 
         // The stop carries the token of a listen the app already aborted.
@@ -2419,6 +2450,7 @@ mod tests {
             HardwareInfo::default(),
             BackendRegistry::new(),
             store,
+            None,
         ));
 
         let response = crate::app(state.clone())

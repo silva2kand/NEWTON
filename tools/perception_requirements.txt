@@ -1,0 +1,4 @@
+# Real UBM loader for the perception sidecar (Phase 0).
+# Python 3.12 or later.
+torch
+universal-brain>=0.1.1

@@ -47,6 +47,10 @@ pub struct GenerateParams {
     pub stop: Vec<String>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub tools: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 impl GenerateParams {
@@ -60,6 +64,8 @@ impl GenerateParams {
             top_p: request.top_p,
             stop: request.stop,
             seed: request.seed,
+            tools: request.tools,
+            tool_choice: request.tool_choice,
         }
     }
 }

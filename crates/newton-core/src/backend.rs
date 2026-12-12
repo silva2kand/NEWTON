@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -16,12 +17,31 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool result, matched to its call by `ChatMessage::tool_call_id`.
+    Tool,
+}
+
+fn empty_on_null<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: Role,
+    /// A client may send `null` here, as OpenAI does on an assistant message
+    /// that carries tool calls. Read that as empty text.
+    #[serde(default, deserialize_with = "empty_on_null")]
     pub content: String,
+    /// Set on a `tool` message: the call this result answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Set on an assistant message: the calls the model asked for. The client
+    /// sends them back so the engine can match them to the results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +105,12 @@ pub struct GenerationRequest {
     pub stop: Vec<String>,
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Tool schemas for this call. Newton passes them through as they are.
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    /// OpenAI `tool_choice`, passed through as it is.
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +144,13 @@ pub enum GenerationEvent {
         request_id: String,
         error: BackendError,
     },
+    /// One tool call the model asked for, complete. A streaming client gets it
+    /// as a `tool_calls` delta, a normal client in `message.tool_calls`. Calls
+    /// arrive in reply order, so the API numbers them as it sends them.
+    ToolCall {
+        request_id: String,
+        call: Value,
+    },
 }
 
 impl GenerationEvent {
@@ -126,6 +159,7 @@ impl GenerationEvent {
             Self::Started { request_id }
             | Self::Token { request_id, .. }
             | Self::Finished { request_id, .. }
+            | Self::ToolCall { request_id, .. }
             | Self::Error { request_id, .. } => request_id,
         }
     }

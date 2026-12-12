@@ -222,12 +222,16 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "hello mock world".into(),
+                tool_call_id: None,
+                tool_calls: None,
             }],
             max_tokens: 8,
             temperature: 0.0,
             top_p: 1.0,
             stop: vec![],
             seed: None,
+            tools: Vec::new(),
+            tool_choice: None,
         }
     }
 
@@ -257,7 +261,7 @@ mod tests {
                     break;
                 }
                 GenerationEvent::Error { error, .. } => panic!("unexpected error: {error}"),
-                GenerationEvent::Started { .. } => {}
+                GenerationEvent::Started { .. } | GenerationEvent::ToolCall { .. } => {}
             }
         }
         assert!(finished);

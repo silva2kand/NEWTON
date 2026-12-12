@@ -14,7 +14,9 @@ use newton_hardware::detect;
 use newton_models::{ModelStore, Profile};
 
 struct Args {
+    host: String,
     port: u16,
+    api_token: Option<String>,
     db: PathBuf,
     mock: bool,
     sidecar: Option<PathBuf>,
@@ -25,6 +27,7 @@ struct Args {
     llama_device: Option<String>,
     llama_mlock: bool,
     llama_no_mmap: bool,
+    llama_no_thinking: bool,
     strict_verify: bool,
     model: Option<PathBuf>,
     profile: Profile,
@@ -34,7 +37,9 @@ struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
+            host: "127.0.0.1".to_string(),
             port: 8422,
+            api_token: None,
             db: PathBuf::from("data/newton.db"),
             mock: false,
             sidecar: None,
@@ -45,6 +50,7 @@ impl Default for Args {
             llama_device: None,
             llama_mlock: false,
             llama_no_mmap: false,
+            llama_no_thinking: false,
             strict_verify: false,
             model: None,
             profile: Profile::Balanced,
@@ -110,6 +116,7 @@ async fn main() -> Result<()> {
             device: args.llama_device.clone(),
             no_mmap: args.llama_no_mmap,
             mlock: args.llama_mlock,
+            no_thinking: args.llama_no_thinking,
             pid_ledger: Some(ledger),
         });
         tracing::info!(
@@ -130,7 +137,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    let state = Arc::new(AppState::new(hardware, backends, store));
+    let state = Arc::new(AppState::new(
+        hardware,
+        backends,
+        store,
+        args.api_token.clone(),
+    ));
 
     if let Some(path) = &args.model {
         let record = state
@@ -167,7 +179,17 @@ async fn main() -> Result<()> {
         }
     });
 
-    let address = SocketAddr::from(([127, 0, 0, 1], args.port));
+    let host: std::net::IpAddr = args
+        .host
+        .parse()
+        .with_context(|| format!("invalid host '{}'", args.host))?;
+    let address = SocketAddr::new(host, args.port);
+    if !host.is_loopback() && args.api_token.is_none() {
+        tracing::warn!(
+            "Newton is bound to {host}, which is reachable from other machines, \
+             and no API token is set."
+        );
+    }
     println!("newton API listening on http://{address}");
     newton_api::serve(state, address).await?;
     Ok(())
@@ -186,6 +208,16 @@ fn parse_args() -> Result<Args> {
     let mut iterator = std::env::args().skip(1);
     while let Some(argument) = iterator.next() {
         match argument.as_str() {
+            "--host" => {
+                args.host = iterator.next().context("--host needs an IP address")?;
+            }
+            "--api-token" => {
+                if iterator.next().is_none() {
+                    eprintln!("warning: --api-token ignored; set NEWTON_API_TOKEN instead");
+                } else {
+                    eprintln!("warning: --api-token is no longer supported; set NEWTON_API_TOKEN instead");
+                }
+            }
             "--port" => {
                 let value = iterator.next().context("--port needs a value")?;
                 args.port = value
@@ -224,6 +256,7 @@ fn parse_args() -> Result<Args> {
             }
             "--llama-mlock" => args.llama_mlock = true,
             "--llama-no-mmap" => args.llama_no_mmap = true,
+            "--llama-no-thinking" => args.llama_no_thinking = true,
             "--strict-verify" => args.strict_verify = true,
             "--sidecar-arg" => {
                 args.sidecar_args.push(
@@ -255,6 +288,9 @@ fn parse_args() -> Result<Args> {
         }
     }
 
+    args.api_token = std::env::var("NEWTON_API_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
     if args.sidecar.is_some() && args.llama_server.is_some() {
         bail!("use --sidecar or --llama-server, not both");
     }
@@ -286,7 +322,8 @@ fn print_help() {
         "newtond - Newton local AI runtime\n\n\
          Usage: newtond [options]\n\n\
          Options:\n\
-           --port <PORT>          API port (default 8422, loopback only)\n\
+            --host <IP>            bind address (default 127.0.0.1)\n\
+            --port <PORT>          API port (default 8422)\n\
            --db <PATH>            SQLite database (default data/newton.db)\n\
            --mock                 use the in-process mock backend\n\
            --sidecar <PROGRAM>    start an inference sidecar process\n\
@@ -298,11 +335,14 @@ fn print_help() {
            --llama-device <NAME>  offload to one device (for example Vulkan1)\n\
            --llama-no-mmap        add --no-mmap (mmap is the default)\n\
            --llama-mlock          add --mlock (opt-in; may fail on Windows)\n\
+           --llama-no-thinking    keep model reasoning out of the answer\n\
            --strict-verify        full SHA-256 at load, never the fast cache\n\
            --model <GGUF>         import and load this model at startup\n\
            --profile <NAME>       performance, balanced or capacity\n\
            --variant <ID>         registry variant to load (for example variant_1_abliterated)\n\
-           --help                 show this help"
+           --help                 show this help\n\n\
+         Environment:\n\
+           NEWTON_API_TOKEN       require this token for requests from other computers (unset means open); a reverse proxy on this computer bypasses it"
     );
 }
 

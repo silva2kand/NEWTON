@@ -48,6 +48,18 @@ impl DraftBackend {
     }
 }
 
+/// Sends when the start is fully stopped. A drop guard covers every early
+/// return and a panic; the owner drops it last, after the row is written.
+struct StartDone(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for StartDone {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LoadedModel {
     pub record: ModelRecord,
@@ -391,12 +403,25 @@ pub struct AppState {
     /// a cancelled request cannot free the slot while the fetch still runs.
     discovery_gate: Arc<Semaphore>,
     pub loaded: RwLock<Option<LoadedModel>>,
+    /// The one perception sidecar. Its presence is the RAM claim.
+    pub perception: RwLock<Option<Arc<crate::perception::PerceptionSidecar>>>,
+    pub active_embed: Mutex<Option<Arc<crate::perception::ActiveEmbed>>>,
+    perception_config: crate::perception::PerceptionConfig,
+    /// The sidecar that is still loading. Engine off cancels it and waits for
+    /// its `done` signal before it reports off. The tuple is (cancel token,
+    /// done receiver); the matching sender lives in StartDone.
+    perception_start: std::sync::Mutex<Option<(CancellationToken, tokio::sync::oneshot::Receiver<()>)>>,
+    perception_gate: Mutex<()>,
     pub started_at: u64,
     pub moe_history: Arc<InMemoryExpertHistory>,
     pub moe_policy: ExpertCacheBudgetPolicy,
     /// Last measured backend delta. Run recording consumes it from the backend
     /// and keeps a copy for `GET /v1/newton/resource-delta`.
     pub last_resource_delta: std::sync::Mutex<Option<RuntimeResourceDelta>>,
+    /// The largest prompt this process has read. A later load keeps at least
+    /// this much context, so a long agent prompt pays one reload, not one per
+    /// model switch.
+    prompt_context_floor: std::sync::Mutex<u32>,
     load_lock: Mutex<()>,
     /// Cancellation tokens for generations that have not reached a terminal
     /// state. The key is the plan-outcome id, which is stable before the first
@@ -411,10 +436,18 @@ pub struct AppState {
     /// Serializes engine transitions. Loads use `load_lock`; engine off sets
     /// `Stopping` before it waits for that lock, so no new load can slip in.
     engine_transition: Mutex<()>,
+    /// Optional API token. When set, every request must carry it in the
+    /// `Authorization: Bearer <token>` or `X-API-Key` header. None means open.
+    pub api_token: Option<String>,
 }
 
 impl AppState {
-    pub fn new(hardware: HardwareInfo, backends: BackendRegistry, models: ModelStore) -> Self {
+    pub fn new(
+        hardware: HardwareInfo,
+        backends: BackendRegistry,
+        models: ModelStore,
+        api_token: Option<String>,
+    ) -> Self {
         let snapshot = HardwareSnapshot::from_hardware(&hardware);
         let hardware_probe: HardwareProbe =
             Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
@@ -437,10 +470,17 @@ impl AppState {
             catalog_hub,
             discovery_gate: Arc::new(Semaphore::new(1)),
             loaded: RwLock::new(None),
+            perception: RwLock::new(None),
+            active_embed: Mutex::new(None),
+            perception_config: crate::perception::PerceptionConfig::default(),
+            perception_start: std::sync::Mutex::new(None),
+            perception_gate: Mutex::new(()),
+            api_token,
             started_at: now_secs(),
             moe_history: Arc::new(InMemoryExpertHistory::default()),
             moe_policy: ExpertCacheBudgetPolicy::default(),
             last_resource_delta: std::sync::Mutex::new(None),
+            prompt_context_floor: std::sync::Mutex::new(0),
             load_lock: Mutex::new(()),
             active_generations: std::sync::Mutex::new(HashMap::new()),
             engine: RwLock::new(EngineState::On),
@@ -460,6 +500,12 @@ impl AppState {
     /// Use an injected hardware probe, for tests.
     pub fn with_hardware_probe(mut self, probe: HardwareProbe) -> Self {
         self.hardware_probe = probe;
+        self
+    }
+
+    /// Use another sidecar script or a slow `/embed`, for tests.
+    pub fn with_perception_config(mut self, config: crate::perception::PerceptionConfig) -> Self {
+        self.perception_config = config;
         self
     }
 
@@ -583,6 +629,12 @@ impl AppState {
             .as_ref()
         {
             token.cancel();
+        }
+
+        // Perception is a sibling process, not a chat run. Stop its tree and
+        // finish its row before the claim is released.
+        if let Err(message) = self.stop_perception().await {
+            return Err(self.engine_off_failed(&message).await);
         }
 
         // A run stopped by off has one terminal kind everywhere. A load stopped
@@ -825,6 +877,357 @@ impl AppState {
         error
     }
 
+    /// One `/embed` run. Admission probes RAM at request time. A rejected
+    /// claim writes one canonical admission row and starts no process.
+    pub async fn embed_perception(
+        &self,
+        model: &str,
+        tensor: Vec<f32>,
+        shape: Option<Vec<usize>>,
+        channel_positions: Option<Vec<Vec<f32>>>,
+    ) -> Result<Value, ApiError> {
+        let claim_bytes = crate::perception::claim_bytes(model)
+            .ok_or_else(|| ApiError::bad_request("model must be 'xtiny' or 'tiny'"))?;
+        {
+            let engine = self.engine.read().await;
+            let error = match *engine {
+                EngineState::On => None,
+                EngineState::Off => Some(ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "engine_off",
+                    "the engine is off; turn it on before an embed",
+                )),
+                EngineState::Error => Some(ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "engine_error",
+                    "the engine is in an error state; turn it off and on again",
+                )),
+                EngineState::Starting | EngineState::Stopping => Some(ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "engine_stopping",
+                    "the engine is changing state",
+                )),
+            };
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+        if self.loaded.read().await.is_some() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "perception_busy",
+                "v1 does not run perception next to a loaded LLM",
+            ));
+        }
+        crate::perception::validate_embed_request(
+            &self.perception_config,
+            tensor.len(),
+            shape.as_deref(),
+            channel_positions.as_deref(),
+        )?;
+
+        let _gate = self.perception_gate.lock().await;
+        let current = self.perception.read().await.clone();
+        if let Some(sidecar) = &current {
+            if sidecar.claim.model != model {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "perception_model_locked",
+                    format!(
+                        "the sidecar is running '{}'; turn the engine off before you change the model",
+                        sidecar.claim.model
+                    ),
+                ));
+            }
+        } else {
+            crate::perception::validate_inputs(&self.perception_config)?;
+            let free_ram = self.probe_free_memory().await.map(|free| free.ram_bytes);
+            if free_ram.map_or(true, |free| free < claim_bytes) {
+                return Err(self.reject_perception(claim_bytes, free_ram));
+            }
+        }
+        let outcome_id = self
+            .models
+            .start_plan_outcome(&PlanOutcomeStart {
+                plan_signature: format!("perception:embed:{model}"),
+                model_id: None,
+                variant_id: None,
+                stage: OutcomeStage::Generate,
+                artifact_id: None,
+                expected_sha256: None,
+                moe_plan_id: None,
+                moe_cap_reason: None,
+                started_at: now_secs() as i64,
+            })
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+
+        // Off waits on this guard. It sends only after a cancel killed the
+        // process tree and wrote the off row, or after the sidecar is ready and
+        // its run is registered.
+        let mut start_done = None;
+        let sidecar = match current {
+            Some(sidecar) => sidecar,
+            None => {
+                let start = CancellationToken::new();
+                let (done, done_wait) = tokio::sync::oneshot::channel();
+                {
+                    let mut slot = self
+                        .perception_start
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Some((start.clone(), done_wait));
+                }
+                start_done = Some(StartDone(Some(done)));
+                if !matches!(*self.engine.read().await, EngineState::On) {
+                    self.clear_perception_start();
+                    self.finish_embed_off(outcome_id);
+                    return Err(Self::perception_off_error());
+                }
+                match crate::perception::PerceptionSidecar::spawn(
+                    &self.perception_config,
+                    model,
+                    &start,
+                )
+                .await
+                {
+                    Ok(sidecar) => {
+                        let sidecar = Arc::new(sidecar);
+                        *self.perception.write().await = Some(sidecar.clone());
+                        if start.is_cancelled() {
+                            let _ = sidecar.force_stop().await;
+                            let mut slot = self.perception.write().await;
+                            if slot
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &sidecar))
+                            {
+                                *slot = None;
+                            }
+                            self.clear_perception_start();
+                            self.finish_embed_off(outcome_id);
+                            return Err(Self::perception_off_error());
+                        }
+                        self.clear_perception_start();
+                        sidecar
+                    }
+                    Err(error) if error.code == "interrupted_by_engine_off" => {
+                        self.clear_perception_start();
+                        self.finish_embed_off(outcome_id);
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        self.clear_perception_start();
+                        let _ = self.finish_embed(
+                            outcome_id,
+                            false,
+                            Some(PlanErrorKind::BackendExited),
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        };
+
+        let active = Arc::new(crate::perception::ActiveEmbed::new(outcome_id));
+        *self.active_embed.lock().await = Some(active.clone());
+        // `start_done` must be dropped here, after the run is registered, so
+        // off waits for the sidecar and its row to settle before it stops them.
+        drop(start_done);
+        let result = tokio::select! {
+            result = sidecar.embed(
+                &tensor,
+                shape.as_deref(),
+                channel_positions.as_deref(),
+            ) => result,
+            _ = active.token.cancelled() => Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "interrupted_by_engine_off",
+                "engine off stopped the embed",
+            )),
+        };
+        {
+            let mut slot = self.active_embed.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &active))
+            {
+                *slot = None;
+            }
+        }
+        // Engine off owns the row from the moment it cancels. A cancelled run
+        // must not write a second terminal row.
+        if !active.token.is_cancelled() && active.claim() {
+            match &result {
+                Ok(_) => {
+                    let _ = self.finish_embed(outcome_id, true, None);
+                }
+                Err(_) => {
+                    let _ =
+                        self.finish_embed(outcome_id, false, Some(PlanErrorKind::BackendExited));
+                }
+            }
+        }
+        let mut value = result?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("outcome_id".to_string(), json!(outcome_id));
+        }
+        Ok(value)
+    }
+
+    fn reject_perception(&self, claim_bytes: u64, free_ram: Option<u64>) -> ApiError {
+        let outcome = self.models.start_plan_outcome(&PlanOutcomeStart {
+            plan_signature: "perception:embed:rejected".to_string(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Admission,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: now_secs() as i64,
+        });
+        let Ok(outcome_id) = outcome else {
+            return ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "perception_out_of_memory",
+                "the perception claim does not fit the RAM budget",
+            );
+        };
+        let finish = PlanOutcomeFinish {
+            status: OutcomeStatus::Rejected,
+            stage: OutcomeStage::Admission,
+            outcome: "rejected".to_string(),
+            error_kind: Some(PlanErrorKind::PerceptionOutOfMemory),
+            cancel_reason: None,
+            finish_reason: None,
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: now_secs() as i64,
+        };
+        if let Err(error) = self.models.finish_plan_outcome(outcome_id, &finish) {
+            tracing::warn!(error = %error, "could not finish the rejected perception");
+        }
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "perception_out_of_memory",
+            format!(
+                "the perception claim needs {claim_bytes} bytes of RAM; {free} free",
+                free = free_ram.map_or("unknown".to_string(), |free| free.to_string())
+            ),
+        )
+        .with_details([
+            ("claim_bytes".to_string(), json!(claim_bytes)),
+            ("free_ram_bytes".to_string(), json!(free_ram)),
+            ("outcome_id".to_string(), json!(outcome_id)),
+        ])
+    }
+
+    fn finish_embed(
+        &self,
+        outcome_id: i64,
+        ok: bool,
+        error_kind: Option<PlanErrorKind>,
+    ) -> Result<(), ModelError> {
+        let finish = PlanOutcomeFinish {
+            status: if ok {
+                OutcomeStatus::Ok
+            } else {
+                OutcomeStatus::Failed
+            },
+            stage: OutcomeStage::Generate,
+            outcome: if ok { "ok" } else { "failed" }.to_string(),
+            error_kind,
+            cancel_reason: None,
+            finish_reason: Some(if ok { "stop" } else { "error" }.to_string()),
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: now_secs() as i64,
+        };
+        self.models.finish_plan_outcome(outcome_id, &finish)
+    }
+
+    /// Stop the sidecar tree before the claim is released. An error keeps the
+    /// claim, the process handle and the active row for a retry.
+    async fn stop_perception(&self) -> Result<(), String> {
+        // A sidecar that is still loading has no handle yet. Cancel its READY
+        // wait, then wait for the start to kill its tree and write its off row.
+        // A start that is past the wait has already finished; its `done` signal
+        // is then ready at once.
+        let start = self
+            .perception_start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((cancel, done)) = start {
+            cancel.cancel();
+            if tokio::time::timeout(Duration::from_secs(10), done).await.is_err() {
+                return Err(
+                    "a cancelled perception start did not stop within 10 seconds".to_string()
+                );
+            }
+        }
+        let active = self.active_embed.lock().await.take();
+        if let Some(active) = &active {
+            active.token.cancel();
+        }
+        let sidecar = self.perception.write().await.take();
+        let Some(sidecar) = sidecar else {
+            if let Some(active) = &active {
+                if active.claim() {
+                    self.finish_embed_off(active.outcome_id);
+                }
+            }
+            return Ok(());
+        };
+        if let Err(error) = sidecar.force_stop().await {
+            *self.perception.write().await = Some(sidecar);
+            if let Some(active) = active {
+                *self.active_embed.lock().await = Some(active);
+            }
+            return Err(error);
+        }
+        if let Some(active) = &active {
+            if active.claim() {
+                self.finish_embed_off(active.outcome_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_perception_start(&self) {
+        self.perception_start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
+    fn perception_off_error() -> ApiError {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "interrupted_by_engine_off",
+            "engine off stopped the sidecar load",
+        )
+    }
+
+    /// The off row comes from the same resolver as a chat row.
+    fn finish_embed_off(&self, outcome_id: i64) {
+        let resolver = crate::terminal::TerminalResolver::new();
+        resolver.note_cancel(crate::terminal::CancelOrigin::EngineOff);
+        let row = resolver.resolve(crate::terminal::TerminalSignal::Ended).row;
+        self.finish_abandoned_outcome(outcome_id, &row);
+    }
+
     pub(crate) fn register_generation(
         &self,
         outcome_id: i64,
@@ -860,6 +1263,25 @@ impl AppState {
             }
             Some(_) | None => false,
         }
+    }
+
+    /// Remember a prompt size. A later model load keeps at least this much
+    /// context, so one long prompt pays one reload in this process.
+    pub(crate) fn note_prompt_context(&self, needed: u32) {
+        let mut floor = self
+            .prompt_context_floor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if needed > *floor {
+            *floor = needed;
+        }
+    }
+
+    pub(crate) fn prompt_context_floor(&self) -> u32 {
+        *self
+            .prompt_context_floor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(crate) fn active_generation_count(&self) -> usize {
@@ -3439,7 +3861,7 @@ mod tests {
             let mut backends = BackendRegistry::new();
             backends.register(backend.clone());
             let hardware = test_hardware();
-            let mut state = AppState::new(hardware, backends, store);
+            let mut state = AppState::new(hardware, backends, store, None);
             if let Some(probe) = probe {
                 state = state.with_hardware_probe(probe);
             }
@@ -3747,7 +4169,7 @@ mod tests {
         let backend = Arc::new(SlowBackend::new());
         let mut backends = BackendRegistry::new();
         backends.register(backend.clone());
-        let state = Arc::new(AppState::new(cpu_hardware(), backends, store));
+        let state = Arc::new(AppState::new(cpu_hardware(), backends, store, None));
         (state, backend, record, model_path, db_path)
     }
 
@@ -4226,7 +4648,7 @@ mod tests {
         let store = ModelStore::open(&db_path).unwrap();
         let fake = newton_model_catalog::FakeHub::with_sizes(&[2 * 1024 * 1024 * 1024]);
         let state = Arc::new(
-            AppState::new(cpu_hardware(), BackendRegistry::new(), store)
+            AppState::new(cpu_hardware(), BackendRegistry::new(), store, None)
                 .with_catalog_hub(Arc::new(fake)),
         );
         *state.engine.write().await = EngineState::Error;
@@ -4257,7 +4679,7 @@ mod tests {
             next_temp()
         ));
         let store = ModelStore::open(&db_path).unwrap();
-        let state = AppState::new(cpu_hardware(), BackendRegistry::new(), store);
+        let state = AppState::new(cpu_hardware(), BackendRegistry::new(), store, None);
 
         let first = state.begin_discovery().expect("the first run starts");
         let busy = state.begin_discovery().unwrap_err();
@@ -4289,6 +4711,7 @@ mod tests {
             device: None,
             no_mmap: false,
             mlock: false,
+            no_thinking: false,
             pid_ledger: None,
         }));
         let mut backends = BackendRegistry::new();
@@ -4303,7 +4726,7 @@ mod tests {
         ));
         let store = ModelStore::open(&db_path).unwrap();
         let record = store.import_gguf(&fixture).unwrap();
-        let state = AppState::new(cpu_hardware(), backends, store);
+        let state = AppState::new(cpu_hardware(), backends, store, None);
         let loaded = state
             .load_model(record.clone(), Profile::Balanced, None, false)
             .await
@@ -4414,7 +4837,7 @@ mod tests {
         let store = ModelStore::open(&db_path).unwrap();
         let target = store.import_gguf(&target_path).unwrap();
         let draft = store.import_gguf(&draft_path).unwrap();
-        let state = AppState::new(test_hardware(), backends, store);
+        let state = AppState::new(test_hardware(), backends, store, None);
         let loaded = state
             .load_model_with_speculative(
                 target.clone(),
@@ -4549,7 +4972,7 @@ mod tests {
         let store = ModelStore::open(&db_path).unwrap();
         let target = store.import_gguf(&target_path).unwrap();
         let draft = store.import_gguf(&draft_path).unwrap();
-        let state = Arc::new(AppState::new(test_hardware(), backends, store));
+        let state = Arc::new(AppState::new(test_hardware(), backends, store, None));
 
         let load_state = state.clone();
         let load = tokio::spawn(async move {
@@ -4746,6 +5169,405 @@ mod tests {
 
         let _ = std::fs::remove_file(draft_path);
         env.cleanup();
+    }
+
+    #[tokio::test]
+    async fn engine_off_during_an_active_embed_stops_the_tree() {
+        let model_path = temp_gguf();
+        let db_path = test_dir().join(format!(
+            "newton-api-perception-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        store.import_gguf(&model_path).unwrap();
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(FlakyBackend::new()));
+        let probe: HardwareProbe = Arc::new(|| Box::pin(async { Ok(cpu_hardware()) }));
+        let state = Arc::new(
+            AppState::new(cpu_hardware(), backends, store, None)
+                .with_hardware_probe(probe)
+                .with_perception_config(crate::perception::PerceptionConfig {
+                    spike: true,
+                    test_worker: true,
+                    embed_delay_ms: 3_000,
+                    ..Default::default()
+                }),
+        );
+
+        let run_state = state.clone();
+        let run = tokio::spawn(async move {
+            run_state
+                .embed_perception("xtiny", vec![0.5, 1.0, 1.5], None, None)
+                .await
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let (pid, child_pid) = loop {
+            if let Some(sidecar) = state.perception.read().await.as_ref() {
+                break (sidecar.pid, sidecar.child_pid);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sidecar did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.active_embed.lock().await.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the embed did not become active"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(pid, child_pid, "the fixture tree needs two processes");
+        assert!(pid_alive(pid), "the sidecar parent must be alive");
+        assert!(pid_alive(child_pid), "the sidecar worker must be alive");
+
+        let started = std::time::Instant::now();
+        let report = tokio::time::timeout(Duration::from_secs(15), state.engine_off())
+            .await
+            .expect("engine off must return within 15 s")
+            .unwrap();
+        assert_eq!(report["state"], "off");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "engine off took {:?}",
+            started.elapsed()
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (pid_alive(pid) || pid_alive(child_pid))
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pid_alive(pid), "the sidecar parent must be dead");
+        assert!(!pid_alive(child_pid), "the sidecar worker must be dead");
+        assert!(
+            state.perception.read().await.is_none(),
+            "the claim must be released"
+        );
+        assert!(
+            state.active_embed.lock().await.is_none(),
+            "no embed may stay active"
+        );
+
+        let error = run.await.unwrap().unwrap_err();
+        assert_eq!(error.code, "interrupted_by_engine_off");
+
+        let rows = state.models.list_plan_outcomes(10).unwrap();
+        assert_eq!(rows.len(), 1, "one embed row, got {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.stage, "generate");
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.outcome, "failed");
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some("interrupted_by_engine_off")
+        );
+        assert_eq!(row.finish_reason.as_deref(), Some("error"));
+        assert_eq!(row.cancel_reason, None);
+
+        drop(state);
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn engine_off_during_a_slow_sidecar_load_kills_the_process() {
+        let marker = test_dir().join("perception-slow-start.pid");
+        let _ = std::fs::remove_file(&marker);
+        let (state, db_path) = perception_test_state(crate::perception::PerceptionConfig {
+            script: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/support/slow_start_sidecar.py"),
+            spike: true,
+            ..Default::default()
+        });
+        let run_state = state.clone();
+        let run = tokio::spawn(async move {
+            run_state
+                .embed_perception("xtiny", vec![0.5, 1.0, 1.5], None, None)
+                .await
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slow sidecar did not write its PID"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(pid_alive(pid), "the sidecar must be loading");
+
+        let started = std::time::Instant::now();
+        let report = tokio::time::timeout(Duration::from_secs(10), state.engine_off())
+            .await
+            .expect("engine off must return within 10 s")
+            .unwrap();
+        assert_eq!(report["state"], "off");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "engine off waited for the slow load"
+        );
+
+        // Off must not report before the cancelled start killed its process and
+        // wrote its row. Both checks therefore run right after off returns.
+        assert!(
+            !pid_alive(pid),
+            "engine off returned while the slow sidecar was still alive"
+        );
+        let rows = state.models.list_plan_outcomes(10).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "one off row right after off, got {rows:?}"
+        );
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(
+            rows[0].error_kind.as_deref(),
+            Some("interrupted_by_engine_off")
+        );
+        assert_eq!(rows[0].finish_reason.as_deref(), Some("error"));
+
+        let error = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the embed must return")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "interrupted_by_engine_off");
+        assert!(state.perception.read().await.is_none());
+        assert!(state.active_embed.lock().await.is_none());
+
+        let _ = std::fs::remove_file(&marker);
+        cleanup_perception(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_warm_sidecar_reuses_the_same_process() {
+        let (state, db_path) = perception_test_state(crate::perception::PerceptionConfig {
+            spike: true,
+            ..Default::default()
+        });
+        let first = state
+            .embed_perception("xtiny", vec![0.5, 1.0, 1.5], None, None)
+            .await
+            .unwrap();
+        assert_eq!(first["mode"].as_str(), Some("spike"));
+        let pid = state.perception.read().await.as_ref().unwrap().pid;
+
+        let second = state
+            .embed_perception("xtiny", vec![0.5, 1.0, 1.5], None, None)
+            .await
+            .unwrap();
+        assert_eq!(second["mode"].as_str(), Some("spike"));
+        assert_eq!(
+            state.perception.read().await.as_ref().unwrap().pid,
+            pid,
+            "a warm sidecar must be reused"
+        );
+        assert_eq!(state.models.list_plan_outcomes(10).unwrap().len(), 2);
+
+        let report = state.engine_off().await.unwrap();
+        assert_eq!(report["state"], "off");
+        cleanup_perception(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn perception_rejects_a_claim_that_does_not_fit() {
+        let model_path = temp_gguf();
+        let db_path = test_dir().join(format!(
+            "newton-api-perception-oom-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        store.import_gguf(&model_path).unwrap();
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(FlakyBackend::new()));
+        let mut hardware = cpu_hardware();
+        hardware.memory.available_bytes = 64 * 1024 * 1024;
+        let source = hardware.clone();
+        let probe: HardwareProbe = Arc::new(move || {
+            let hardware = source.clone();
+            Box::pin(async move { Ok(hardware) })
+        });
+        let state = Arc::new(
+            AppState::new(hardware, backends, store, None)
+                .with_hardware_probe(probe)
+                .with_perception_config(crate::perception::PerceptionConfig {
+                    spike: true,
+                    ..Default::default()
+                }),
+        );
+
+        let error = state
+            .embed_perception("xtiny", vec![1.0], None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "perception_out_of_memory");
+        assert!(
+            state.perception.read().await.is_none(),
+            "a rejected claim must not start the sidecar"
+        );
+
+        let rows = state.models.list_plan_outcomes(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.outcome, "rejected");
+        assert_eq!(row.stage, "admission");
+        assert_eq!(row.error_kind.as_deref(), Some("perception_out_of_memory"));
+        assert_eq!(row.finish_reason, None);
+        assert_eq!(row.cancel_reason, None);
+
+        drop(state);
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    fn perception_test_state(
+        config: crate::perception::PerceptionConfig,
+    ) -> (Arc<AppState>, PathBuf) {
+        let db_path = test_dir().join(format!(
+            "newton-api-perception-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(FlakyBackend::new()));
+        let probe: HardwareProbe = Arc::new(|| Box::pin(async { Ok(cpu_hardware()) }));
+        let state = Arc::new(
+            AppState::new(cpu_hardware(), backends, store, None)
+                .with_hardware_probe(probe)
+                .with_perception_config(config),
+        );
+        (state, db_path)
+    }
+
+    fn cleanup_perception(state: Arc<AppState>, db_path: &PathBuf) {
+        drop(state);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn perception_refuses_to_start_without_weights() {
+        let (state, db_path) = perception_test_state(crate::perception::PerceptionConfig {
+            weights: None,
+            license: None,
+            ..Default::default()
+        });
+        let error = state
+            .embed_perception(
+                "xtiny",
+                vec![1.0],
+                Some(vec![1, 1, 1]),
+                Some(vec![vec![0.0, 0.0, 0.0]]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "perception_weights_missing");
+        assert!(state.perception.read().await.is_none());
+        assert!(
+            state.models.list_plan_outcomes(10).unwrap().is_empty(),
+            "a refused start writes no run row"
+        );
+        cleanup_perception(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn perception_refuses_to_start_without_a_license_record() {
+        let weights_path = test_dir().join(format!(
+            "perception-checkpoint-{}-{}",
+            std::process::id(),
+            next_temp()
+        ));
+        std::fs::create_dir_all(&weights_path).unwrap();
+        std::fs::write(weights_path.join("config.json"), "{}").unwrap();
+        let (state, db_path) = perception_test_state(crate::perception::PerceptionConfig {
+            weights: Some(weights_path.clone()),
+            license: None,
+            ..Default::default()
+        });
+        let error = state
+            .embed_perception(
+                "xtiny",
+                vec![1.0],
+                Some(vec![1, 1, 1]),
+                Some(vec![vec![0.0, 0.0, 0.0]]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "perception_license_missing");
+        assert!(state.perception.read().await.is_none());
+        assert!(state.models.list_plan_outcomes(10).unwrap().is_empty());
+        cleanup_perception(state, &db_path);
+        let _ = std::fs::remove_dir_all(&weights_path);
+    }
+
+    #[tokio::test]
+    async fn perception_refuses_a_json_fixture_in_production() {
+        let weights_path = test_dir().join(format!(
+            "perception-fixture-{}-{}.json",
+            std::process::id(),
+            next_temp()
+        ));
+        let license_path = test_dir().join(format!(
+            "perception-license-{}-{}.json",
+            std::process::id(),
+            next_temp()
+        ));
+        std::fs::write(
+            &weights_path,
+            r#"{"model":"xtiny","projection":[[1.0,0.0]]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &license_path,
+            r#"{"revision":"test","license":"CC BY-NC 4.0","source_url":"https://example.com"}"#,
+        )
+        .unwrap();
+        let (state, db_path) = perception_test_state(crate::perception::PerceptionConfig {
+            weights: Some(weights_path.clone()),
+            license: Some(license_path.clone()),
+            ..Default::default()
+        });
+
+        let positions = vec![vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]];
+        let error = state
+            .embed_perception(
+                "xtiny",
+                vec![1.0, 2.0, 3.0, 4.0],
+                Some(vec![1, 2, 2]),
+                Some(positions),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "perception_weights_invalid");
+        assert!(
+            error.message.contains("JSON"),
+            "the refusal must name the JSON fixture"
+        );
+        assert!(state.perception.read().await.is_none());
+
+        cleanup_perception(state, &db_path);
+        let _ = std::fs::remove_file(&weights_path);
+        let _ = std::fs::remove_file(&license_path);
     }
 
     #[tokio::test]
@@ -5109,6 +5931,8 @@ mod tests {
                     top_p: 1.0,
                     stop: Vec::new(),
                     seed: None,
+                    tools: Vec::new(),
+                    tool_choice: None,
                 },
                 CancellationToken::new(),
             )

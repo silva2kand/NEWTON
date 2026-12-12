@@ -2,6 +2,18 @@
 
 ## Fixed
 
+- The desktop app no longer panics when the window cannot start. It stops the
+  engine, writes the reason to `data/launcher.log` and shows a dialog. The cause
+  here was a Low integrity label on `Newton.exe`, which makes WebView2 fail
+  with `0x800700AA` ("The requested resource is in use").
+- `build.cmd` sets the Medium integrity label on the `Newton.exe` it wrote, in
+  `target\debug` or `target\release`, after every build that leaves the file in
+  place. No set of arguments can leave a Low label that breaks the window.
+  `build-desktop.cmd` no longer repeats the step.
+- A failed build no longer ends with a bare `Access is denied` when the Newton
+  app is open. `build.cmd` checks for a running `Newton.exe` and says to close
+  the Newton window before the next build.
+
 - Port ownership is PID aware. The last child PID, program path, model SHA-256
   and alias go to `data/backend-owner.json` and are cleared when the child
   stops. A load stops a stale server that is ours, and refuses a foreign one
@@ -14,9 +26,47 @@
   refused with `orphan_server_detected` and a suggested kill command; Newton
   does not kill a process it cannot prove it started. Before this, an old test
   fixture server could answer for every model.
+- A chat request that names another registered model loads it, so an agent app
+  changes the engine's model on its own.
+- Newton remembers the largest prompt it has read. A later model load keeps at
+  least that context, so a long agent prompt no longer pays a reload after every
+  model switch. Before this, a switch with a small prompt loaded 8,192 tokens,
+  and the next long prompt reloaded the model.
+- The OpenAI chat endpoint now carries tools. `tools` and `tool_choice` go to
+  llama-server unchanged, a `tool` message can name the call it answers, and a
+  call comes back as `message.tool_calls` in a normal reply and as a
+  `tool_calls` delta in a stream, which carries the `index` a client needs to
+  match pieces to a call. Before this, the schema was dropped without a word,
+  so an agent request got prose and no call.
+- The desktop app starts the model at the performance context (up to 32,768
+  tokens) instead of the balanced 8,192. A long agent prompt no longer makes the
+  engine reload the model in the middle of a request, and the answer keeps its
+  room.
+- New `--llama-no-thinking` flag passes `enable_thinking: false` to the model
+  template. A thinking model wrote its plan into the reply, so an answer that
+  should have taken 8 tokens took 95, and a client read the plan as noise. The
+  desktop app sets the flag.
 - A chat request without `max_tokens` now allows 8,192 answer tokens, up from
   512. Reasoning tokens count toward this cap, so long reasoning answers were
   cut off. A profile or the request can still set a lower cap.
+- The desktop app always starts a real engine. It passes `--llama-server` with
+  the first build it finds (CUDA, Vulkan, CPU), the newest GGUF in
+  `data/models` with `--model`, and a free `--llama-port` when `8423` is busy.
+  It no longer falls back to `--mock`, which echoes the prompt and gives no
+  answer. Before this, a restart with no `llama-server` build started the mock
+  backend, and a restart always started with no model loaded.
+- The desktop app no longer inherits its own stdout, stderr and stdin into
+  `newtond`. From a GUI launch those handles made `CreateProcess` fail with
+  `os error 50` (`The request is not supported`), so no engine started at all.
+  The engine now writes `data/newtond.log`, and the app writes its own start
+  record to `data/launcher.log`.
+- The desktop app watches `/health` in the background after it starts the
+  engine, so the window opens at once. A child that exits is a failed start,
+  and the app starts once more without `--model`, so a model that does not fit
+  or does not load no longer leaves the window waiting forever. A live child is
+  never stopped on a timer: it is a model that is still loading, and stopping
+  it could leave its `llama-server` child holding the port and GPU memory while
+  a retry started a second engine.
 
 ## Catalog (Phase 1)
 

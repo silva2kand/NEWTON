@@ -41,6 +41,10 @@ pub struct LlamaCppConfig {
     pub device: Option<String>,
     pub no_mmap: bool,
     pub mlock: bool,
+    /// Ask the model template to keep its reasoning out of the answer. A
+    /// thinking model otherwise writes its plan into the reply, which looks
+    /// like noise to a client and wastes the answer tokens.
+    pub no_thinking: bool,
     /// Where to record the child PID, so a crash leaves a known owner.
     pub pid_ledger: Option<PathBuf>,
 }
@@ -56,6 +60,7 @@ impl Default for LlamaCppConfig {
             // pinning the whole model until the process exits.
             no_mmap: false,
             mlock: false,
+            no_thinking: false,
             pid_ledger: None,
         }
     }
@@ -754,26 +759,8 @@ impl InferenceBackend for LlamaCppBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(device) = &self.config.device {
-            command.arg("--device").arg(device);
-        }
-        if let Some(threads) = config.threads {
-            command.arg("-t").arg(threads.to_string());
-        }
-        if let Some(kv) = config.kv_cache_type {
-            let name = match kv {
-                KvCacheType::F16 => "f16",
-                KvCacheType::Q8_0 => "q8_0",
-                KvCacheType::Q4_0 => "q4_0",
-            };
-            command.arg("--cache-type-k").arg(name);
-            command.arg("--cache-type-v").arg(name);
-        }
-        if self.config.no_mmap {
-            command.arg("--no-mmap");
-        }
-        if self.config.mlock {
-            command.arg("--mlock");
+        for argument in extra_server_args(&self.config, &config) {
+            command.arg(argument);
         }
         #[cfg(windows)]
         {
@@ -958,7 +945,7 @@ impl InferenceBackend for LlamaCppBackend {
         let request_id = format!("llama-gen-{}", self.next_handle.fetch_add(1, Ordering::SeqCst));
         self.stats.requests.fetch_add(1, Ordering::SeqCst);
 
-        let body = json!({
+        let mut body = json!({
             "model": "local",
             "messages": request.messages,
             "stream": true,
@@ -968,6 +955,14 @@ impl InferenceBackend for LlamaCppBackend {
             "stop": request.stop,
             "stream_options": { "include_usage": true },
         });
+        // Tool schemas go to the engine unchanged. A model that was not trained
+        // for them answers in words, which is the engine's choice to make.
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools);
+            if let Some(choice) = &request.tool_choice {
+                body["tool_choice"] = choice.clone();
+            }
+        }
         let client = reqwest::Client::new();
         let response = client
             .post(format!(
@@ -1003,6 +998,7 @@ impl InferenceBackend for LlamaCppBackend {
             let mut prompt_tokens: Option<u32> = None;
             let mut reported_completion: Option<u32> = None;
             let mut finish_reason = FinishReason::Stop;
+            let mut tool_calls: Vec<Value> = Vec::new();
             let mut done = false;
             let started = Instant::now();
 
@@ -1059,6 +1055,11 @@ impl InferenceBackend for LlamaCppBackend {
                                 FinishReason::Stop
                             };
                         }
+                        if let Some(calls) = value["choices"][0]["delta"]["tool_calls"].as_array() {
+                            for call in calls {
+                                merge_tool_call(&mut tool_calls, call);
+                            }
+                        }
                         if let Some(text) = delta_text(&value["choices"][0]["delta"]) {
                             if sender
                                 .send(GenerationEvent::Token {
@@ -1088,6 +1089,20 @@ impl InferenceBackend for LlamaCppBackend {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) =
                     Some(completion_tokens as f64 / elapsed);
+            }
+            // A call is complete only at the end: the engine streams its name and
+            // its arguments in pieces.
+            for call in tool_calls {
+                if sender
+                    .send(GenerationEvent::ToolCall {
+                        request_id: request_id.clone(),
+                        call,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
             let _ = sender
                 .send(GenerationEvent::Finished {
@@ -1189,6 +1204,72 @@ impl InferenceBackend for LlamaCppBackend {
     }
 }
 
+/// Merge one `delta.tool_calls` fragment into the calls seen so far. The engine
+/// sends the id and name first, then pieces of the arguments. The index says
+/// which call a fragment belongs to.
+fn merge_tool_call(calls: &mut Vec<Value>, fragment: &Value) {
+    let index = fragment["index"].as_u64().unwrap_or(0) as usize;
+    while calls.len() <= index {
+        calls.push(json!({
+            "id": "",
+            "type": "function",
+            "function": { "name": "", "arguments": "" }
+        }));
+    }
+    let call = &mut calls[index];
+    if let Some(id) = fragment["id"].as_str().filter(|id| !id.is_empty()) {
+        call["id"] = json!(id);
+    }
+    // The name usually comes whole, but join pieces the same way as arguments.
+    if let Some(name) = fragment["function"]["name"].as_str() {
+        let seen = call["function"]["name"].as_str().unwrap_or("");
+        call["function"]["name"] = json!(format!("{seen}{name}"));
+    }
+    if let Some(arguments) = fragment["function"]["arguments"].as_str() {
+        let seen = call["function"]["arguments"].as_str().unwrap_or("");
+        call["function"]["arguments"] = json!(format!("{seen}{arguments}"));
+    }
+}
+
+/// Switches for how llama-server runs, as opposed to what it loads: the device,
+/// the thread count, the cache type, and how the answer is shaped. Kept apart
+/// so a test can read the exact list.
+fn extra_server_args(backend: &LlamaCppConfig, load: &ModelLoadConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(device) = &backend.device {
+        args.push("--device".to_string());
+        args.push(device.clone());
+    }
+    if let Some(threads) = load.threads {
+        args.push("-t".to_string());
+        args.push(threads.to_string());
+    }
+    if let Some(kv) = load.kv_cache_type {
+        let name = match kv {
+            KvCacheType::F16 => "f16",
+            KvCacheType::Q8_0 => "q8_0",
+            KvCacheType::Q4_0 => "q4_0",
+        };
+        args.push("--cache-type-k".to_string());
+        args.push(name.to_string());
+        args.push("--cache-type-v".to_string());
+        args.push(name.to_string());
+    }
+    if backend.no_mmap {
+        args.push("--no-mmap".to_string());
+    }
+    if backend.mlock {
+        args.push("--mlock".to_string());
+    }
+    if backend.no_thinking {
+        // A template that knows the keyword answers directly; one that does not
+        // know it ignores the keyword.
+        args.push("--chat-template-kwargs".to_string());
+        args.push("{\"enable_thinking\":false}".to_string());
+    }
+    args
+}
+
 /// The text a stream delta carries. Qwen-style models put their reasoning in
 /// `reasoning_content`. Those tokens count toward `max_tokens`, so keep them.
 /// Empty text is not a token, and content wins when both fields are set.
@@ -1281,6 +1362,53 @@ mod tests {
     use super::*;
     use newton_core::Role;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn tool_call_fragments_merge_into_one_call() {
+        let mut calls: Vec<Value> = Vec::new();
+        merge_tool_call(
+            &mut calls,
+            &json!({
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "get_", "arguments": "{\"ci" }
+            }),
+        );
+        merge_tool_call(
+            &mut calls,
+            &json!({
+                "index": 0,
+                "function": { "name": "weather", "arguments": "ty\":\"Lisbon\"}" }
+            }),
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            "{\"city\":\"Lisbon\"}"
+        );
+    }
+
+    #[test]
+    fn no_thinking_asks_the_template_to_keep_planning_out_of_the_answer() {
+        let backend = LlamaCppConfig {
+            no_thinking: true,
+            ..Default::default()
+        };
+        let args = extra_server_args(&backend, &ModelLoadConfig::default());
+        assert_eq!(
+            args,
+            vec!["--chat-template-kwargs", "{\"enable_thinking\":false}"]
+        );
+    }
+
+    #[test]
+    fn a_default_backend_adds_no_extra_arguments() {
+        let args = extra_server_args(&LlamaCppConfig::default(), &ModelLoadConfig::default());
+        assert!(args.is_empty(), "unexpected arguments: {args:?}");
+    }
 
     #[test]
     fn cpu_only_capabilities_do_not_claim_gpu_offload() {
@@ -1554,6 +1682,8 @@ mod tests {
         let message = newton_core::ChatMessage {
             role: Role::User,
             content: "hi".into(),
+            tool_call_id: None,
+            tool_calls: None,
         };
         assert_eq!(serde_json::to_value(message).unwrap()["role"], "user");
     }

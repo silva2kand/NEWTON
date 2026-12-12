@@ -82,6 +82,7 @@ fn test_app_with_probe(
         hw,
         BackendRegistry::new(),
         ModelStore::open(&db_path(tag)).unwrap(),
+        None,
     )
     .with_catalog_hub(hub)
     .with_hardware_probe(probe);

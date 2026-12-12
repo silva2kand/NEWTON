@@ -1,7 +1,7 @@
 # RFC 0012 — Universal Brain Model as a perception sidecar
 
-Status: Proposed. Design only. No code is written yet. Phase 0 does not start
-until the four gates in **Blockers** close.
+Status: Phase 0 in progress. The sidecar contract, `PerceptionClaim` and the
+off exit test are code. The four gates in **Blockers** are closed.
 
 ## Scope
 
@@ -88,7 +88,21 @@ The test asserts all of these:
 - `PerceptionClaim` is released;
 - exactly one outcome row exists, with the mapping in the next section.
 
+Production runs one Python process. The test passes `--test-worker` to add one
+real sleeping child. The test asserts that the two PIDs differ and that both
+die. An off during a slow load cancels the READY wait, kills the new process
+and writes the off row. Off does not report `off` before the start is done: it
+waits for the killed process and the written row
+(`engine_off_during_a_slow_sidecar_load_kills_the_process`).
+
 A promise in prose does not pass this gate. The test does.
+
+The encoder forward keys match the processor source: `x` is
+`(windows, channels, samples)` and `channel_positions` is
+`(channels, features)`, expanded to the window count. fMRI takes no positions;
+iEEG and fNIRS may also take `channel_regions` and `channel_types`. A request
+rejects a tensor whose length does not match its shape and a position row count
+that does not match the channel count.
 
 A successful `engine/off` during an active `/embed` writes exactly one outcome
 row with the canonical off mapping in the next section. It releases
@@ -101,8 +115,8 @@ Claims are a RAM claim only. They must not touch VRAM, the KV cache or
 
 | Size | Parameters | Claim |
 | --- | --- | --- |
-| `xtiny` | 1.6M | 0.5 GB |
-| `tiny` | not set | 1.0 GB |
+| `xtiny` | 1.6M | 800 MiB (measured) |
+| `tiny` | not set | 1.5 GB |
 | `small` | not set | 1.5 GB |
 | `base` | 85M, 130M with projections | 2.0 GB |
 
@@ -110,8 +124,9 @@ The table is the starting estimate, not a measurement. Phase 0 measures peak
 RSS for each size that it runs and replaces the number. The claim is not final
 before that measurement.
 
-- Admission takes one fresh RAM probe at request time. It does not use the
-  catalog snapshot and does not use the startup values.
+- A new sidecar takes one fresh RAM probe at request time. It does not use
+  the catalog snapshot and does not use the startup values. A warm sidecar
+  reuses its held claim and takes no second claim.
 - A claim that does not fit `ram_budget_bytes` is rejected with
   `perception_out_of_memory`. A failed probe is rejected the same way. The
   rejection writes the canonical admission row: `rejected`, `rejected`, typed
@@ -120,6 +135,21 @@ before that measurement.
 - `perception_out_of_memory` joins `ADMISSION_ONLY_ERROR_KINDS`, so the RFC 0010
   invariant covers it.
 - The claim is held until the process tree is dead.
+
+### Measured: xtiny
+
+- Host: Windows, Python 3.14.4, torch 2.15.0+cpu, universal-brain 0.1.1.
+- Checkpoint: `facebook/universal-brain-xtiny`, revision
+  `7efc94d6b562e96b2ac4f0c1746153bc999e8488`. It is a folder with `config.json`
+  and `model.safetensors` (184,541,024 bytes), 46,131,310 parameters, weights
+  under CC BY-NC 4.0.
+- Load: `READY` after 36.2 s, mode `weights`. The old 30 s READY timeout was
+  shorter than the load. It is now 180 s.
+- Embed: `x` `(1, 64, 1600)`, one 8 s window with 64 channels, and 64 channel
+  positions. HTTP 200 in 0.2 s. The reply has dimension 128.
+- Peak memory (working set): 754.3 MiB. The claim is 800 MiB. One process ran
+  (`child_pid=0`).
+- `tiny` is not measured.
 
 ## Terminal vocabulary for `/embed` runs
 
@@ -156,10 +186,18 @@ A separate **Brain Signals** panel. It does not join the chat composer.
 
 ## Phases
 
-**Phase 0, spike.** A minimal sidecar loads `xtiny` or `tiny` on CPU and
-exposes `/embed` for a pre-processed tensor. Add `PerceptionClaim`, the
+**Phase 0, real CPU encoder.** A minimal sidecar loads `xtiny` or `tiny` on
+CPU and exposes `/embed` for a pre-processed tensor. Add `PerceptionClaim`, the
 `perception_out_of_memory` rejection and one outcome row through the resolver.
-Measure peak RSS. No UI.
+Measure peak RSS. No UI. The repo does not bundle the CC BY-NC weights. The
+user installs `torch` and `universal-brain` (`tools/perception_requirements.txt`)
+and sets `NEWTON_PERCEPTION_WEIGHTS` to a local UBM checkpoint: a folder with
+`config.json` and `model.safetensors`, or a checkpoint file the loader accepts.
+`NEWTON_PERCEPTION_LICENSE` is a JSON record with `revision`, `license` (must
+contain `CC BY-NC`) and `source_url`. The sidecar refuses to start without the
+files or the packages and prints a clear error. The JSON projection is a test
+fixture only. A test-only spike encoder needs an explicit flag and
+`NEWTON_PERCEPTION_ALLOW_SPIKE=1`; Newton never sets that flag.
 
 Exit: `engine_off_during_an_active_embed_stops_the_tree` passes, the process
 tree is dead, the claim is released, one outcome row has the canonical mapping,
@@ -194,7 +232,7 @@ Phase 0 does not start until all four gates close. The state below is as of
 | --- | --- | --- |
 | Port ownership | PID ownership, startup orphan scan, and the alias plus weight hash handshake. `handshake_alias_must_match`, `alias_verdict_names_the_mismatch`, `verify_alias_rejects_another_weight_hash_with_a_typed_reason` and `verify_alias_rejects_a_stale_server_for_the_same_weights` pass. The load path returns `alias_mismatch` or `weight_hash_mismatch` before it marks the model loaded. | Closed |
 | Multi-page pagination | Catalog discovery writes every page, stores the resume cursor and reaches `Complete` on a multi-page run (`pagination_writes_every_page_and_stores_the_run_cursor`). | Closed |
-| Flaky `chat_rejected_while_off` | Option A below. | Open |
+| Flaky `chat_rejected_while_off` | Option A below. | Closed |
 | `complete` reachability | A `FakeHub` test writes every candidate and asserts `RunStatus::Complete` (`a_clean_run_with_every_candidate_written_is_complete`). | Closed |
 
 ### Flaky off gate (Option A)

@@ -311,7 +311,7 @@
           </div>
         </div>
         <div id="connect-facts" class="kv muted">Loading…</div>
-        <p class="hint">Newton speaks the OpenAI chat-completions API. The engine listens on 127.0.0.1 only, so apps on this computer can connect. No API key is needed.</p>
+        <p class="hint">Newton speaks the OpenAI chat-completions API. Apps on this computer need no API key. Apps on another computer must send the value of NEWTON_API_TOKEN.</p>
       </section>
 
       <div class="grid">
@@ -328,7 +328,7 @@
       <section class="card">
         <div class="card-head"><h2>Environment variables</h2><button class="ghost small" data-copy="snippet-env">Copy</button></div>
         <pre id="snippet-env" class="output"></pre>
-        <p class="hint">Point an OpenAI-compatible client at this base URL. Set any non-empty key: the engine does not check it.</p>
+        <p class="hint">Point an OpenAI-compatible client at this base URL. Replace &lt;token&gt; with the NEWTON_API_TOKEN value. On this computer, any non-empty key works.</p>
       </section>
     </section>
   </main>
