@@ -463,14 +463,25 @@ fn ask_close_anyway(runs: u32) -> bool {
     const MB_YESNO: u32 = 0x4;
     const IDYES: i32 = 6;
     // SAFETY: both strings are null terminated and live for the call.
-    unsafe {
+    let answer = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
             text.as_ptr(),
             caption.as_ptr(),
             MB_ICONWARNING | MB_YESNO,
-        ) == IDYES
-    }
+        )
+    };
+    crate_log(&format!("close dialog answered {answer}"));
+    answer == IDYES
+}
+
+/// The window has no console; the launcher log is the record the tests read.
+fn crate_log(message: &str) {
+    let root = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(project_root))
+        .unwrap_or_else(|| PathBuf::from("."));
+    log(&root, message);
 }
 
 #[cfg(not(windows))]
