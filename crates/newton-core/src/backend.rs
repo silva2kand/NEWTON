@@ -257,6 +257,16 @@ pub trait InferenceBackend: Send + Sync {
         Ok(())
     }
 
+    /// The exact token count the backend's tokenizer gives for these
+    /// messages, when the backend can count them without a generation. The
+    /// characters-over-three estimate overcounts by a third or more, and a
+    /// context decision made on it rejects prompts that would fit. `None`
+    /// means the backend cannot count; the caller keeps its estimate.
+    async fn count_prompt_tokens(&self, messages: &[ChatMessage]) -> Option<u32> {
+        let _ = messages;
+        None
+    }
+
     /// True while a backend process that owns model memory is still alive.
     fn process_alive(&self) -> bool {
         false

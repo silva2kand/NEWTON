@@ -133,13 +133,26 @@ fn estimated_prompt_tokens(messages: &[ChatMessage]) -> u32 {
 
 /// Pick a placement profile that covers the prompt. The balanced profile stops
 /// at 8192 tokens; performance goes to 32768 and may move a few layers to RAM.
-fn profile_for_prompt(record: &ModelRecord, needed: u32) -> Result<Profile, ApiError> {
+///
+/// `exact` says the count came from the backend's tokenizer. Only an exact
+/// count may reject a prompt outright: the characters-over-three estimate
+/// overcounts by a third or more, so a refusal built on it turns away prompts
+/// that would fit. An estimate that overshoots the largest context gets the
+/// performance profile anyway, and the backend's own judgment decides.
+fn profile_for_prompt(record: &ModelRecord, needed: u32, exact: bool) -> Result<Profile, ApiError> {
     let balanced = newton_models::target_context(record, Profile::Balanced);
     let performance = newton_models::target_context(record, Profile::Performance);
     if needed > performance {
-        return Err(ApiError::bad_request(format!(
-            "the prompt is about {needed} tokens, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt"
-        )));
+        if exact {
+            return Err(ApiError::bad_request(format!(
+                "the prompt is {needed} tokens by the tokenizer's count, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt"
+            )));
+        }
+        tracing::warn!(
+            needed,
+            performance,
+            "the prompt estimate overshoots the largest context; trying the performance profile anyway"
+        );
     }
     Ok(if needed > balanced {
         Profile::Performance
@@ -164,11 +177,22 @@ async fn ensure_context_for_prompt(
         // not grow a model that this request did not name.
         return Ok(());
     }
-    let needed = estimated_prompt_tokens(messages);
+    let estimate = estimated_prompt_tokens(messages);
+    let mut needed = estimate;
+    let mut exact = false;
+    if needed > loaded.plan.context_tokens {
+        // The estimate overcounts; ask the backend's tokenizer before any
+        // decision that could refuse the request or reload the model.
+        if let Some(count) = loaded.backend.count_prompt_tokens(messages).await {
+            tracing::info!(estimate = needed, exact = count, "the backend counted the prompt");
+            needed = count;
+            exact = true;
+        }
+    }
     if needed <= loaded.plan.context_tokens {
         return Ok(());
     }
-    let profile = profile_for_prompt(&loaded.record, needed)?;
+    let profile = profile_for_prompt(&loaded.record, needed, exact)?;
     if state.active_generation_count() > 0 {
         // A 409 reads as fatal to an agent client; a 429 with `Retry-After`
         // is the one error every framework retries.
@@ -262,7 +286,9 @@ async fn load_requested_model(
     let wanted = needed
         .max(state.prompt_context_floor())
         .min(newton_models::target_context(&target, Profile::Performance));
-    let profile = profile_for_prompt(&target, wanted)?;
+    // The target model's tokenizer is not loaded yet, so the count stays an
+    // estimate here: best effort, the backend judges after the load.
+    let profile = profile_for_prompt(&target, wanted, false)?;
     tracing::info!(
         model_id = target.id,
         model = %target.name,
@@ -275,14 +301,18 @@ async fn load_requested_model(
 }
 
 /// True when the model under the engine gate is the one the request named and
-/// its plan can hold the prompt.
+/// its plan can hold the prompt. `max_context` is the largest context Newton
+/// plans for the model: a plan that already sits at it is final, and the
+/// backend judges a prompt the estimate claims will not fit.
 fn load_still_matches(
     target: Option<i64>,
     loaded_id: i64,
     context_tokens: u32,
     needed: u32,
+    max_context: u32,
 ) -> bool {
-    target.map_or(true, |id| id == loaded_id) && context_tokens >= needed
+    target.map_or(true, |id| id == loaded_id)
+        && context_tokens >= needed.min(max_context)
 }
 
 /// The outcome is the owner of the run, not the SSE consumer. The guard is
@@ -581,7 +611,13 @@ pub async fn chat_completions(
                 "no model is loaded; call POST /v1/newton/load first",
             ));
         };
-        if load_still_matches(target, loaded.record.id, loaded.plan.context_tokens, needed) {
+        if load_still_matches(
+            target,
+            loaded.record.id,
+            loaded.plan.context_tokens,
+            needed,
+            newton_models::target_context(&loaded.record, Profile::Performance),
+        ) {
             break (engine, loaded);
         }
         // Another request changed the loaded model, or reloaded it with a
@@ -1063,6 +1099,9 @@ mod tests {
     struct ScriptedBackend {
         inner: MockBackend,
         mode: ScriptMode,
+        /// Exact prompt token count the tokenizer hook reports. `None` keeps
+        /// the trait default: the backend cannot count.
+        prompt_token_count: std::sync::Mutex<Option<u32>>,
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         last_max_tokens: Arc<AtomicU32>,
@@ -1075,6 +1114,7 @@ mod tests {
             Self {
                 inner: MockBackend::new(),
                 mode,
+                prompt_token_count: std::sync::Mutex::new(None),
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 last_max_tokens: Arc::new(AtomicU32::new(0)),
@@ -1096,6 +1136,13 @@ mod tests {
 
         fn metrics(&self) -> BackendMetrics {
             self.inner.metrics()
+        }
+
+        async fn count_prompt_tokens(&self, _messages: &[ChatMessage]) -> Option<u32> {
+            *self
+                .prompt_token_count
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
         async fn detect_hardware(&self) -> Result<HardwareInfo> {
@@ -1391,11 +1438,15 @@ mod tests {
 
     #[test]
     fn a_swapped_model_or_smaller_context_is_not_ready() {
-        assert!(load_still_matches(Some(2), 2, 8192, 8000));
-        assert!(load_still_matches(None, 3, 8192, 8000));
-        assert!(!load_still_matches(Some(2), 3, 8192, 8000));
-        assert!(!load_still_matches(Some(2), 2, 8192, 9000));
-        assert!(!load_still_matches(None, 3, 8192, 9000));
+        assert!(load_still_matches(Some(2), 2, 8192, 8000, 32_768));
+        assert!(load_still_matches(None, 3, 8192, 8000, 32_768));
+        assert!(!load_still_matches(Some(2), 3, 8192, 8000, 32_768));
+        assert!(!load_still_matches(Some(2), 2, 8192, 9000, 32_768));
+        assert!(!load_still_matches(None, 3, 8192, 9000, 32_768));
+        // A plan already at the model's largest context is final: a prompt
+        // the estimate claims will not fit goes to the backend, which counts
+        // for itself.
+        assert!(load_still_matches(None, 3, 32_768, 40_000, 32_768));
     }
 
     #[tokio::test]
@@ -1529,6 +1580,86 @@ mod tests {
         );
 
         drop(run);
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn an_estimate_overshoot_tries_the_performance_profile_instead_of_refusing() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ee", 8_192))
+            .unwrap();
+        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend::new());
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        // The characters-over-three estimate overshoots the largest
+        // context, but only an exact tokenizer count may refuse a request.
+        // The mock cannot count, so the engine tries and the backend
+        // decides.
+        let request = json!({
+            "messages": [{ "role": "user", "content": "x".repeat(60_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn an_exact_count_overshoot_is_rejected_with_the_real_count() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ff", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(40_000);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let request = json!({
+            "messages": [{ "role": "user", "content": "x".repeat(60_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("40000"),
+            "the refusal must carry the tokenizer's count, not the estimate: {message}"
+        );
+
         cleanup(state, &db_path);
     }
 

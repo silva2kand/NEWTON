@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use newton_core::{
     Accelerator, ArtifactId, BackendCapabilities, BackendError, BackendFailure, BackendMetrics,
-    FinishReason, GenerationEvent, GenerationRequest, GenerationStream, HardwareInfo,
+    ChatMessage, FinishReason, GenerationEvent, GenerationRequest, GenerationStream, HardwareInfo,
     InferenceBackend, KvCacheType, MemoryPlacement, Metric, ModelFormat, ModelHandle, ModelId,
     ModelLoadConfig, Result, RuntimeResourceDelta,
 };
@@ -1173,6 +1173,38 @@ impl InferenceBackend for LlamaCppBackend {
 
     fn process_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn count_prompt_tokens(&self, messages: &[ChatMessage]) -> Option<u32> {
+        // The tokenizer lives with the loaded model, so a server that is down
+        // cannot count and the caller keeps its estimate. llama-server's
+        // /tokenize takes one `content` string on this build, not `messages`,
+        // so the chat text is joined; the template overhead it misses is a
+        // few dozen tokens, far inside the estimate's error.
+        if !self.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        let joined = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if joined.is_empty() {
+            return Some(0);
+        }
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://127.0.0.1:{}/tokenize", self.config.port))
+            .json(&json!({ "content": joined }))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: Value = response.json().await.ok()?;
+        let tokens = value["tokens"].as_array()?;
+        Some(tokens.len().min(u32::MAX as usize) as u32)
     }
 
     /// Poll the child handle. The `alive` flag stays true when the server
