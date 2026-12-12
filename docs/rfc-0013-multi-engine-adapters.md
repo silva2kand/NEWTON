@@ -133,6 +133,19 @@ Exit test, all on this machine:
      supply it, because a ratio without the cause is still a symptom. §9.4
      pins what happens if it cannot.
 
+- Process tree: every process `strata_poly` spawns — SSD prefetch workers,
+  the MTP draft, a `strata-poly` daemon — joins the process tree that
+  `force_stop` and `process_alive` cover. A worker that ignores termination
+  must still die: the stubborn-worker test (the `StubbornDraftBackend`
+  pattern, a helper that ignores the first termination) runs under
+  `strata_poly`, calls `off`, and asserts the whole tree is dead and the
+  ledger is released only after `process_alive` returns false. An adapter
+  that spawns detached workers orphans them past `off` and releases the
+  ledger while they still read the SSD; that is a rejection, not a warning.
+- The exit test loads through the `--lossless` switch too: the run must
+  produce the same answers the target would alone, and the row records
+  `spec_lossless = 1` beside `spec_source`.
+
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
 Edge0 owns its own expert cache: `--expert-cache auto` with a
