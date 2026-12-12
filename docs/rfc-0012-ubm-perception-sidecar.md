@@ -200,7 +200,7 @@ Phase 0 does not start until all four gates close. The state below is as of
 ### Flaky off gate (Option A)
 
 - Gate: `chat_rejected_while_off_records_an_admission_outcome`.
-- Status: open.
+- Status: closed on `0322574`.
 - Original failure environment: a local Windows machine, parallel `cargo test`
   run. The exact command and thread count were not recorded.
 - CI soak environment: `windows-2022`, 20 parallel legs,
@@ -220,9 +220,26 @@ Phase 0 does not start until all four gates close. The state below is as of
 - Failed run: `48900006356` on `e864252` (2026-12-11). 20 of 20 legs failed in
   the `newton-app` GUI binary's test harness with `STATUS_DLL_INIT_FAILED`. The
   off test itself did not fail. The gate stayed open.
-- Soak commit: `791691a7b48b23da0d8134ab27781d9abcaf33e9` (pushed
-  2026-12-11). The 20 legs run on this commit. It must match the commit that
-  starts Phase 0. A later code change voids the run.
+- Green run before the perception kind: `48901607071` on `791691a` (20 of 20).
+  Code changed after it, so it is not the gate.
+- Gate SHA: `03225741ec77b65a7b5bb386ff350f2e46ee8244` (pushed 2026-12-12).
+  This is the code that starts Phase 0.
+- Gate run: `48902475341`, branch `main`, event `push`. 20 of 20 legs green.
+- Gate contents: the perception kind and its tests. The write path was already
+  single, so `0322574` has no separate write-path change. The soak workflow has
+  no path filter.
+- Fingerprint, all 20 legs: `windows-2022` (`Windows X64 GitHub Actions
+  1000001518` to `1000001537`, one VM per leg), 4 cores, default threads (4),
+  `cargo test --workspace --locked`, default order, 20 jobs in parallel. Legs 1
+  to 20 each ran that command. The run's "Record the run identity" step has the
+  per-leg line.
+- Property covered: the concurrent CI proxy. This is not a sequential local run
+  on the original machine. The original command is unknown. CI is a proxy, not
+  the same runner class.
+- Local check: `chat_rejected_while_off_records_an_admission_outcome` passed
+  once on `0322574` (`-p newton-api`, 0.16s). It is not gate evidence.
+- Any later run is not the gate soak. The soak workflow has no path filter, so
+  this docs commit starts a new run. Gate evidence is `48902475341`.
 - If any run fails, reopen at once with the captured trace, even if the failure
   does not reproduce.
 - No root cause is required to close under Option A. A failure artifact with a
