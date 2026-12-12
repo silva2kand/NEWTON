@@ -92,6 +92,11 @@ pub struct BackendCapabilities {
     /// artifact for this backend; the plan records the source instead.
     #[serde(default)]
     pub spec_source: Option<crate::speculative::SpecSource>,
+    /// The backend reports how many prompt tokens its slot cache served.
+    /// Without the declaration, a reported cache count is not telemetry: the
+    /// row stays null, never zero.
+    #[serde(default)]
+    pub reports_prompt_cache: bool,
     /// The backend can route MoE expert weights through its PLE path on
     /// request. Without it, an `ExpertRoutingPolicy::PleDirect` request is
     /// rejected at admission, never downgraded.

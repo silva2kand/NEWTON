@@ -658,6 +658,9 @@ impl InferenceBackend for LlamaCppBackend {
             spec_source: None,
             ple_routing: false,
             kv_offload: false,
+            // The Finished event carries the slot-cache count, so the row can
+            // say what the cache served.
+            reports_prompt_cache: true,
         }
     }
 

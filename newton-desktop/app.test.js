@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const {
   statusCell,
+  promptCacheCell,
   showsReadAloud,
   readAloudFooterMarkup,
   messageNode,
@@ -88,5 +89,12 @@ assert.equal(assistant.children.length, 3);
 assert.equal(assistant.children[2].className, "msg-footer");
 assert.match(assistant.children[2].innerHTML, /msg-speak/);
 assert.equal(user.children.length, 2);
+
+// A missing prompt-cache report is "not reported", never 0: a backend that
+// does not declare the capability must not read as a cold cache.
+assert.equal(promptCacheCell({ prompt_tokens_cached: null }), "not reported");
+assert.equal(promptCacheCell({}), "not reported");
+assert.equal(promptCacheCell({ prompt_tokens_cached: 0 }), "0");
+assert.equal(promptCacheCell({ prompt_tokens_cached: 266 }), "266");
 
 console.log("desktop badge and footer checks passed");

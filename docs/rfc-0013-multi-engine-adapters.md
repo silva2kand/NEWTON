@@ -309,7 +309,10 @@ admission row that names it, and asserts a fresh state loads cleanly.
 ## 10. Telemetry every phase must produce
 
 - `prompt_tokens`, `prompt_tokens_cached`, `ttft_ms` on every outcome row
-  (landed with the agent-path fixes).
+  (landed with the agent-path fixes). `prompt_tokens_cached` is `Some` only
+  when the backend declares `reports_prompt_cache`; a count from a backend
+  that did not declare the capability is not telemetry, and the panel shows
+  null as "not reported", never 0.
 - `spec_source` where speculative decoding runs.
 - The resource delta's peak VRAM/RAM, so a fit verdict is measured, not
   guessed.

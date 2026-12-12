@@ -375,6 +375,9 @@ struct RunGuard {
     /// How the prompt was counted for the context decision. `0` unset,
     /// `1` exact, `2` estimated.
     count_method: std::sync::atomic::AtomicU8,
+    /// Whether the loaded backend declared the prompt-cache capability. A
+    /// count from a backend that did not declare it is not telemetry.
+    prompt_cache_declared: bool,
     started: Instant,
 }
 
@@ -412,6 +415,7 @@ impl RunGuard {
             finished: AtomicBool::new(false),
             prompt_tokens_cached: std::sync::atomic::AtomicI32::new(-1),
             count_method: std::sync::atomic::AtomicU8::new(0),
+            prompt_cache_declared: loaded.backend.capabilities().reports_prompt_cache,
             started,
         };
         state.register_generation(
@@ -447,8 +451,13 @@ impl RunGuard {
     }
 
     /// The backend reported how much of the prompt came from its slot cache.
-    /// `None` means it did not report a count.
+    /// `None` means it did not report a count. A count from a backend that
+    /// never declared the capability is not telemetry: the row stays null,
+    /// never zero.
     fn note_prompt_cache(&self, cached: Option<u32>) {
+        if !self.prompt_cache_declared {
+            return;
+        }
         let value = cached.map_or(-1, |cached| i32::try_from(cached).unwrap_or(-1));
         self.prompt_tokens_cached.store(value, Ordering::SeqCst);
     }
@@ -1251,6 +1260,11 @@ mod tests {
         /// When set, the backend declares MTP speculation in its
         /// capabilities: Newton must load no draft and record the source.
         spec_source_mtp: bool,
+        /// When set, the backend declares the prompt-slot-cache capability.
+        reports_prompt_cache: bool,
+        /// The slot-cache count the Finished event reports. `None` keeps the
+        /// event's `None`.
+        reported_prompt_cache: Option<u32>,
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         last_max_tokens: Arc<AtomicU32>,
@@ -1267,6 +1281,8 @@ mod tests {
                 token_calls: Arc::new(AtomicU32::new(0)),
                 max_prompt_tokens: None,
                 spec_source_mtp: false,
+                reports_prompt_cache: false,
+                reported_prompt_cache: None,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 last_max_tokens: Arc::new(AtomicU32::new(0)),
@@ -1292,6 +1308,7 @@ mod tests {
             if self.spec_source_mtp {
                 capabilities.spec_source = Some(SpecSource::BackendMtp);
             }
+            capabilities.reports_prompt_cache = self.reports_prompt_cache;
             capabilities
         }
 
@@ -1357,6 +1374,7 @@ mod tests {
             let cancel_for_task = cancel.clone();
             let mode = self.mode;
             let finished = self.finished.clone();
+            let reported_prompt_cache = self.reported_prompt_cache;
             tokio::spawn(async move {
                 let _ = sender
                     .send(GenerationEvent::Started {
@@ -1393,7 +1411,7 @@ mod tests {
                                 finish_reason: FinishReason::Stop,
                                 prompt_tokens: Some(1),
                                 completion_tokens: 2,
-                                prompt_tokens_cached: None,
+                                prompt_tokens_cached: reported_prompt_cache,
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1906,6 +1924,58 @@ mod tests {
             .expect("the run must own a row");
         assert_eq!(row.status, "ok");
         assert_eq!(row.spec_source.as_deref(), Some("backend_mtp"));
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn an_unreported_prompt_cache_stays_null_without_the_capability() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Jk", 8_192))
+            .unwrap();
+        // The backend reports a cache count but never declared the
+        // capability: the count is not telemetry, and the row stays null
+        // rather than reading as a cold cache.
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reported_prompt_cache = Some(266);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(
+            row.prompt_tokens_cached, None,
+            "an undeclared cache report must not become a row value"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_declared_prompt_cache_is_recorded_in_the_row() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Kl", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reports_prompt_cache = true;
+        scripted.reported_prompt_cache = Some(266);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.prompt_tokens_cached, Some(266));
 
         cleanup(state, &db_path);
     }

@@ -155,6 +155,16 @@ function countMethodCell(row) {
   return "—";
 }
 
+// A backend that does not declare the prompt-cache capability leaves the
+// column null: "not reported", never 0, so a missing cache is never mistaken
+// for a cold one.
+function promptCacheCell(row) {
+  if (row.prompt_tokens_cached === null || row.prompt_tokens_cached === undefined) {
+    return "not reported";
+  }
+  return String(row.prompt_tokens_cached);
+}
+
 function maybe(text, render) {
   return text ? { html: render(text) } : "—";
 }
@@ -2632,6 +2642,7 @@ async function refreshTelemetry() {
         { label: "Kind", key: "error_kind" },
         { label: "Stage", key: "stage" },
         { label: "Count", cell: countMethodCell },
+        { label: "Cached", cell: promptCacheCell },
         { label: "Model", cell: (row) => (row.model_id ? `#${row.model_id}` : "—") },
         { label: "Variant", cell: (row) => row.variant_id || "—" },
         { label: "Free at admission", cell: (row) => freeMemoryCell(row.admission_free_ram_bytes, row.admission_free_vram_bytes) },
@@ -2921,6 +2932,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     statusCell,
     countMethodCell,
+    promptCacheCell,
     formatBytes,
     formatDuration,
     showsReadAloud,
