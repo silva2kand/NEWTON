@@ -602,6 +602,11 @@ pub struct PlanOutcomeRecord {
     /// the run used no backend-managed speculation.
     #[serde(default)]
     pub spec_source: Option<String>,
+    /// Whether the run's speculation was lossless. `None` when the row has no
+    /// speculative plan at all; a plan always records the flag, never leaves
+    /// it implied by the backend.
+    #[serde(default)]
+    pub spec_lossless: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1411,6 +1416,22 @@ impl ModelStore {
         )
     }
 
+    /// Whether the run's speculation was lossless. Written whenever the load
+    /// carried a speculative plan; the column stays null when it did not.
+    pub fn set_plan_outcome_spec_lossless(
+        &self,
+        outcome_id: i64,
+        lossless: bool,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET spec_lossless = ?1 WHERE id = ?2",
+            params![lossless, outcome_id],
+            outcome_id,
+        )
+    }
+
     pub fn set_plan_outcome_warnings(
         &self,
         outcome_id: i64,
@@ -1722,7 +1743,8 @@ impl ModelStore {
                  draft_artifact_sha256, started_at, finished_at, recorded_at,
                  admission_free_ram_bytes, admission_free_vram_bytes,
                  load_free_ram_bytes, load_free_vram_bytes,
-                 prompt_tokens_cached, count_method, spec_source
+                 prompt_tokens_cached, count_method, spec_source,
+                 spec_lossless
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -1778,6 +1800,9 @@ impl ModelStore {
                     .map(|value| value as u32),
                 count_method: row.get(35)?,
                 spec_source: row.get(36)?,
+                spec_lossless: row
+                    .get::<_, Option<i64>>(37)?
+                    .map(|value| value != 0),
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2218,6 +2243,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     )?;
     ensure_column(connection, "plan_outcomes", "count_method", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "spec_source", "TEXT")?;
+    ensure_column(connection, "plan_outcomes", "spec_lossless", "INTEGER")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())
 }

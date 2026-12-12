@@ -543,18 +543,22 @@ impl RunGuard {
             {
                 tracing::warn!(error = %error, "could not record the count method");
             }
-            if let Some(source) = self
-                .loaded
-                .draft_plan
-                .as_ref()
-                .and_then(|plan| plan.spec_source)
-            {
+            if let Some(plan) = self.loaded.draft_plan.as_ref() {
+                if let Some(source) = plan.spec_source {
+                    if let Err(error) = self
+                        .state
+                        .models
+                        .set_plan_outcome_spec_source(self.outcome_id, source.as_str())
+                    {
+                        tracing::warn!(error = %error, "could not record the spec source");
+                    }
+                }
                 if let Err(error) = self
                     .state
                     .models
-                    .set_plan_outcome_spec_source(self.outcome_id, source.as_str())
+                    .set_plan_outcome_spec_lossless(self.outcome_id, plan.lossless)
                 {
-                    tracing::warn!(error = %error, "could not record the spec source");
+                    tracing::warn!(error = %error, "could not record the lossless flag");
                 }
             }
         }
@@ -1924,6 +1928,11 @@ mod tests {
             .expect("the run must own a row");
         assert_eq!(row.status, "ok");
         assert_eq!(row.spec_source.as_deref(), Some("backend_mtp"));
+        assert_eq!(
+            row.spec_lossless,
+            Some(false),
+            "a plan always records the flag, never leaves it implied"
+        );
 
         cleanup(state, &db_path);
     }

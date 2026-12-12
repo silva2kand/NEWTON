@@ -894,6 +894,7 @@ mod tests {
                 acceptance_policy: AcceptancePolicy::Greedy,
                 fallback_allowed: false,
                 spec_source: None,
+                lossless: false,
             },
             draft_artifact_sha256: Some("draft".into()),
             draft_artifact_tokenizer: Some(draft.clone()),

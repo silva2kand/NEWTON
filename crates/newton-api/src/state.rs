@@ -3971,6 +3971,7 @@ mod tests {
             acceptance_policy: AcceptancePolicy::Greedy,
             fallback_allowed: false,
             spec_source: None,
+            lossless: false,
         }
     }
 

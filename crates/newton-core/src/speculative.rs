@@ -60,6 +60,11 @@ pub struct SpeculativePlan {
     /// correctly loaded no draft.
     #[serde(default)]
     pub spec_source: Option<SpecSource>,
+    /// Only tokens the target would have produced anyway may be accepted. The
+    /// flag changes the answers a run produces, so it is recorded in the
+    /// outcome row and never implied by the backend.
+    #[serde(default)]
+    pub lossless: bool,
 }
 
 impl SpeculativePlan {
@@ -76,6 +81,7 @@ impl SpeculativePlan {
             acceptance_policy: AcceptancePolicy::default(),
             fallback_allowed: false,
             spec_source: None,
+            lossless: false,
         }
     }
 
@@ -94,6 +100,7 @@ impl SpeculativePlan {
             acceptance_policy: AcceptancePolicy::default(),
             fallback_allowed: false,
             spec_source: Some(source),
+            lossless: false,
         }
     }
 
@@ -104,7 +111,12 @@ impl SpeculativePlan {
     /// the plan keeps the source and the outcome row writes it.
     pub fn effective(requested: Option<Self>, capabilities: &BackendCapabilities) -> Option<Self> {
         if let Some(source) = capabilities.spec_source {
-            return Some(Self::backend_managed(source));
+            let mut plan = Self::backend_managed(source);
+            // The lossless flag changes the answers a run produces whoever
+            // runs the speculation, so the backend-managed plan keeps the
+            // requested flag instead of dropping it with the draft.
+            plan.lossless = requested.map(|requested| requested.lossless).unwrap_or(false);
+            return Some(plan);
         }
         requested
     }
@@ -166,11 +178,16 @@ mod tests {
             acceptance_policy: AcceptancePolicy::Greedy,
             fallback_allowed: false,
             spec_source: None,
+            lossless: true,
         };
 
         let effective = SpeculativePlan::effective(Some(requested), &capabilities).unwrap();
         assert!(!effective.enabled);
         assert_eq!(effective.spec_source, Some(SpecSource::BackendMtp));
+        assert!(
+            effective.lossless,
+            "the lossless flag survives the backend-managed normalization"
+        );
         assert_eq!(effective.draft_artifact_id, None);
         assert_eq!(effective.draft_ctx, 0);
         assert_eq!(effective.max_draft_tokens, 0);
@@ -209,6 +226,7 @@ mod tests {
             acceptance_policy: AcceptancePolicy::Sampling,
             fallback_allowed: false,
             spec_source: None,
+            lossless: false,
         };
         let json = serde_json::to_string(&plan).unwrap();
         let back: SpeculativePlan = serde_json::from_str(&json).unwrap();
@@ -222,10 +240,12 @@ mod tests {
     fn spec_source_round_trips_through_plan_json() {
         let plan = SpeculativePlan {
             spec_source: Some(SpecSource::BackendMtp),
+            lossless: true,
             ..SpeculativePlan::backend_managed(SpecSource::BackendMtp)
         };
         let json = serde_json::to_string(&plan).unwrap();
         assert!(json.contains("\"spec_source\":\"backend_mtp\""));
+        assert!(json.contains("\"lossless\":true"));
         let back: SpeculativePlan = serde_json::from_str(&json).unwrap();
         assert_eq!(back.spec_source, Some(SpecSource::BackendMtp));
     }

@@ -72,6 +72,11 @@ Contract extensions:
   model: it needs no second artifact, no second tokenizer identity, and no
   second claim. The adapter maps its `--spec` switch to this field, and the
   outcome row records `spec_source` so a run is auditable.
+- `SpeculativePlan.lossless: bool`. The adapter's `--lossless` maps here:
+  only tokens the target would have produced anyway may be accepted. It
+  changes the answers a run produces, so the outcome row carries it in
+  `spec_lossless` — never implied by the backend. A backend-managed plan
+  keeps the requested flag when the source is `backend_mtp`.
 - `ExpertRoutingPolicy` on the placement plan, with `Direct` and `Mmap` as the
   first values. The adapter's `--ple-direct` and `--mmap` switches map here.
   The MoE ledger keeps its reservation only when the policy is enforceable;
