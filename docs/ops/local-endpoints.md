@@ -4,21 +4,41 @@ One map for the 8+ model-serving endpoints on this machine, so the next
 inventory is a read instead of an hour of process archaeology. Probed
 2026-12-12; update the Status column when something changes.
 
-| Port | App | Serves | Owner | Status (2026-12-12) |
-|---|---|---|---|---|
-| 18090 | qwen4-router (`vendor/qwen4-router.py`) | Routes DSH's qwen4 ids to the engine that owns them | this workspace | active; typed `model_not_served` on a down engine since 2026-12-12 |
-| 18080 | Strata (`flip-qwen4-provider.ps1 -To strata`) | qwen4-35b-a3b-compact, 262,144 ctx | Strata desktop | active (flipped up 2026-12-12) |
-| 18081 | PolyStrata | qwen4-35b-a3b-ud-iq2_xs | PolyStrata | down |
-| 18082 | uncensored engine | qwen4-35b-a3b-uncensored | AtomicChat finetune | down |
-| 18083 | plain llama.cpp b12977 | minicpm5-15b-a2-5b-uncensored | hermes/flip | down (was the silent router fallback — fixed) |
-| 7421 | hermes-engine | provider catalog + local lanes (ternary-27B, minicpm5, SmolVLM CCTV) | hermes-engine | active; cold 36 s, warm 3.1 s |
-| 8422 | Newton API (`n` / newtond) | registered GGUF models | Newton | active on the pre-ceiling build until the next deploy |
-| 8423 | llama-server (Newton's engine) | the model Newton loaded | Newton job tree | follows Newton |
-| 8491 | OpenDot local profile target | Meta-Llama-3.1-8B Q4_K_M (?) | OpenDot | unverified |
-| 8008 | hermes omni-router | llama-3.3-70b via OpenDot profile (?) | hermes | unverified |
-| 11434 | ollama | qwen2.5:7b-instruct et al. | ollama | unverified |
-| 4000 | LiteLLM relay (`~/litellm-config.yaml`) | DeepSeek-V4.1-Flash via TokenJuice | Silva | **dead upstream** — `api.tokenjuice.ai` is NXDOMAIN; retire or repoint |
-| 4002 | LiteLLM desktop relay (zim-claude) | same upstream, claude-shaped names | Silva | **dead upstream**, same cause |
+| Port | App | Model | Context required | Deployed context | Fits 16 GB? | Deployed SHA / binary | Status (2026-12-12) |
+|---|---|---|---|---|---|---|---|
+| 18090 | qwen4-router | DSH's qwen4 ids | DSH needs **75k** | routes to 18080's 262,144 | yes (via strata) | router: vendor/qwen4-router.py, restarted 2026-12-12 | active; typed `model_not_served` since 2026-12-12 |
+| 18080 | Strata | qwen4-35b-a3b-compact | 75k (DSH path) | 262,144 | yes (262k KV int8) | Strata engine 0.1.74.2, flipped up 2026-12-12 | active — **DSH's long-context path; DSH should stay here** |
+| 18081 | PolyStrata | qwen4-35b-a3b-ud-iq2_xs | — | — | — | engine-poly 0.1.66 | down |
+| 18082 | uncensored engine | qwen4-35b-a3b-uncensored | — | — | — | — | down |
+| 18083 | llama.cpp b12977 | minicpm5-15b-a2-5b-uncensored | — | 65,536 | — | — | down (was the silent router fallback — fixed) |
+| 7421 | hermes-engine | ternary-27B + lanes | **64k claimed, model limit TBD** | — | **only when no qwen4 engine holds the card** | — | active; cold 36 s / warm 3.1 s at short prompts; 64k cold unmeasured |
+| 8422 | Newton API | 7 registered models; DSH used Nanbeige (2.4 GiB) | 75k if DSH points here | pre-ceiling build caps 32,768 → 65,536 after deploy | **Nanbeige at 75k q8_0: yes (~9.6 GiB)**; **35B at 75k q8_0: no (15.1 GiB), q4_0: marginal (~14.4 GiB)** | pending first deploy.cmd run | old build until deploy |
+| 8423 | llama-server (Newton's engine) | Newton's loaded model | follows Newton | — | — | — | follows Newton |
+| 8491 | OpenDot profile | Meta-Llama-3.1-8B Q4_K_M | unknown | unknown | unknown | — | **unknown — do not re-discover, measure** |
+| 8008 | hermes omni-router | llama-3.3-70b (OpenDot profile) | unknown | unknown | unknown | — | **unknown** |
+| 11434 | ollama | qwen2.5:7b-instruct et al. | unknown | unknown | unknown | — | **unknown** |
+| 4000 | LiteLLM relay | DeepSeek-V4.1-Flash via TokenJuice | — | — | — | — | **dead upstream** — `api.tokenjuice.ai` NXDOMAIN; retire or repoint |
+| 4002 | LiteLLM desktop relay | same upstream, claude-shaped names | — | — | — | — | **dead upstream**, same cause |
+
+## Open items (not closed)
+
+- **DSH fallback banner**: the router now names `served_model` / `requested_model` /
+  `fallback_reason` in every non-streaming body and the `x-qwen4-*` headers, but
+  DSH does not read them yet. Until DSH renders a banner for a served != requested
+  answer, the user-visible fix is OPEN, not closed.
+- **Router autostart bound**: `QWEN4_AUTOSTART_TIMEOUT` (default 240 s) bounds how
+  long a request waits for the owning engine to load before the typed 503. Long
+  by design for cold 35B loads; tune per environment.
+- **Newton at 75k**: the committed ceiling is 65,536 — below DSH's 75k
+  requirement. Nanbeige (DSH's Newton model) fits 75k on q8_0 KV (~9.6 GiB
+  total) if the ceiling rises to ~78k; the 35B does not fit 75k on q8_0
+  (~15.1 GiB) and only marginally on q4_0. Architecture answer on the table:
+  DSH's long-context path stays on strata 18080; Newton serves the smaller
+  and pinned models. Decision with the deploy report.
+- **Prefill wall**: a 75k fresh prompt is minutes of prefill on the 35B class;
+  `ttft_ms` on the outcome row is the prefill measure. The background
+  compaction worker moves up in priority if DSH-at-75k is the target
+  workload.
 
 ## Decisions written down so they are not re-diagnosed
 
