@@ -664,6 +664,10 @@ impl InferenceBackend for LlamaCppBackend {
             // Counting goes through the /tokenize round trip, so the 80
             // percent estimate gate applies.
             counts_locally: false,
+            // llama.cpp keeps a q8_0 KV cache on the model families Newton
+            // loads; the plan and its warnings record the trade when the
+            // scheduler picks it.
+            kv_quant_q8_0: true,
         }
     }
 

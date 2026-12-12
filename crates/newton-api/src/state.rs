@@ -1550,6 +1550,9 @@ impl AppState {
             },
             expert_routing: None,
             kv_offload: None,
+            // Agent-sized contexts may use a q8_0 KV cache when the f16 plan
+            // would have to reduce; the plan and its warnings always say so.
+            kv_quant_allowed: true,
         };
         self.scheduler
             .plan(&request, &self.snapshot)
@@ -1686,7 +1689,7 @@ impl AppState {
             gpu_layers: Some(plan.gpu_layers),
             context_length: Some(plan.context_tokens),
             threads: Some(plan.threads),
-            kv_cache_type: Some(KvCacheType::F16),
+            kv_cache_type: Some(plan.kv_cache_type),
             expert_routing: plan.expert_routing,
             kv_offload: plan.kv_offload,
             extra,
@@ -2611,6 +2614,9 @@ impl AppState {
             },
             expert_routing: placement.expert_routing,
             kv_offload: placement.kv_offload,
+            // Agent-sized contexts may use a q8_0 KV cache when the f16 plan
+            // would have to reduce; the plan and its warnings always say so.
+            kv_quant_allowed: true,
         };
         let mut plan = match self.scheduler.plan_replacing(
             &request,

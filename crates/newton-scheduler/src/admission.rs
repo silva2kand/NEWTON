@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use newton_core::{
     draft_compatible, tokenizer_identity_drift, ClaimInput, CombinedClaim, DraftClaim,
-    DraftIncompatibilityReason, ExpertRoutingPolicy, HardwareSnapshot, PlacementPlan, Reservation,
-    ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest,
-    TokenizerWarning,
+    DraftIncompatibilityReason, ExpertRoutingPolicy, HardwareSnapshot, KvCacheType, PlacementPlan,
+    Reservation, ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError,
+    ScheduleRequest, TokenizerWarning,
 };
 
 use crate::memory::MemoryLedger;
@@ -198,62 +198,32 @@ impl AdmissionScheduler {
             streaming_claim: None,
             expert_routing: request.expert_routing,
             kv_offload: request.kv_offload,
+            kv_cache_type: KvCacheType::F16,
             warnings,
         }
     }
-}
 
-impl ResourceScheduler for AdmissionScheduler {
-    fn plan(
+    /// The fit loop for one KV format: walk the context down until the claim
+    /// fits, or report the real gap at the floor. `kv_per_token` is the
+    /// format's per-token cost, so the quantized retry is the same loop at
+    /// half the bytes. Returns the plan and whether the context had to be
+    /// reduced below what the model asked for.
+    fn fit_context(
         &self,
         request: &ScheduleRequest,
         hardware: &HardwareSnapshot,
-    ) -> Result<PlacementPlan, ScheduleError> {
+        kv_per_token: u64,
+        available: &ResourceClaim,
+        warnings: Vec<String>,
+    ) -> Result<(PlacementPlan, bool), ScheduleError> {
         let capabilities = &request.backend.capabilities;
         let requirements = &request.requirements;
         let total_layers = requirements.total_layers.max(1);
-
-        if !capabilities.gpu_layer_offload && !capabilities.cpu_offload {
-            return Err(ScheduleError::UnsupportedCapability(
-                "backend declares neither GPU nor CPU offload".into(),
-            ));
-        }
-        if request.expert_routing == Some(ExpertRoutingPolicy::PleDirect)
-            && !capabilities.ple_routing
-        {
-            return Err(ScheduleError::UnsupportedCapability(
-                "expert_routing ple_direct requires the ple_routing capability".into(),
-            ));
-        }
-        if request.kv_offload.is_some() && !capabilities.kv_offload {
-            return Err(ScheduleError::UnsupportedCapability(
-                "kv_offload requires the kv_offload capability; Newton does not downgrade it"
-                    .into(),
-            ));
-        }
-
         let base_context = requirements.context_tokens.max(MIN_CONTEXT);
-        let kv_per_token = requirements.kv_cache_bytes / u64::from(base_context);
         let overhead = target_overhead(requirements.weights_bytes);
-
-        let available = {
-            let ledger = self
-                .ledger
-                .lock()
-                .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
-            ledger.available(hardware)
-        };
-
         let mut context = base_context;
         let mut reduced = false;
-        let mut warnings = Vec::new();
-        if request.kv_offload.is_some() {
-            warnings.push(
-                "kv_offload auto: the backend moves cold KV tiers itself and reports the split; \
-                 the reservation stays conservative until then"
-                    .into(),
-            );
-        }
+        let mut warnings = warnings;
 
         loop {
             let kv_cache_bytes = kv_per_token.saturating_mul(u64::from(context));
@@ -324,7 +294,7 @@ impl ResourceScheduler for AdmissionScheduler {
                     "resource claim is an estimate; the backend must validate and may reject it"
                         .into(),
                 );
-                return Ok(self.build_plan(
+                let plan = self.build_plan(
                     request,
                     hardware,
                     context,
@@ -332,7 +302,8 @@ impl ResourceScheduler for AdmissionScheduler {
                     kv_cache_bytes,
                     claim,
                     warnings,
-                ));
+                );
+                return Ok((plan, reduced));
             }
 
             if context > MIN_CONTEXT {
@@ -358,7 +329,7 @@ impl ResourceScheduler for AdmissionScheduler {
                         "resource claim is an estimate; the backend must validate and may reject it"
                             .into(),
                     );
-                    return Ok(self.build_plan(
+                    let plan = self.build_plan(
                         request,
                         hardware,
                         context,
@@ -366,7 +337,8 @@ impl ResourceScheduler for AdmissionScheduler {
                         kv_cache_bytes,
                         cpu_claim,
                         warnings,
-                    ));
+                    );
+                    return Ok((plan, reduced));
                 }
             }
 
@@ -381,6 +353,85 @@ impl ResourceScheduler for AdmissionScheduler {
                 available: available.vram_bytes,
             });
         }
+    }
+}
+
+impl ResourceScheduler for AdmissionScheduler {
+    fn plan(
+        &self,
+        request: &ScheduleRequest,
+        hardware: &HardwareSnapshot,
+    ) -> Result<PlacementPlan, ScheduleError> {
+        let capabilities = &request.backend.capabilities;
+        let requirements = &request.requirements;
+
+        if !capabilities.gpu_layer_offload && !capabilities.cpu_offload {
+            return Err(ScheduleError::UnsupportedCapability(
+                "backend declares neither GPU nor CPU offload".into(),
+            ));
+        }
+        if request.expert_routing == Some(ExpertRoutingPolicy::PleDirect)
+            && !capabilities.ple_routing
+        {
+            return Err(ScheduleError::UnsupportedCapability(
+                "expert_routing ple_direct requires the ple_routing capability".into(),
+            ));
+        }
+        if request.kv_offload.is_some() && !capabilities.kv_offload {
+            return Err(ScheduleError::UnsupportedCapability(
+                "kv_offload requires the kv_offload capability; Newton does not downgrade it"
+                    .into(),
+            ));
+        }
+
+        let base_context = requirements.context_tokens.max(MIN_CONTEXT);
+        let kv_per_token = requirements.kv_cache_bytes / u64::from(base_context);
+
+        let available = {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
+            ledger.available(hardware)
+        };
+
+        let mut warnings = Vec::new();
+        if request.kv_offload.is_some() {
+            warnings.push(
+                "kv_offload auto: the backend moves cold KV tiers itself and reports the split; \
+                 the reservation stays conservative until then"
+                    .into(),
+            );
+        }
+
+        let (mut plan, reduced) =
+            self.fit_context(request, hardware, kv_per_token, &available, warnings)?;
+
+        // The context only fit by being cut. When the load accepts the trade
+        // and the backend declares the capability, the same fit at q8_0's
+        // half-bytes may hold the full context; the larger context wins and
+        // the plan says the cache is quantized. A fit at f16 is never
+        // quantized, and a quantized plan is always recorded as one.
+        if reduced && request.kv_quant_allowed && capabilities.kv_quant_q8_0 {
+            let quantized_per_token = kv_per_token / 2;
+            if quantized_per_token > 0 {
+                if let Ok((quantized, _)) =
+                    self.fit_context(request, hardware, quantized_per_token, &available, Vec::new())
+                {
+                    if quantized.context_tokens > plan.context_tokens {
+                        let mut warnings = plan.warnings.clone();
+                        warnings.push(
+                            "KV q8_0: the full context only fits quantized; answers may differ slightly"
+                                .into(),
+                        );
+                        plan = quantized;
+                        plan.kv_cache_type = KvCacheType::Q8_0;
+                        plan.warnings = warnings;
+                    }
+                }
+            }
+        }
+        Ok(plan)
     }
 
     /// Plan as if `replace` were already released. Planning is a proposal, so
@@ -647,6 +698,7 @@ mod tests {
             profile_id: Some("balanced".into()),
             expert_routing: None,
             kv_offload: None,
+            kv_quant_allowed: false,
             requirements: ModelRequirements {
                 weights_bytes: weights,
                 kv_cache_bytes: kv,
@@ -747,6 +799,56 @@ mod tests {
     }
 
     #[test]
+    fn a_context_that_only_fits_quantized_is_planned_with_q8_0_and_says_so() {
+        let scheduler = AdmissionScheduler::new();
+        // f16 KV at the full 65,536-token context is 12 GiB and even the
+        // VRAM-plus-RAM split cannot hold it, so f16 cuts the context in
+        // half; q8_0's 6 GiB holds it.
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.kv_quant_allowed = true;
+        request.backend.capabilities.kv_quant_q8_0 = true;
+        let plan = scheduler
+            .plan(&request, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .unwrap();
+        assert_eq!(plan.context_tokens, 65_536);
+        assert_eq!(plan.kv_cache_type, KvCacheType::Q8_0);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("q8_0") && warning.contains("answers may differ")));
+    }
+
+    #[test]
+    fn kv_quant_without_the_capability_reduces_instead() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.kv_quant_allowed = true;
+        // The capability is not declared: the plan reduces at f16 and never
+        // assumes the quantized cache.
+        let plan = scheduler
+            .plan(&request, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .unwrap();
+        assert!(plan.context_tokens < 65_536);
+        assert_eq!(plan.kv_cache_type, KvCacheType::F16);
+        assert!(!plan.warnings.iter().any(|warning| warning.contains("q8_0")));
+    }
+
+    #[test]
+    fn a_f16_fit_is_never_quantized() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.kv_quant_allowed = true;
+        request.backend.capabilities.kv_quant_q8_0 = true;
+        // The card holds the f16 plan whole, so there is nothing to trade.
+        let plan = scheduler
+            .plan(&request, &hardware(16 * 1024 * MIB, 32 * 1024 * MIB))
+            .unwrap();
+        assert_eq!(plan.context_tokens, 65_536);
+        assert_eq!(plan.kv_cache_type, KvCacheType::F16);
+        assert!(!plan.warnings.iter().any(|warning| warning.contains("q8_0")));
+    }
+
+    #[test]
     fn reduces_context_when_memory_is_tight() {
         let scheduler = AdmissionScheduler::new();
         let plan = scheduler
@@ -824,6 +926,7 @@ mod tests {
             profile_id: None,
             expert_routing: None,
             kv_offload: None,
+            kv_quant_allowed: false,
             requirements: ModelRequirements {
                 weights_bytes: 1024 * MIB,
                 kv_cache_bytes: 256 * MIB,

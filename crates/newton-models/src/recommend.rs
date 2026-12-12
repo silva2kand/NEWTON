@@ -137,7 +137,13 @@ pub fn estimate_kv_bytes(model: &ModelRecord, context_length: u32) -> u64 {
 pub fn target_context(model: &ModelRecord, profile: Profile) -> u32 {
     let model_context = model.context_length.unwrap_or(4096).max(512);
     match profile {
-        Profile::Performance => model_context.min(32_768),
+        // 65,536, not a smaller magic number: agent loops carry tens of
+        // thousands of tokens of system prompt, and the scheduler derives
+        // what memory actually holds from here — reducing the context or,
+        // when the load allows it and the backend declares it, keeping the
+        // full context on a q8_0 KV cache. The plan and its warnings always
+        // record that trade.
+        Profile::Performance => model_context.min(65_536),
         Profile::Balanced => model_context.min(8192),
         Profile::Capacity => model_context.min(4096),
     }
@@ -351,4 +357,39 @@ mod tests {
         let result = recommend(&model(), &hardware(Some(12 * GIB)), Profile::Capacity);
         assert_eq!(result.context_length, 4096);
     }
+    #[test]
+    fn performance_profile_stops_at_65536_not_at_the_old_ceiling() {
+        let mut model = ModelRecord {
+            id: 1,
+            path: String::new(),
+            name: "big".into(),
+            format: ModelFormat::Gguf,
+            architecture: None,
+            parameter_count: None,
+            quantization: None,
+            context_length: Some(524_288),
+            block_count: None,
+            embedding_length: None,
+            head_count: None,
+            head_count_kv: None,
+            key_length: None,
+            value_length: None,
+            size_bytes: 1,
+            license: None,
+            imported_at: 0,
+            sha256: String::new(),
+            expert_count: None,
+            expert_used_count: None,
+            moe_layer_count: None,
+            expert_bytes_min: None,
+            expert_bytes_max: None,
+            tokenizer: None,
+            tokenizer_warnings: Vec::new(),
+        };
+        assert_eq!(target_context(&model, Profile::Performance), 65_536);
+        // A model that declares less keeps its own ceiling.
+        model.context_length = Some(8_192);
+        assert_eq!(target_context(&model, Profile::Performance), 8_192);
+    }
+
 }

@@ -113,6 +113,11 @@ pub struct BackendCapabilities {
     /// never downgraded.
     #[serde(default)]
     pub kv_offload: bool,
+    /// The backend can keep the KV cache as q8_0 when a context only fits
+    /// quantized. The plan and its warnings always say so; the answers move
+    /// slightly, and that is recorded, never assumed.
+    #[serde(default)]
+    pub kv_quant_q8_0: bool,
 }
 
 impl BackendCapabilities {

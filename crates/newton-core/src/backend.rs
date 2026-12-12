@@ -45,9 +45,10 @@ pub struct ChatMessage {
     pub tool_calls: Option<Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvCacheType {
+    #[default]
     F16,
     Q8_0,
     Q4_0,

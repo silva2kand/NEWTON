@@ -1202,6 +1202,7 @@ mod tests {
     use newton_backends::MockBackend;
     use newton_core::{
         Accelerator, BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream,
+        KvCacheType,
         HardwareInfo, InferenceBackend, Metric, ModelFormat, ModelHandle, ModelLoadConfig,
         PlacementPlan, ResourceClaim, Result, SpecSource,
     };
@@ -1525,6 +1526,7 @@ mod tests {
             streaming_claim: None,
             expert_routing: None,
             kv_offload: None,
+            kv_cache_type: KvCacheType::F16,
             kv_host_bytes: 0,
             warnings: Vec::new(),
         };
@@ -1995,6 +1997,45 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let row = inference_row(&state);
         assert_eq!(row.prompt_tokens_cached, Some(266));
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_performance_load_reaches_the_ceiling_the_model_declares() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        // The model declares 65,536 tokens and the mock's RAM budget holds
+        // its tiny KV at f16, so the plan reaches the declared ceiling — the
+        // old 32,768 profile cap would have stopped it halfway.
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Mm", 65_536))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        // Rebuild the state so the registry holds the scripted backend the
+        // load path resolves from.
+        let db_file = db_path.clone();
+        drop(state);
+        let store = ModelStore::open(&db_file).unwrap();
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        let loaded = state
+            .load_model(record, Profile::Performance, None, false)
+            .await
+            .unwrap();
+        assert_eq!(loaded.plan.context_tokens, 65_536);
+        assert_eq!(loaded.plan.kv_cache_type, KvCacheType::F16);
 
         cleanup(state, &db_path);
     }

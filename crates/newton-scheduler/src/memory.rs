@@ -216,7 +216,7 @@ impl MemoryLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use newton_core::ResourceClaim;
+    use newton_core::{KvCacheType, ResourceClaim};
 
     #[test]
     fn budgets_keep_headroom() {
@@ -278,6 +278,7 @@ mod tests {
             }),
             expert_routing: None,
             kv_offload: None,
+            kv_cache_type: KvCacheType::F16,
             kv_host_bytes: 0,
             warnings: Vec::new(),
         };
@@ -317,6 +318,7 @@ mod tests {
             streaming_claim: None,
             expert_routing: None,
             kv_offload: None,
+            kv_cache_type: KvCacheType::F16,
             kv_host_bytes: 0,
             warnings: vec![],
         };
@@ -354,6 +356,7 @@ mod tests {
             streaming_claim: None,
             expert_routing: None,
             kv_offload: Some(KvOffload::Auto),
+            kv_cache_type: KvCacheType::F16,
             warnings: vec![],
         };
         assert_eq!(plan.kv_vram_bytes(), 60 * MIB);

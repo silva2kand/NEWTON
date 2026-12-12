@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::backend::KvCacheType;
 use crate::capabilities::BackendCapabilities;
 use crate::claims::{CombinedClaim, DraftClaim, StreamingClaim};
 use crate::hardware::HardwareInfo;
@@ -126,6 +127,10 @@ pub struct PlacementPlan {
     /// `kv_offload` reports or plans the split; Newton never invents one.
     #[serde(default)]
     pub kv_host_bytes: u64,
+    /// The KV cache format this plan was built for. F16 unless the context
+    /// only fit quantized and the load allowed the trade.
+    #[serde(default)]
+    pub kv_cache_type: KvCacheType,
     /// Must stay zero for an active KV cache. SSD is for weights and archives,
     /// not for a live KV cache.
     pub kv_on_ssd_bytes: u64,
@@ -277,6 +282,11 @@ pub struct ScheduleRequest {
     /// Cold KV offload the load asked for. Checked against the backend's
     /// capabilities before any plan is built.
     pub kv_offload: Option<KvOffload>,
+    /// The load accepts a q8_0 KV cache when the f16 plan would have to
+    /// reduce the context to fit. The scheduler still requires the backend
+    /// to declare `kv_quant_q8_0`, and the plan and its warnings record the
+    /// choice; answers may differ slightly and that is never silent.
+    pub kv_quant_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
