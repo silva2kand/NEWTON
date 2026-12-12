@@ -8,8 +8,9 @@ use newton_backends::BackendRegistry;
 use newton_core::{
     ArtifactId, BackendCandidate, BackendError, BackendFailure, ClaimInput,
     DraftIncompatibilityReason, HardwareInfo, HardwareSnapshot, InferenceBackend, KvCacheType,
-    ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance, PlacementPlan,
-    RegisteredModel, ResourceScheduler, RuntimeResourceDelta, ScheduleRequest,
+    KvOffload, ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance,
+    PlacementPlan, PlacementRequest, RegisteredModel, ResourceScheduler, RuntimeResourceDelta,
+    ScheduleRequest,
     SpeculativeClaimInput, SpeculativePlan, TargetClaimInput, TokenizerWarning,
 };
 use newton_models::{
@@ -1626,6 +1627,8 @@ impl AppState {
             context_length: Some(plan.draft_ctx),
             threads: Some(threads),
             kv_cache_type: Some(KvCacheType::F16),
+            expert_routing: None,
+            kv_offload: None,
             extra,
             cancel,
         }
@@ -1684,6 +1687,8 @@ impl AppState {
             context_length: Some(plan.context_tokens),
             threads: Some(plan.threads),
             kv_cache_type: Some(KvCacheType::F16),
+            expert_routing: plan.expert_routing,
+            kv_offload: plan.kv_offload,
             extra,
             cancel: None,
         }
@@ -2159,6 +2164,28 @@ impl AppState {
         strict_verify: bool,
         speculative: Option<SpeculativePlan>,
     ) -> Result<LoadedModel, ApiError> {
+        self.load_model_with_placement(
+            record,
+            profile,
+            requested_variant_id,
+            strict_verify,
+            speculative,
+            PlacementRequest::default(),
+        )
+        .await
+    }
+
+    /// Load with explicit placement switches. Admission checks each one
+    /// against the backend's capabilities and rejects what it cannot honor.
+    pub async fn load_model_with_placement(
+        &self,
+        record: ModelRecord,
+        profile: Profile,
+        requested_variant_id: Option<String>,
+        strict_verify: bool,
+        speculative: Option<SpeculativePlan>,
+        placement: PlacementRequest,
+    ) -> Result<LoadedModel, ApiError> {
         let _guard = self.load_lock.lock().await;
         let engine = *self.engine.read().await;
         if engine != EngineState::On {
@@ -2196,6 +2223,7 @@ impl AppState {
                 requested_variant_id,
                 strict_verify,
                 speculative,
+                placement,
                 &startup,
             )
             .await;
@@ -2326,6 +2354,7 @@ impl AppState {
         requested_variant_id: Option<String>,
         strict_verify: bool,
         speculative: Option<SpeculativePlan>,
+        placement: PlacementRequest,
         startup: &CancellationToken,
     ) -> Result<LoadedModel, ApiError> {
         let admission_free = self.probe_free_memory().await;
@@ -2580,8 +2609,8 @@ impl AppState {
                 name: backend.name().to_string(),
                 capabilities: backend.capabilities(),
             },
-            expert_routing: None,
-            kv_offload: None,
+            expert_routing: placement.expert_routing,
+            kv_offload: placement.kv_offload,
         };
         let mut plan = match self.scheduler.plan_replacing(
             &request,
@@ -3321,6 +3350,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+    /// What the fake backend pins in host RAM under `kv_offload auto`. The
+    /// reclaim test watches the probe return to baseline after engine off.
+    const HOST_KV_HOLD_BYTES: u64 = 512 * 1024 * 1024;
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
     fn next_temp() -> u64 {
@@ -3346,6 +3378,8 @@ mod tests {
         fail_draft: AtomicBool,
         long_stream: AtomicBool,
         load_error_code: StdMutex<Option<String>>,
+        kv_offload_capability: AtomicBool,
+        host_kv_hold: Arc<AtomicU64>,
     }
 
     impl FlakyBackend {
@@ -3368,6 +3402,8 @@ mod tests {
                 fail_draft: AtomicBool::new(false),
                 long_stream: AtomicBool::new(false),
                 load_error_code: StdMutex::new(None),
+                kv_offload_capability: AtomicBool::new(false),
+                host_kv_hold: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -3381,6 +3417,20 @@ mod tests {
 
         fn set_fail_oom(&self, value: bool) {
             self.fail_oom.store(value, Ordering::SeqCst);
+        }
+
+        fn set_kv_offload_capability(&self, value: bool) {
+            self.kv_offload_capability.store(value, Ordering::SeqCst);
+        }
+
+        /// The host KV bytes this backend holds while a `kv_offload auto`
+        /// model is loaded. The test's hardware probe reads the same counter.
+        fn host_kv_hold(&self) -> Arc<AtomicU64> {
+            self.host_kv_hold.clone()
+        }
+
+        fn held_host_kv_bytes(&self) -> u64 {
+            self.host_kv_hold.load(Ordering::SeqCst)
         }
 
         fn set_load_error_code(&self, code: &str) {
@@ -3437,6 +3487,7 @@ mod tests {
                 speculative_decoding: self.speculative.load(Ordering::SeqCst),
                 draft_model_separate_process: self.separate_draft.load(Ordering::SeqCst),
                 max_context_length: Some(131_072),
+                kv_offload: self.kv_offload_capability.load(Ordering::SeqCst),
                 ..Default::default()
             }
         }
@@ -3489,6 +3540,11 @@ mod tests {
             }
             self.record("load_ok");
             self.alive.store(true, Ordering::SeqCst);
+            if config.kv_offload == Some(KvOffload::Auto) {
+                self.host_kv_hold
+                    .store(HOST_KV_HOLD_BYTES, Ordering::SeqCst);
+                self.record("host_kv_held");
+            }
             Ok(ModelHandle {
                 id: format!("flaky-{}", self.next.fetch_add(1, Ordering::SeqCst)),
             })
@@ -3587,6 +3643,9 @@ mod tests {
                 self.alive.store(false, Ordering::SeqCst);
             }
             self.record("unload");
+            if self.host_kv_hold.swap(0, Ordering::SeqCst) > 0 {
+                self.record("host_kv_released");
+            }
             Ok(())
         }
 
@@ -4149,6 +4208,74 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn kv_offload_auto_splits_host_bytes_and_off_reclaims_the_ram() {
+        // The probe reads what the backend holds, so the test can watch the
+        // host RAM budget move and come back.
+        let slot: Arc<StdMutex<Option<Arc<AtomicU64>>>> = Arc::new(StdMutex::new(None));
+        let probe_slot = slot.clone();
+        let probe: HardwareProbe = Arc::new(move || {
+            let held = probe_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|hold| hold.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            let mut hardware = test_hardware();
+            hardware.memory.available_bytes -= held;
+            Box::pin(async move { Ok(hardware) })
+        });
+        let env = TestEnv::with_probe(probe);
+        *slot.lock().unwrap() = Some(env.backend.host_kv_hold());
+        env.backend.set_kv_offload_capability(true);
+        let baseline = env
+            .state
+            .probe_free_memory()
+            .await
+            .expect("the probe reads the fake hardware");
+
+        let loaded = env
+            .state
+            .load_model_with_placement(
+                env.record.clone(),
+                Profile::Balanced,
+                None,
+                false,
+                None,
+                PlacementRequest {
+                    kv_offload: Some(KvOffload::Auto),
+                    ..PlacementRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.plan.kv_offload, Some(KvOffload::Auto));
+        assert_eq!(
+            env.backend.held_host_kv_bytes(),
+            HOST_KV_HOLD_BYTES,
+            "the backend holds the host split the load requested"
+        );
+        let during = env.state.probe_free_memory().await.unwrap();
+        assert_eq!(
+            during.ram_bytes,
+            baseline.ram_bytes - HOST_KV_HOLD_BYTES,
+            "the host split must show up in the RAM budget while loaded"
+        );
+
+        // Engine off releases the pinned host KV and the RAM budget returns
+        // to the pre-load baseline. The fake reclaims exactly; on real
+        // hardware the tolerance is the one stated in RFC 0013 section 5.
+        env.state.engine_off().await.unwrap();
+        let after = env.state.probe_free_memory().await.unwrap();
+        assert_eq!(
+            after.ram_bytes,
+            baseline.ram_bytes,
+            "engine off must reclaim the host KV bytes"
+        );
+        assert!(env.state.loaded.read().await.is_none());
+        env.cleanup();
     }
 
     #[tokio::test]

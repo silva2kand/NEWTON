@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use newton_core::{
-    available_with_released, CombinedClaim, HardwareSnapshot, PlacementPlan, Reservation,
-    ReservationSummary, ResourceClaim, ScheduleError,
+    available_with_released, CombinedClaim, HardwareSnapshot, KvOffload, PlacementPlan,
+    Reservation, ReservationSummary, ResourceClaim, ScheduleError,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -150,6 +150,16 @@ impl MemoryLedger {
                 "expert-cache bytes exceed the total VRAM claim".into(),
             ));
         }
+        if plan.kv_host_bytes > plan.kv_cache_bytes {
+            return Err(ScheduleError::InvalidPlacement(
+                "host KV bytes exceed the plan's KV cache".into(),
+            ));
+        }
+        if plan.kv_host_bytes > 0 && plan.kv_offload != Some(KvOffload::Auto) {
+            return Err(ScheduleError::InvalidPlacement(
+                "host KV bytes require kv_offload auto".into(),
+            ));
+        }
         if plan.claim.vram_bytes > plan.claim.vram_bytes.saturating_add(plan.claim.ram_bytes) {
             return Err(ScheduleError::Internal(
                 "resource claim overflowed".into(),
@@ -268,6 +278,7 @@ mod tests {
             }),
             expert_routing: None,
             kv_offload: None,
+            kv_host_bytes: 0,
             warnings: Vec::new(),
         };
         ledger.insert(Reservation {
@@ -306,11 +317,62 @@ mod tests {
             streaming_claim: None,
             expert_routing: None,
             kv_offload: None,
+            kv_host_bytes: 0,
             warnings: vec![],
         };
         let ledger = MemoryLedger::new();
         assert!(matches!(
             ledger.validate(&plan),
+            Err(ScheduleError::InvalidPlacement(_))
+        ));
+    }
+
+    #[test]
+    fn host_kv_bytes_require_kv_offload_auto_and_fit_the_cache() {
+        let ledger = MemoryLedger::new();
+        let plan = PlacementPlan {
+            backend: "test".into(),
+            model_id: 1,
+            variant_id: None,
+            profile_id: None,
+            gpu_layers: 0,
+            total_layers: 1,
+            context_tokens: 512,
+            threads: 4,
+            mmap: true,
+            managed_memory: false,
+            speculative_decoding: false,
+            kv_cache_bytes: 100 * MIB,
+            kv_host_bytes: 40 * MIB,
+            kv_on_ssd_bytes: 0,
+            claim: ResourceClaim {
+                vram_bytes: 0,
+                ram_bytes: 200 * MIB,
+                expert_cache_bytes: 0,
+            },
+            draft_claim: None,
+            streaming_claim: None,
+            expert_routing: None,
+            kv_offload: Some(KvOffload::Auto),
+            warnings: vec![],
+        };
+        assert_eq!(plan.kv_vram_bytes(), 60 * MIB);
+        ledger.validate(&plan).unwrap();
+
+        // The split can never exceed the cache it splits.
+        let mut oversized = plan.clone();
+        oversized.kv_host_bytes = 200 * MIB;
+        assert!(matches!(
+            ledger.validate(&oversized),
+            Err(ScheduleError::InvalidPlacement(_))
+        ));
+
+        // Host KV without the offload request is a placement error, not a
+        // quiet reinterpretation.
+        let mut unrequested = plan.clone();
+        unrequested.kv_offload = None;
+        assert!(matches!(
+            ledger.validate(&unrequested),
             Err(ScheduleError::InvalidPlacement(_))
         ));
     }

@@ -259,6 +259,7 @@ impl MockMoeBackend {
             actual_peak_vram_bytes: Metric::measured(actual_vram, index),
             planned_ram_bytes: plan.budget.ram_bytes,
             actual_peak_ram_bytes: Metric::measured(plan.budget.ram_bytes, index),
+            kv_host_bytes: None,
         };
 
         Ok(MockMoeRun {

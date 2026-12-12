@@ -1277,6 +1277,7 @@ impl InferenceBackend for LlamaCppBackend {
             // Process-scoped RAM is not sampled yet. Estimated values cannot
             // train policy and the outcome stores null.
             actual_peak_ram_bytes: Metric::estimated(0, now_secs()),
+            kv_host_bytes: None,
         })
     }
 }

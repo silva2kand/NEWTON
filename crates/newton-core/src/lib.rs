@@ -46,8 +46,8 @@ pub use registry::{
 };
 pub use scheduler::{
     available_with_released, BackendCandidate, ExpertRoutingPolicy, HardwareSnapshot,
-    KvOffload, ModelRequirements, PlacementPlan, Reservation, ReservationSummary, ResourceClaim,
-    ResourceScheduler, ScheduleError, ScheduleRequest,
+    KvOffload, ModelRequirements, PlacementPlan, PlacementRequest, Reservation,
+    ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest,
 };
 pub use speculative::{AcceptancePolicy, SpeculativePlan, SpecSource, SpeculativeTelemetry};
 pub use tokenizer::{

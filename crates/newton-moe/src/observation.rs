@@ -150,6 +150,7 @@ mod tests {
             actual_peak_vram_bytes: Metric::measured(4 * 1024 * 1024 * 1024, 1),
             planned_ram_bytes: 0,
             actual_peak_ram_bytes: Metric::measured(0, 1),
+            kv_host_bytes: None,
         }
     }
 

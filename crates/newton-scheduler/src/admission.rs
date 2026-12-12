@@ -191,6 +191,7 @@ impl AdmissionScheduler {
             managed_memory: false,
             speculative_decoding: false,
             kv_cache_bytes,
+            kv_host_bytes: 0,
             kv_on_ssd_bytes: 0,
             claim,
             draft_claim: None,
@@ -246,6 +247,13 @@ impl ResourceScheduler for AdmissionScheduler {
         let mut context = base_context;
         let mut reduced = false;
         let mut warnings = Vec::new();
+        if request.kv_offload.is_some() {
+            warnings.push(
+                "kv_offload auto: the backend moves cold KV tiers itself and reports the split; \
+                 the reservation stays conservative until then"
+                    .into(),
+            );
+        }
 
         loop {
             let kv_cache_bytes = kv_per_token.saturating_mul(u64::from(context));

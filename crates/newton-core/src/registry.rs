@@ -220,6 +220,11 @@ pub struct RuntimeResourceDelta {
     pub actual_peak_vram_bytes: Metric<u64>,
     pub planned_ram_bytes: u64,
     pub actual_peak_ram_bytes: Metric<u64>,
+    /// KV bytes the backend moved to host RAM, when it splits the cache under
+    /// `kv_offload`. `None` means the backend does not report a split; an
+    /// unknown value is never written as zero.
+    #[serde(default)]
+    pub kv_host_bytes: Option<u64>,
 }
 
 impl RuntimeResourceDelta {
@@ -311,6 +316,7 @@ mod tests {
             actual_peak_vram_bytes: Metric::measured(140, 1),
             planned_ram_bytes: 500,
             actual_peak_ram_bytes: Metric::synthetic(400, 1),
+            kv_host_bytes: None,
         };
         assert_eq!(delta.vram_delta_bytes(), 40);
         assert_eq!(delta.ram_delta_bytes(), -100);

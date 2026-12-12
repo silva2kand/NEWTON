@@ -16,8 +16,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use newton_core::{
-    resolve_binding, Capability, HardwareInfo, ModelProfile, ModelVariant, PlacementPlan,
-    ResolvedBinding, SpeculativePlan, VirtualModel, PROTOCOL_VERSION,
+    resolve_binding, Capability, ExpertRoutingPolicy, HardwareInfo, KvOffload, ModelProfile,
+    ModelVariant, PlacementPlan, PlacementRequest, ResolvedBinding, SpeculativePlan, VirtualModel,
+    PROTOCOL_VERSION,
 };
 use newton_model_catalog::StoreStatus;
 use newton_models::{
@@ -135,6 +136,13 @@ struct LoadModelRequest {
     /// One speculative request. It is not persisted in a profile.
     #[serde(default)]
     speculative: Option<SpeculativePlan>,
+    /// Placement switches for this load. Each is checked against the
+    /// backend's declared capabilities at admission; a request the backend
+    /// cannot honor is rejected, never downgraded.
+    #[serde(default)]
+    expert_routing: Option<ExpertRoutingPolicy>,
+    #[serde(default)]
+    kv_offload: Option<KvOffload>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1542,12 +1550,16 @@ async fn load_model(
         None
     };
     let loaded = state
-        .load_model_with_speculative(
+        .load_model_with_placement(
             record,
             body.profile.unwrap_or_default(),
             variant_id,
             body.strict_verify,
             body.speculative,
+            PlacementRequest {
+                expert_routing: body.expert_routing,
+                kv_offload: body.kv_offload,
+            },
         )
         .await?;
     Ok(Json(loaded.summary()))

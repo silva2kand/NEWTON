@@ -10,6 +10,7 @@ use crate::capabilities::{BackendCapabilities, ModelFormat};
 use crate::error::{BackendError, Result};
 use crate::hardware::HardwareInfo;
 use crate::registry::RuntimeResourceDelta;
+use crate::scheduler::{ExpertRoutingPolicy, KvOffload};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,6 +66,15 @@ pub struct ModelLoadConfig {
     pub context_length: Option<u32>,
     pub threads: Option<u32>,
     pub kv_cache_type: Option<KvCacheType>,
+    /// Expert-weight routing the load asked for. Admission has already
+    /// checked it against `ple_routing`; the backend still validates.
+    #[serde(default)]
+    pub expert_routing: Option<ExpertRoutingPolicy>,
+    /// Cold KV offload the load asked for. Admission has already checked it
+    /// against `kv_offload`; the backend still validates and reports the
+    /// split it actually made.
+    #[serde(default)]
+    pub kv_offload: Option<KvOffload>,
     /// Backend-specific flags. Capability negotiation still applies.
     #[serde(default)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -84,6 +94,8 @@ impl Default for ModelLoadConfig {
             context_length: None,
             threads: None,
             kv_cache_type: None,
+            expert_routing: None,
+            kv_offload: None,
             extra: BTreeMap::new(),
             cancel: None,
         }

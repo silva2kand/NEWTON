@@ -94,6 +94,15 @@ pub enum KvOffload {
     Auto,
 }
 
+/// The placement switches a load may request. Admission checks each one
+/// against the backend's declared capabilities and rejects a request the
+/// backend cannot honor; nothing is downgraded silently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlacementRequest {
+    pub expert_routing: Option<ExpertRoutingPolicy>,
+    pub kv_offload: Option<KvOffload>,
+}
+
 /// The decision the scheduler produces. The backend still has to validate and
 /// apply it. Newton never assumes that a plan was honored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +121,11 @@ pub struct PlacementPlan {
     pub managed_memory: bool,
     pub speculative_decoding: bool,
     pub kv_cache_bytes: u64,
+    /// KV bytes this plan expects in host RAM under `kv_offload`. The rest of
+    /// `kv_cache_bytes` stays in VRAM. Zero until a backend that declared
+    /// `kv_offload` reports or plans the split; Newton never invents one.
+    #[serde(default)]
+    pub kv_host_bytes: u64,
     /// Must stay zero for an active KV cache. SSD is for weights and archives,
     /// not for a live KV cache.
     pub kv_on_ssd_bytes: u64,
@@ -147,6 +161,11 @@ impl PlacementPlan {
                 .map(|draft| draft.vram_bytes)
                 .unwrap_or(0),
         )
+    }
+
+    /// The KV bytes this plan keeps in VRAM: the cache minus the host split.
+    pub fn kv_vram_bytes(&self) -> u64 {
+        self.kv_cache_bytes.saturating_sub(self.kv_host_bytes)
     }
 
     /// Target plus draft RAM.

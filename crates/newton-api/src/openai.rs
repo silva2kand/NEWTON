@@ -1493,6 +1493,7 @@ mod tests {
             streaming_claim: None,
             expert_routing: None,
             kv_offload: None,
+            kv_host_bytes: 0,
             warnings: Vec::new(),
         };
         let artifact_id = format!("sha256:{}", record.sha256);
@@ -3295,6 +3296,7 @@ mod tests {
             actual_peak_vram_bytes: Metric::estimated(7078 * 1024 * 1024, 1),
             planned_ram_bytes: 0,
             actual_peak_ram_bytes: Metric::estimated(0, 1),
+            kv_host_bytes: None,
         };
         assert_eq!(
             peaks_from_delta(Some(&delta)),

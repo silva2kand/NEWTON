@@ -80,6 +80,19 @@ Contract extensions:
   value. The adapter's `--kv-offload auto` maps here. `kv_on_ssd_bytes` stays
   zero for a live cache; `Auto` means the backend moves cold KV tiers itself
   and reports what it did in the resource delta.
+- The ledger splits the KV reservation into `kv_vram_bytes` and
+  `kv_host_bytes`. `PlacementPlan.kv_host_bytes` is the host portion; at plan
+  time the reservation stays conservative (all KV in VRAM) until the backend
+  that declared `kv_offload` reports the split it actually made in
+  `RuntimeResourceDelta.kv_host_bytes`. Host KV bytes without an `Auto`
+  request are a placement error, not a quiet reinterpretation. `engine/off`
+  releases the pinned host KV as part of the unload: if the backend pins
+  host pages and does not release them, the RAM budget shrinks on every
+  on/off cycle and the catalog snapshot shows free RAM dropping week over
+  week. Test: `kv_offload_auto_splits_host_bytes_and_off_reclaims_the_ram`
+  loads with `Auto`, asserts the host split is held and visible in the RAM
+  budget, runs `off`, and asserts the free RAM returns to the pre-load
+  baseline (tolerance on real hardware: ±256 MB; the fake reclaims exactly).
 
 Exit test, all on this machine:
 
