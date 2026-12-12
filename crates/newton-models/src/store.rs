@@ -133,6 +133,10 @@ pub enum PlanErrorKind {
     ClaimInvalidRequest,
     ClaimOutOfMemory,
     ClaimUnsupported,
+    /// The engine process died without an explicit `engine/off`: a window
+    /// close, a `taskkill`, a crash. The startup reconciliation writes this
+    /// kind on the `running` rows the dead engine left behind.
+    EngineExit,
     /// A chat request asked for a context grow while a generation held the
     /// engine. The client must retry after the reload.
     ContextGrowRequired,
@@ -178,6 +182,7 @@ impl PlanErrorKind {
             Self::ClaimInvalidRequest => "claim_invalid_request",
             Self::ClaimOutOfMemory => "claim_out_of_memory",
             Self::ClaimUnsupported => "claim_unsupported",
+            Self::EngineExit => "engine_exit",
             Self::ContextGrowRequired => "context_grow_required",
             Self::ModelSwitchInProgress => "model_switch_in_progress",
             Self::DraftArtifactMismatch => "draft_artifact_mismatch",
@@ -440,17 +445,26 @@ pub const LOAD_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
     PlanErrorKind::WeightHashMismatch,
 ];
 
+/// Kinds that can only be produced on a generation row. A reconciliation or
+/// a run may write them; admission and loads may not.
+pub const GENERATE_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[PlanErrorKind::EngineExit];
+
 /// One vocabulary for every terminal row. `status`, `outcome` and `error_kind`
 /// must tell the same story. This runs before every write and on every open.
 pub struct VocabularyInvariant;
 
 impl VocabularyInvariant {
+    /// `legacy_ok` is true only for the open-time scan, after the 2026-12-12
+    /// migration renamed the historical `unknown` cancel reasons. A write
+    /// passes false: `unknown` means the resolver did not know the origin,
+    /// which is a bug, and the write must fail.
     pub fn check_row(
         status: &str,
         stage: &str,
         error_kind: Option<&str>,
         cancel_reason: Option<&str>,
         finish_reason: Option<&str>,
+        legacy_ok: bool,
     ) -> Result<(), ModelError> {
         let fail = |reason: String| ModelError::Invalid(format!("vocabulary invariant: {reason}"));
         match status {
@@ -503,6 +517,29 @@ impl VocabularyInvariant {
                 && stage != "backend_load"
             {
                 return Err(fail(format!("{kind} outside backend_load")));
+            }
+            if GENERATE_ONLY_ERROR_KINDS
+                .iter()
+                .any(|candidate| candidate.as_str() == kind)
+                && stage != "generate"
+            {
+                return Err(fail(format!("{kind} outside generate")));
+            }
+        }
+        if let Some(reason) = cancel_reason {
+            if reason == "unknown" {
+                // The resolver did not know who cancelled. That is a bug, and
+                // the write must fail so the row stays visible as `running`
+                // for the startup reconciliation, not silently stored.
+                return Err(fail(
+                    "cancel_reason unknown: the cancel origin must be known".to_string(),
+                ));
+            }
+            if reason == "unknown_legacy" && !legacy_ok {
+                return Err(fail(
+                    "cancel_reason unknown_legacy is only for rows written before the 2026-12-12 migration"
+                        .to_string(),
+                ));
             }
         }
         Ok(())
@@ -585,8 +622,63 @@ impl ModelStore {
         let store = Self {
             connection: Mutex::new(connection),
         };
+        store.migrate_unknown_cancel_reasons()?;
+        store.reconcile_dead_runs()?;
         store.check_vocabulary()?;
         Ok(store)
+    }
+
+    /// The 2026-12-12 migration: every `cancel_reason = unknown` row keeps
+    /// its place as `unknown_legacy`, with the date noted in its warnings.
+    /// `unknown` is a write-time failure from here on, so this runs once per
+    /// database and is idempotent.
+    fn migrate_unknown_cancel_reasons(&self) -> Result<usize, ModelError> {
+        let connection = self.lock()?;
+        let ids: Vec<i64> = connection
+            .prepare("SELECT id FROM plan_outcomes WHERE cancel_reason = 'unknown'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            let updated = connection.execute(
+                "UPDATE plan_outcomes
+                 SET cancel_reason = 'unknown_legacy',
+                     warnings_json = json_insert(COALESCE(warnings_json, '[]'), '$[#]', ?2)
+                 WHERE id = ?1 AND cancel_reason = 'unknown'",
+                params![
+                    id,
+                    "cancel_reason unknown renamed unknown_legacy in the 2026-12-12 migration"
+                ],
+            )?;
+            if updated != 1 {
+                return Err(ModelError::Invalid(format!(
+                    "the 2026-12-12 migration could not rename row {id}"
+                )));
+            }
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at)
+             VALUES (20261212, '2026-12-12')",
+            [],
+        )?;
+        Ok(ids.len())
+    }
+
+    /// A dead engine leaves `running` rows behind: a window close, a
+    /// `taskkill`, a crash. Reconcile every one of them to a failed
+    /// `engine_exit` row at generation stage, so `active_runs` counts no
+    /// ghosts and the next start starts from a clean ledger. Idempotent: a
+    /// second start finds no `running` rows and changes nothing.
+    fn reconcile_dead_runs(&self) -> Result<usize, ModelError> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE plan_outcomes
+             SET outcome = 'failed', status = 'failed', stage = 'generate',
+                 error_kind = 'engine_exit', cancel_reason = NULL,
+                 finish_reason = NULL, finished_at = ?1
+             WHERE status = 'running'",
+            params![now_secs() as i64],
+        )?;
+        Ok(changed)
     }
 
     /// Refuse to open a database whose terminal rows disagree with the one
@@ -615,6 +707,7 @@ impl ModelStore {
                 error_kind.as_deref(),
                 cancel_reason.as_deref(),
                 finish_reason.as_deref(),
+                true,
             )
             .map_err(|error| ModelError::Invalid(format!("plan outcome {id}: {error}")))?;
         }
@@ -1325,7 +1418,9 @@ impl ModelStore {
             finish.error_kind.map(PlanErrorKind::as_str),
             finish.cancel_reason.as_deref(),
             finish.finish_reason.as_deref(),
-        )?;
+            false,
+        )
+        ?;
         let connection = self.lock()?;
         let error_kind = finish.error_kind.map(PlanErrorKind::as_str);
         let peak_vram_mb = finish.peak_vram.map(|bytes| bytes / (1024 * 1024));
@@ -2577,6 +2672,183 @@ mod tests {
         std::fs::write(path, buffer).unwrap();
     }
 
+    #[test]
+    fn reconciliation_converts_dead_running_rows_to_engine_exit() {
+        let (store, path) = open_store();
+        let start = PlanOutcomeStart {
+            plan_signature: "dead-run".into(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Inference,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: 0,
+        };
+        let ids: Vec<i64> = (0..5)
+            .map(|_| store.start_plan_outcome(&start).unwrap())
+            .collect();
+        drop(store);
+
+        // A fresh open is what a new newtond does: the dead engine's running
+        // rows must become failed engine_exit rows at generation stage.
+        let store = ModelStore::open(&path).unwrap();
+        let rows = store.list_plan_outcomes(10).unwrap();
+        let reconciled: Vec<_> = rows.iter().filter(|row| ids.contains(&row.id)).collect();
+        assert_eq!(reconciled.len(), 5, "every dead run must reconcile");
+        for row in reconciled {
+            assert_eq!(row.status, "failed");
+            assert_eq!(row.outcome, "failed");
+            assert_eq!(row.stage, "generate");
+            assert_eq!(row.error_kind.as_deref(), Some("engine_exit"));
+            assert_eq!(row.cancel_reason, None);
+            assert_eq!(row.finish_reason, None);
+            assert!(row.finished_at.is_some(), "the row must close");
+        }
+        cleanup(store, &path);
+    }
+
+    #[test]
+    fn reconciliation_is_idempotent() {
+        let (store, path) = open_store();
+        let start = PlanOutcomeStart {
+            plan_signature: "dead-run".into(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Inference,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: 0,
+        };
+        let ids: Vec<i64> = (0..5)
+            .map(|_| store.start_plan_outcome(&start).unwrap())
+            .collect();
+        drop(store);
+
+        let store = ModelStore::open(&path).unwrap();
+        drop(store);
+        // A second start changes zero rows: the first pass already closed
+        // them, and nothing may rewrite a terminal row.
+        let store = ModelStore::open(&path).unwrap();
+        let rows = store.list_plan_outcomes(10).unwrap();
+        let reconciled: Vec<_> = rows.iter().filter(|row| ids.contains(&row.id)).collect();
+        assert_eq!(reconciled.len(), 5);
+        for row in reconciled {
+            assert_eq!(row.error_kind.as_deref(), Some("engine_exit"));
+        }
+        cleanup(store, &path);
+    }
+
+    #[test]
+    fn cancel_without_origin_fails_write() {
+        let (store, path) = open_store();
+        let start = PlanOutcomeStart {
+            plan_signature: "no-origin".into(),
+            model_id: None,
+            variant_id: None,
+            stage: OutcomeStage::Inference,
+            artifact_id: None,
+            expected_sha256: None,
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: 0,
+        };
+        let id = store.start_plan_outcome(&start).unwrap();
+        let finish = PlanOutcomeFinish {
+            status: OutcomeStatus::Cancelled,
+            stage: OutcomeStage::Generate,
+            outcome: "cancelled".into(),
+            error_kind: None,
+            cancel_reason: Some("unknown".into()),
+            finish_reason: Some("cancel".into()),
+            ttft_ms: None,
+            tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            prompt_tokens_cached: None,
+            completion_tokens: Some(3),
+            actual_sha256: None,
+            finished_at: 0,
+        };
+        let error = store
+            .finish_plan_outcome(id, &finish)
+            .expect_err("a cancel without a known origin must fail the write");
+        assert!(
+            error.to_string().contains("unknown"),
+            "the failure must name the unknown origin: {error}"
+        );
+        // The write failed, so the row stays running for reconciliation.
+        let rows = store.list_plan_outcomes(10).unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.status, "running");
+        cleanup(store, &path);
+    }
+
+    #[test]
+    fn legacy_unknown_cancel_migration_keeps_29_rows() {
+        let (store, path) = open_store();
+        // Seed the historical shape directly: rows the old write guard
+        // accepted with an unknown origin.
+        {
+            let connection = store.lock().unwrap();
+            for index in 0..29 {
+                connection
+                    .execute(
+                        "INSERT INTO plan_outcomes (plan_signature, outcome, status, stage,
+                             error_kind, cancel_reason, finish_reason, recorded_at)
+                         VALUES (?1, 'cancelled', 'cancelled', 'generate',
+                             NULL, 'unknown', 'cancel', ?2)",
+                        rusqlite::params![format!("legacy-{index}"), index as i64],
+                    )
+                    .unwrap();
+            }
+        }
+        drop(store);
+
+        let store = ModelStore::open(&path).unwrap();
+        {
+            let connection = store.lock().unwrap();
+            let unknown: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM plan_outcomes WHERE cancel_reason = 'unknown'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let legacy: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM plan_outcomes WHERE cancel_reason = 'unknown_legacy'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy, 29, "every legacy row keeps its place");
+            assert_eq!(unknown, 0, "no plain unknown may survive the migration");
+        }
+        drop(store);
+
+        // A second open is idempotent, and the open-time vocabulary scan
+        // accepts the legacy values.
+        let store = ModelStore::open(&path).unwrap();
+        {
+            let connection = store.lock().unwrap();
+            let legacy: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM plan_outcomes WHERE cancel_reason = 'unknown_legacy'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy, 29, "a second migration changes zero rows");
+        }
+        cleanup(store, &path);
+    }
+
     fn cleanup(store: ModelStore, path: &Path) {
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
@@ -2876,7 +3148,9 @@ mod tests {
             Some("perception_out_of_memory"),
             None,
             None,
-        )
+        
+        false,
+    )
         .is_ok());
         assert!(VocabularyInvariant::check_row(
             "failed",
@@ -2884,7 +3158,9 @@ mod tests {
             Some("perception_out_of_memory"),
             None,
             None,
-        )
+        
+        false,
+    )
         .is_err());
 
         let (store, path) = open_store();
@@ -2942,7 +3218,9 @@ mod tests {
             Some("claim_out_of_memory"),
             None,
             None,
-        )
+        
+        false,
+    )
         .is_err());
     }
 
@@ -2954,13 +3232,18 @@ mod tests {
             Some("alias_mismatch"),
             None,
             Some("error"),
-        )
+        
+        false,
+    )
         .is_err());
     }
 
     #[test]
     fn vocabulary_invariant_rejects_failed_row_without_typed_kind() {
-        assert!(VocabularyInvariant::check_row("failed", "generate", None, None, Some("error")).is_err());
+        assert!(VocabularyInvariant::check_row(
+            "failed", "generate", None, None, Some("error"), false,
+        )
+        .is_err());
     }
 
     #[test]
@@ -2971,7 +3254,9 @@ mod tests {
             Some("alias_mismatch"),
             None,
             None,
-        )
+        
+        false,
+    )
         .is_ok());
         assert!(VocabularyInvariant::check_row(
             "failed",
@@ -2979,7 +3264,9 @@ mod tests {
             Some("weight_hash_mismatch"),
             None,
             None,
-        )
+        
+        false,
+    )
         .is_ok());
     }
 

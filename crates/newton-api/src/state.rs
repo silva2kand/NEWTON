@@ -264,14 +264,11 @@ impl LoadAttempt {
         {
             tracing::warn!(error = %error, "could not persist the load free memory");
         }
+        // A cancelled load has one knowable origin: the owner dropped the
+        // attempt, so the requesting task is gone. `unknown` is a write-time
+        // failure now, not a stored value.
         let cancel_reason = (status == OutcomeStatus::Cancelled)
-            .then(|| crate::terminal::CancelReason::Unknown.as_str().to_string());
-        if status == OutcomeStatus::Cancelled {
-            tracing::warn!(
-                outcome_id = self.outcome_id,
-                "load cancelled without a typed origin; using unknown"
-            );
-        }
+            .then(|| crate::terminal::CancelReason::ClientDisconnect.as_str().to_string());
         let error_kind = if status == OutcomeStatus::Cancelled {
             None
         } else {
@@ -6895,7 +6892,7 @@ mod tests {
         assert_eq!(outcome.status, "cancelled");
         assert_eq!(outcome.stage, "backend_load");
         assert_eq!(outcome.error_kind, None);
-        assert_eq!(outcome.cancel_reason.as_deref(), Some("unknown"));
+        assert_eq!(outcome.cancel_reason.as_deref(), Some("client_disconnect"));
         assert_ne!(outcome.error_kind.as_deref(), Some("backend_exited"));
 
         env.cleanup();

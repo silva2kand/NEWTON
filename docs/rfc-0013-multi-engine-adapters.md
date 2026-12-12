@@ -22,12 +22,20 @@ through llama.cpp:
 - 30 of 40 layers on GPU, 3.8 GB pushed to system RAM. The scheduler calls
   this `marginal`, and it is the fit problem, not a bug.
 - A 14,053-token prompt cost 29.6 s before the first token; 3,737 of those
-  tokens came from the slot cache (`prompt_tokens_cached`), the rest was fresh
-  prefill.
+  tokens (26.6%) came from the slot cache, and the other 10,316 (73.4%) were
+  re-prefilled. That re-prefill is why every turn pays 10–13 s.
 - Generation ran at ~3 tok/s in the same run. The honest band for 35B-class at
   45–60% residency on this card is ~10–15 tok/s, and no adapter should promise
   more. Numbers measured on other hardware (77 tok/s on a 4090 Laptop, 121
   tok/s on a 5090 D) do not transfer.
+
+One measurement taught more than it first appeared. Rows 373 and 374 carry the
+same `prompt_tokens_cached` (3,737), yet TTFT fell from 29.6 s to 7.1 s. The
+speedup was not the slot cache — the cached share did not move. The gap was
+mmap weight paging: the first run read the 3.8 GiB of offloaded layers back
+from disk, the second found them resident in the OS page cache. Cold start is
+therefore a weight-residency problem, and Phase 1's exit test measures it
+directly (§5).
 
 The agent-path fixes stop the *cutoffs*: SSE keepalive during prefill, `429`
 + `Retry-After` on a deferred switch or grow, a Job Object that keeps a killed
@@ -82,8 +90,20 @@ Exit test, all on this machine:
    free.
 4. The outcome row carries `spec_source = backend_mtp` and a
    `prompt_tokens_cached` value.
-5. Throughput lands inside the honest band (~10–15 tok/s for 35B-class), or
-   the adapter is rejected for this machine and the verdict is recorded.
+5. `cold_ttft_after_idle_within_band_of_warm`: cold TTFT after idle is within
+   band of warm TTFT, because the resident tier keeps weights pinned.
+   - Cold: first run after `newtond` start, after at least 10 minutes idle
+     with no runs, resident tier enabled.
+   - Warm: the second run immediately after, same prompt.
+   - Targets on the 35B MoE on this card: cold TTFT 12–15 s, warm TTFT
+     7–8 s, gap 5–8 s.
+   - Fail if cold TTFT stays at 29.6 s even when warm improves from 7.1 s to
+     6 s. Warm improvement alone does not solve the agent problem: the slot
+     cache covered 26.6% of the prompt, and the other 73.4% is re-prefilled
+     every turn regardless.
+   - Also assert the `resident_bytes` the adapter reports stays above the
+     configured resident threshold after the idle period. The OS page cache
+     alone does not count as a resident tier; the adapter must pin its own.
 
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
@@ -98,6 +118,12 @@ admit the claim only when the budget fits.
 Exit test: load the same 35B GGUF with a 12 GiB resident budget on the 16 GB
 card, run the agent-style loop (25k-token prompt, 64-token reply), and record
 TTFT and `prompt_tokens_cached` beside the budget.
+
+Phase 2's value is higher than a first read of the numbers suggested. The
+slot cache covered 26.6% of a 14k prompt and left 73.4% to re-prefill every
+turn; the 4x TTFT drop between rows 373 and 374 was weight residency, not
+cache. An engine that pins its own resident tier attacks the cold-start cost
+that Phase 1's prompt cache and KV offload do not touch.
 
 ## 7. Phase 3 — `basalt_pack` (STQ packs)
 
@@ -120,7 +146,43 @@ plan records `backend_unsupported`, as it does today for llama.cpp.
 Exit test: run the reference mock sidecar contract test against the real
 adapter, then the agent-style loop on a dense model that does not fit in RAM.
 
-## 9. Telemetry every phase must produce
+## 9. Phase 1 prerequisites (landed before the adapter starts)
+
+These are engine-bookkeeping defects that would poison a Phase 1 verdict, so
+they are prerequisites, not cleanup.
+
+### 9.1 Reconciliation of dead running rows
+
+A window close or a `taskkill` leaves `running` outcome rows behind. If they
+stay, `active_runs` counts ghosts, `engine/off` waits for runs that no longer
+exist, and autotune treats killed runs as ongoing. On every `newtond` start,
+before the API listens, the store reconciles every `running` row:
+
+- `status = failed`, `outcome = failed`, `error_kind = engine_exit`,
+  `stage = generate`, `cancel_reason = null`, `finish_reason = null`.
+- `engine_exit` marks an engine process that died without an explicit
+  `engine/off`; `interrupted_by_engine_off` stays reserved for the explicit
+  call.
+
+Tests: `reconciliation_converts_dead_running_rows_to_engine_exit` and
+`reconciliation_is_idempotent` — a second start changes zero rows.
+
+### 9.2 No cancel without a known origin
+
+`CancelOrigin::Unknown` becomes a write-time error, not a stored value: the
+vocabulary invariant rejects `cancel_reason = "unknown"` the way it rejects
+admission-only kinds outside admission. If the resolver does not know the
+origin, that is a bug, and the write must fail. The row stays `running` and
+§9.1 reconciles it at the next start, which makes every such bug visible.
+
+The historical rows keep their place with a dated rename:
+`unknown_legacy`, allowed only for rows written before the 2026-12-12
+migration. New writes of `unknown_legacy` are rejected like `unknown`.
+
+Tests: `cancel_without_origin_fails_write` and
+`legacy_unknown_cancel_migration_keeps_29_rows`.
+
+## 10. Telemetry every phase must produce
 
 - `prompt_tokens`, `prompt_tokens_cached`, `ttft_ms` on every outcome row
   (landed with the agent-path fixes).
@@ -129,13 +191,14 @@ adapter, then the agent-style loop on a dense model that does not fit in RAM.
   guessed.
 - No phase is done while a number in this RFC is still anecdotal.
 
-## 10. What would change this plan
+## 11. What would change this plan
 
 - If `strata_poly` cannot read the registry's multi-part GGUF variants, the
   registry needs variant-aware file selection first; that is RFC 0007 work,
   not a new adapter.
 - If `prompt_tokens_cached` shows llama.cpp's slot cache already covers the
-  agent loop (a long prefix, few fresh tokens per turn), Phase 2's value drops
-  to the resident-budget control alone, and the phase should say so honestly.
+  agent loop (a long prefix, few fresh tokens per turn), the prompt-cache part
+  of Phase 1 loses value — but the resident-tier part of the exit test still
+  stands, and Phase 2's resident-budget control keeps its full value.
 - If a phase's exit test cannot meet the honest band, the verdict is
   `marginal` for this machine, and the RFC records it rather than shipping.
