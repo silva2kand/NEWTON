@@ -146,6 +146,70 @@ Exit test, all on this machine:
   produce the same answers the target would alone, and the row records
   `spec_lossless = 1` beside `spec_source`.
 
+### 5.1 The line protocol's pins, before any adapter code
+
+`strata-poly --serve` speaks the line protocol `serve/server.py` speaks
+(`GEN`/`GENI`, `BGEN`/`BGENI`/`BCO`/`BSTOP`/`BYIELD`, `STOP`, `QUIT`,
+`VRAM`, `SAVE`/`RESTORE`, `PIN`/`PIN_CUR`/`PIN_LOAD`/`UNPIN` in;
+`RESUME`, `PP`, `T`, `DONE`, `ERR` out — verified in the engine's own
+`engine/src/poly/main.cpp`). An HTTP backend's failure modes do not carry
+over, so four pins:
+
+- **Handshake.** The protocol has no identity query — there is no
+  `MODEL`/`STATUS`/`INFO` command. The handshake is therefore the honest
+  weaker one: the adapter launched the engine with the artifact whose
+  SHA-256 it verified, the process is alive, and `VRAM` answers. The row
+  records that SHA and the engine binary's path and version. This proves
+  less than the HTTP `alias_matches` round trip, and §9.5's registry
+  invariant is what keeps the launched process and Newton's bookkeeping
+  from drifting apart.
+- **Cancellation.** A user cancel sends `STOP` (solo generation) and the
+  row is `cancelled / cancel_reason = user / null error_kind`. `engine/off`
+  never sends `STOP`: it uses `force_stop` (the Job Object kill), so the
+  off mapping (`interrupted_by_engine_off` at stage generate) stays
+  unconditional and cannot depend on how the engine treats a mid-stream
+  `STOP`. Phase 1 runs solo (`batch` unset); `BSTOP`/batch slots are out
+  of scope until batch lands, and the RFC says so.
+- **Stall.** The engine emits `PP` prefill-progress lines. The adapter
+  treats a `PP` or `T` line as liveness and applies a documented stall
+  timeout: a prefill with no line for 120 s (and a decode with none for
+  30 s) writes a typed `prefill_stalled` row at stage generate. A stalled
+  prefill must never look like a `client_disconnect`.
+- **Lines.** The engine `fflush`es every line (verified in `main.cpp`).
+  The Rust reader still handles partial lines, CRLF and LF, and a process
+  that dies mid-line. Any malformed line is a typed `protocol_error` on
+  the row — never a panic, never a silent skip.
+
+### 5.2 The engine path is versioned, and the pack is checked
+
+- Discovery scans `components\shapes\*\engine\*` (and the PolyStrata
+  install's `terminal\engine-poly`) for `strata-poly.exe`, reads each
+  candidate's `BUILD.json`, partitions by version and prefers the highest.
+  A version below the pinned protocol ABI (0.1.66, the build this RFC was
+  written against) is refused with `unsupported_engine_version` rather
+  than misbehaving against changed protocol semantics. The chosen path and
+  version are recorded in the outcome row — "which engine binary served
+  this run" is the same lesson as `is_cuda_build`.
+- Environment, checked before the adapter is written: the engine's
+  `BUILD.json` declares CUDA 13.0 with `sm_86` in its arch list, the A5000
+  Laptop's compute capability is 8.6 with driver 621.47, and this machine
+  has already served the 35B through PolyStrata (47k-token prefill in
+  about 51 s at port 18081). The adapter's first live act is still a
+  `VRAM` query; if the engine cannot see the card, it declares
+  `unsupported_platform` and Phase 1 fails for environment, not code —
+  with the fallback (the PolyStrata server, or Edge0) named here.
+- Pack completeness: the GGUF, the PLE shard, the MTP block and the
+  tokenizer pack are all required for a load. Anything missing or
+  hash-mismatched is `strata_poly_pack_incomplete`, never a generic load
+  error, and the expected hashes live in the profile, not the path.
+- The Rust BPE tokenizer is now the exact-count path, not a fallback. Its
+  identity must match the pack's tokenizer (`tokenizer.json`/
+  `vocab.json`/`merges.txt`), compared at load; a disagreement is a
+  rejection, because wrong ids produce garbage that looks like a quality
+  regression. With a backend that declares `counts_locally`, the 80
+  percent estimate gate does not apply — count always, no round trip; the
+  gate stays for HTTP backends that count through `/tokenize`.
+
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
 Edge0 owns its own expert cache: `--expert-cache auto` with a
