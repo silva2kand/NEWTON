@@ -647,6 +647,9 @@ impl InferenceBackend for LlamaCppBackend {
             streaming_cancellation: true,
             mmap: true,
             ssd_streaming: false,
+            // The backend answers /tokenize from the loaded model's own
+            // tokenizer, so its count is authoritative.
+            exact_token_count: true,
             max_context_length: Some(131_072),
         }
     }
@@ -991,6 +994,21 @@ impl InferenceBackend for LlamaCppBackend {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
+            // A prompt that does not fit is machine-actionable: llama-server
+            // reports its type and both counts, so the API can pin
+            // `tokens_to_cut` instead of relaying prose.
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let kind = value["error"]["type"].as_str().unwrap_or_default();
+                if kind == "exceed_context_size_error" {
+                    let prompt = value["error"]["n_prompt_tokens"].as_u64().unwrap_or(0) as u32;
+                    let context = value["error"]["n_ctx"].as_u64().unwrap_or(0) as u32;
+                    let message = value["error"]["message"]
+                        .as_str()
+                        .unwrap_or(&text)
+                        .to_string();
+                    return Err(BackendError::context_overflow(message, prompt, context));
+                }
+            }
             return Err(BackendError::new(
                 "http_error",
                 format!("llama.cpp returned {status}: {text}"),

@@ -78,6 +78,13 @@ pub struct BackendCapabilities {
     pub mmap: bool,
     #[serde(default)]
     pub ssd_streaming: bool,
+    /// True when `count_prompt_tokens` is authoritative: the backend's own
+    /// tokenizer counted the prompt, and a context decision may refuse on it.
+    /// False means the engine falls back to the characters-over-three
+    /// estimate and must never claim an exact count. No component may claim a
+    /// capability it has not declared.
+    #[serde(default)]
+    pub exact_token_count: bool,
     #[serde(default)]
     pub max_context_length: Option<u32>,
 }

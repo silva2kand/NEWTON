@@ -182,6 +182,57 @@ migration. New writes of `unknown_legacy` are rejected like `unknown`.
 Tests: `cancel_without_origin_fails_write` and
 `legacy_unknown_cancel_migration_keeps_29_rows`.
 
+### 9.3 `exact_token_count`, `count_method`, and the pinned overflow body
+
+`count_prompt_tokens` is part of the backend contract, and an adapter declares
+it through `BackendCapabilities.exact_token_count`. When true, the count is
+authoritative and the outcome row and any rejection body use
+`count_method = exact`. When false, the engine falls back to the
+characters-over-three estimate, the row says `estimated`, and the panel shows
+the estimated warning. No adapter may return an exact rejection body with
+`exact_token_count = false` — the same rule as `refusal_control` and
+`managed_memory`: no component may claim a capability it has not declared.
+
+Every adapter in this RFC — `strata_poly`, `edge0_pack`, `basalt_pack`,
+`airllm_sidecar` — must either implement `count_prompt_tokens` or declare
+`exact_token_count = false` with its fallback behaviour spelled out.
+
+A rejection for a prompt that cannot fit is machine-actionable, and the
+arithmetic is pinned:
+
+```
+"code": "context_overflow",
+"stage": "admission" | "generate",
+"error_kind": "context_overflow",
+"prompt_tokens": N,        // the exact count
+"context_limit": M,        // the largest context Newton plans
+"tokens_to_cut": N - M,
+"count_method": "exact",
+"outcome_id": ...
+```
+
+Test: `exact_overflow_body_tokens_to_cut_arithmetic` asserts
+`prompt_tokens - context_limit == tokens_to_cut`. Without that assertion an
+agent eventually cuts by the wrong amount and loops.
+
+The round trip is gated: an estimate below 80 percent of the loaded context
+skips `/tokenize` (`count_method = estimated`); at or above 80 percent the
+backend counts once. Tests: `short_prompt_does_not_call_tokenize` and
+`near_limit_prompt_calls_tokenize`.
+
+Model switch: exact count must be obtained without a full weight load when
+possible. Preferred path is a Rust BPE tokenizer in `newton-models`, built
+from the GGUF metadata already parsed for `TokenizerIdentity`
+(`tokenizer.ggml.tokens`, `tokenizer.ggml.merges`,
+`tokenizer.ggml.token_type`); it also improves catalog verdicts. Interim
+path, named as interim and removed when the Rust tokenizer lands: a
+tokenizer-only sidecar — `llama-server` with vocab only, no weights — spawned
+to answer `/tokenize` and stopped before the real load. Fallback is load and
+judge, with the two switch tests:
+`model_switch_estimate_overshoot_real_fits_succeeds_after_load` and
+`model_switch_estimate_overshoot_real_overflows_returns_typed_tokens_to_cut`.
+An estimate alone must never 400.
+
 ## 10. Telemetry every phase must produce
 
 - `prompt_tokens`, `prompt_tokens_cached`, `ttft_ms` on every outcome row

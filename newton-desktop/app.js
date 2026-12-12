@@ -142,6 +142,19 @@ function statusCell(row) {
   return { html: `<span class="${className}">${escapeHtml(label)}</span>` };
 }
 
+// A context decision that ran on the characters-over-three estimate gets a
+// warning in the panel, so the user is never told the tokenizer counted when
+// it did not.
+function countMethodCell(row) {
+  if (row.count_method === "exact") {
+    return { html: '<span class="status-ok">exact</span>' };
+  }
+  if (row.count_method === "estimated") {
+    return { html: '<span class="status-warn">estimated</span>' };
+  }
+  return "—";
+}
+
 function maybe(text, render) {
   return text ? { html: render(text) } : "—";
 }
@@ -2618,6 +2631,7 @@ async function refreshTelemetry() {
         { label: "Outcome", key: "outcome" },
         { label: "Kind", key: "error_kind" },
         { label: "Stage", key: "stage" },
+        { label: "Count", cell: countMethodCell },
         { label: "Model", cell: (row) => (row.model_id ? `#${row.model_id}` : "—") },
         { label: "Variant", cell: (row) => row.variant_id || "—" },
         { label: "Free at admission", cell: (row) => freeMemoryCell(row.admission_free_ram_bytes, row.admission_free_vram_bytes) },
@@ -2906,6 +2920,7 @@ if (typeof document !== "undefined") {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     statusCell,
+    countMethodCell,
     formatBytes,
     formatDuration,
     showsReadAloud,

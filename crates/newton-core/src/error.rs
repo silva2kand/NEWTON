@@ -50,6 +50,14 @@ impl BackendFailure {
     }
 }
 
+/// Structured counts a backend reports with a context overflow, so the API
+/// can pin `tokens_to_cut` without parsing the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverflowCounts {
+    pub prompt_tokens: u32,
+    pub context_tokens: u32,
+}
+
 /// A structured backend error that can cross the sidecar boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendError {
@@ -60,6 +68,10 @@ pub struct BackendError {
     /// True when a retry may succeed without a configuration change.
     #[serde(default)]
     pub retryable: bool,
+    /// Present only when the backend rejected the request because the prompt
+    /// does not fit the context it loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<OverflowCounts>,
 }
 
 impl BackendError {
@@ -68,6 +80,25 @@ impl BackendError {
             code: code.into(),
             message: message.into(),
             retryable: false,
+            overflow: None,
+        }
+    }
+
+    /// A prompt the loaded context cannot hold, with the counts the backend
+    /// itself reports.
+    pub fn context_overflow(
+        message: impl Into<String>,
+        prompt_tokens: u32,
+        context_tokens: u32,
+    ) -> Self {
+        Self {
+            code: "context_overflow".into(),
+            message: message.into(),
+            retryable: false,
+            overflow: Some(OverflowCounts {
+                prompt_tokens,
+                context_tokens,
+            }),
         }
     }
 

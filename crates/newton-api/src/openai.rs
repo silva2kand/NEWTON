@@ -133,66 +133,105 @@ fn estimated_prompt_tokens(messages: &[ChatMessage]) -> u32 {
 
 /// Pick a placement profile that covers the prompt. The balanced profile stops
 /// at 8192 tokens; performance goes to 32768 and may move a few layers to RAM.
-///
-/// `exact` says the count came from the backend's tokenizer. Only an exact
-/// count may reject a prompt outright: the characters-over-three estimate
-/// overcounts by a third or more, so a refusal built on it turns away prompts
-/// that would fit. An estimate that overshoots the largest context gets the
-/// performance profile anyway, and the backend's own judgment decides.
-fn profile_for_prompt(record: &ModelRecord, needed: u32, exact: bool) -> Result<Profile, ApiError> {
+/// This never refuses: a count that overshoots the largest context is either
+/// exact (the caller rejects with the pinned overflow body) or an estimate
+/// (the backend judges after the load).
+fn profile_for_prompt(record: &ModelRecord, needed: u32) -> Profile {
     let balanced = newton_models::target_context(record, Profile::Balanced);
-    let performance = newton_models::target_context(record, Profile::Performance);
-    if needed > performance {
-        if exact {
-            return Err(ApiError::bad_request(format!(
-                "the prompt is {needed} tokens by the tokenizer's count, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt"
-            )));
-        }
-        tracing::warn!(
-            needed,
-            performance,
-            "the prompt estimate overshoots the largest context; trying the performance profile anyway"
-        );
-    }
-    Ok(if needed > balanced {
+    if needed > balanced {
         Profile::Performance
     } else {
         Profile::Balanced
-    })
+    }
+}
+
+/// How the prompt token count used for the context decision was produced.
+/// The backend's tokenizer is exact; the characters-over-three heuristic is
+/// not, and the panel warns when a decision ran on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountMethod {
+    Exact,
+    Estimated,
+}
+
+impl CountMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Estimated => "estimated",
+        }
+    }
 }
 
 /// Grow the context when the loaded plan is too small for the prompt. A model
 /// loaded with the balanced profile stops at 8192 tokens, and a client can
-/// send more. When the request named a model, grow only that model.
+/// send more. When the request named a model, grow only that model. Returns
+/// how the count behind the decision was produced.
 async fn ensure_context_for_prompt(
     state: &Arc<AppState>,
     messages: &[ChatMessage],
     target: Option<i64>,
-) -> Result<(), ApiError> {
+) -> Result<CountMethod, ApiError> {
     let Some(loaded) = ({ state.loaded.read().await.clone() }) else {
-        return Ok(());
+        return Ok(CountMethod::Estimated);
     };
     if target.is_some_and(|id| id != loaded.record.id) {
         // The named model is not loaded. The gate check retries the load; do
         // not grow a model that this request did not name.
-        return Ok(());
+        return Ok(CountMethod::Estimated);
     }
-    let estimate = estimated_prompt_tokens(messages);
-    let mut needed = estimate;
-    let mut exact = false;
-    if needed > loaded.plan.context_tokens {
-        // The estimate overcounts; ask the backend's tokenizer before any
-        // decision that could refuse the request or reload the model.
+    let mut needed = estimated_prompt_tokens(messages);
+    let mut method = CountMethod::Estimated;
+    // The estimate overcounts by a third or more. Ask the backend's tokenizer
+    // once the estimate is near the decision that matters, so a short prompt
+    // never pays the round trip: below 80 percent of the loaded context the
+    // estimate cannot change the outcome.
+    let threshold = loaded.plan.context_tokens * 4 / 5;
+    if needed >= threshold && loaded.backend.capabilities().exact_token_count {
         if let Some(count) = loaded.backend.count_prompt_tokens(messages).await {
             tracing::info!(estimate = needed, exact = count, "the backend counted the prompt");
             needed = count;
-            exact = true;
+            method = CountMethod::Exact;
         }
     }
     if needed <= loaded.plan.context_tokens {
-        return Ok(());
+        return Ok(method);
     }
-    let profile = profile_for_prompt(&loaded.record, needed, exact)?;
+    let performance = newton_models::target_context(&loaded.record, Profile::Performance);
+    if needed > performance {
+        if method == CountMethod::Exact {
+            // The tokenizer counted, and the count still overshoots the
+            // largest context Newton plans for. Refuse with the arithmetic a
+            // client can act on: prompt minus limit is what to cut.
+            let cut = needed - performance;
+            let error = ApiError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "context_overflow",
+                format!(
+                    "the prompt is {needed} tokens by the tokenizer's count, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt by at least {cut} tokens"
+                ),
+            )
+            .with_details([
+                ("prompt_tokens".to_string(), json!(needed)),
+                ("context_limit".to_string(), json!(performance)),
+                ("tokens_to_cut".to_string(), json!(cut)),
+                ("count_method".to_string(), json!("exact")),
+                ("stage".to_string(), json!("admission")),
+                ("error_kind".to_string(), json!("context_overflow")),
+            ]);
+            return Err(state.reject_chat_for_busy(
+                PlanErrorKind::ContextOverflow,
+                error,
+                CountMethod::Exact.as_str(),
+            ));
+        }
+        tracing::warn!(
+            needed,
+            performance,
+            "the prompt estimate overshoots the largest context; trying the performance profile anyway",
+        );
+    }
+    let profile = profile_for_prompt(&loaded.record, needed);
     if state.active_generation_count() > 0 {
         // A 409 reads as fatal to an agent client; a 429 with `Retry-After`
         // is the one error every framework retries.
@@ -203,6 +242,7 @@ async fn ensure_context_for_prompt(
                 "a generation is active; the context grow waits for it, so send this request again",
                 RETRY_AFTER_SECS,
             ),
+            method.as_str(),
         ));
     }
     tracing::info!(
@@ -214,7 +254,7 @@ async fn ensure_context_for_prompt(
     state
         .load_model(loaded.record.clone(), profile, None, false)
         .await?;
-    Ok(())
+    Ok(method)
 }
 
 /// Load the model a chat request names, when it is registered and is not the
@@ -279,6 +319,7 @@ async fn load_requested_model(
                 "a generation is active; the model switch waits for it, so send this request again",
                 RETRY_AFTER_SECS,
             ),
+            "estimated",
         ));
     }
     // Keep the context a long prompt needed, capped by what this model can
@@ -288,7 +329,7 @@ async fn load_requested_model(
         .min(newton_models::target_context(&target, Profile::Performance));
     // The target model's tokenizer is not loaded yet, so the count stays an
     // estimate here: best effort, the backend judges after the load.
-    let profile = profile_for_prompt(&target, wanted, false)?;
+    let profile = profile_for_prompt(&target, wanted);
     tracing::info!(
         model_id = target.id,
         model = %target.name,
@@ -331,6 +372,9 @@ struct RunGuard {
     /// Prompt tokens the backend reported as served from its slot cache.
     /// `-1` is unknown; the backend may not report the count at all.
     prompt_tokens_cached: std::sync::atomic::AtomicI32,
+    /// How the prompt was counted for the context decision. `0` unset,
+    /// `1` exact, `2` estimated.
+    count_method: std::sync::atomic::AtomicU8,
     started: Instant,
 }
 
@@ -367,6 +411,7 @@ impl RunGuard {
             ttft_ms: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             prompt_tokens_cached: std::sync::atomic::AtomicI32::new(-1),
+            count_method: std::sync::atomic::AtomicU8::new(0),
             started,
         };
         state.register_generation(
@@ -389,6 +434,16 @@ impl RunGuard {
 
     fn note_token(&self) {
         self.streamed_tokens.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Record how the prompt was counted for the context decision, so the
+    /// outcome row can say `exact` or `estimated`.
+    fn set_count_method(&self, method: CountMethod) {
+        let value = match method {
+            CountMethod::Exact => 1,
+            CountMethod::Estimated => 2,
+        };
+        self.count_method.store(value, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The backend reported how much of the prompt came from its slot cache.
@@ -467,6 +522,18 @@ impl RunGuard {
             .finish_plan_outcome(self.outcome_id, &finish)
         {
             tracing::warn!(error = %error, "could not finish plan outcome");
+        } else {
+            let method = match self.count_method.load(std::sync::atomic::Ordering::SeqCst) {
+                1 => CountMethod::Exact,
+                _ => CountMethod::Estimated,
+            };
+            if let Err(error) = self
+                .state
+                .models
+                .set_plan_outcome_count_method(self.outcome_id, method.as_str())
+            {
+                tracing::warn!(error = %error, "could not record the count method");
+            }
         }
 
         // A run row is written only when the prompt count is known. An unknown
@@ -591,11 +658,14 @@ pub async fn chat_completions(
     let needed = estimated_prompt_tokens(&messages);
     state.note_prompt_context(needed);
     let mut attempt = 0u8;
+    let mut count_used = CountMethod::Estimated;
     let (engine, loaded) = loop {
         let target = load_requested_model(&state, model.as_deref(), needed).await?;
         // A model loaded with a small context must grow before it can read a
         // long prompt. This also covers a profile the user chose by hand.
-        ensure_context_for_prompt(&state, &messages, target).await?;
+        if ensure_context_for_prompt(&state, &messages, target).await? == CountMethod::Exact {
+            count_used = CountMethod::Exact;
+        }
 
         // Hold the engine read gate until the run registers. Engine off takes
         // the write lock, so it cannot unload between this check and
@@ -699,6 +769,7 @@ pub async fn chat_completions(
     let run_profile_id = profile.as_ref().map(|profile| profile.id.clone());
     let cancel = CancellationToken::new();
     let run = RunGuard::start(&state, &loaded, run_profile_id, cancel.clone())?;
+    run.set_count_method(count_used);
     drop(engine);
     let stream = match loaded
         .backend
@@ -714,7 +785,7 @@ pub async fn chat_completions(
                 None,
                 0,
             );
-            return Err(ApiError::from(error));
+            return Err(overflow_rejection(&error).unwrap_or_else(|| ApiError::from(error)));
         }
     };
 
@@ -833,13 +904,23 @@ pub async fn chat_completions(
                             None,
                             run.streamed_tokens.load(Ordering::SeqCst),
                         );
-                        let chunk = json!({
+                        let mut chunk = json!({
                             "error": {
                                 "message": error.message,
                                 "type": error.code,
                                 "error_kind": terminal.error_kind.map(PlanErrorKind::as_str),
                             }
                         });
+                        if let Some(counts) = &error.overflow {
+                            let cut = counts
+                                .prompt_tokens
+                                .saturating_sub(counts.context_tokens);
+                            chunk["error"]["prompt_tokens"] = json!(counts.prompt_tokens);
+                            chunk["error"]["context_limit"] = json!(counts.context_tokens);
+                            chunk["error"]["tokens_to_cut"] = json!(cut);
+                            chunk["error"]["count_method"] = json!("exact");
+                            chunk["error"]["stage"] = json!("generate");
+                        }
                         yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
                         stream_ended = true;
                         break;
@@ -924,7 +1005,9 @@ pub async fn chat_completions(
             prompt_tokens,
             completion_tokens,
         );
-        return Err(ApiError::from(error.clone()));
+        return Err(
+            overflow_rejection(error).unwrap_or_else(|| ApiError::from(error.clone()))
+        );
     }
     let signal = if saw_finished {
         TerminalSignal::Finished(finish_reason)
@@ -1003,7 +1086,36 @@ fn resolve_profile(
     }
 }
 
+/// The pinned, machine-actionable body for a prompt the loaded context
+/// cannot hold. `prompt_tokens - context_limit == tokens_to_cut`, so an
+/// agent can cut by the right amount instead of looping.
+fn overflow_rejection(error: &BackendError) -> Option<ApiError> {
+    let counts = error.overflow.as_ref()?;
+    let cut = counts.prompt_tokens.saturating_sub(counts.context_tokens);
+    Some(
+        ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "context_overflow",
+            format!(
+                "the prompt is {} tokens by the backend's count, but the loaded context is {} tokens; shorten the prompt by at least {} tokens",
+                counts.prompt_tokens, counts.context_tokens, cut
+            ),
+        )
+        .with_details([
+            ("prompt_tokens".to_string(), json!(counts.prompt_tokens)),
+            ("context_limit".to_string(), json!(counts.context_tokens)),
+            ("tokens_to_cut".to_string(), json!(cut)),
+            ("count_method".to_string(), json!("exact")),
+            ("stage".to_string(), json!("generate")),
+            ("error_kind".to_string(), json!("context_overflow")),
+        ]),
+    )
+}
+
 fn error_kind_for(error: &BackendError) -> Option<PlanErrorKind> {
+    if error.code == "context_overflow" {
+        return Some(PlanErrorKind::ContextOverflow);
+    }
     match error.failure()? {
         BackendFailure::Oom => Some(PlanErrorKind::Oom),
         BackendFailure::PerceptionOutOfMemory => Some(PlanErrorKind::PerceptionOutOfMemory),
@@ -1102,6 +1214,11 @@ mod tests {
         /// Exact prompt token count the tokenizer hook reports. `None` keeps
         /// the trait default: the backend cannot count.
         prompt_token_count: std::sync::Mutex<Option<u32>>,
+        /// How many times the tokenizer hook was called.
+        token_calls: Arc<AtomicU32>,
+        /// When set, a generation whose prompt estimate passes this fails
+        /// with the backend's structured overflow, as llama-server does.
+        max_prompt_tokens: Option<u32>,
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         last_max_tokens: Arc<AtomicU32>,
@@ -1115,6 +1232,8 @@ mod tests {
                 inner: MockBackend::new(),
                 mode,
                 prompt_token_count: std::sync::Mutex::new(None),
+                token_calls: Arc::new(AtomicU32::new(0)),
+                max_prompt_tokens: None,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 last_max_tokens: Arc::new(AtomicU32::new(0)),
@@ -1131,7 +1250,13 @@ mod tests {
         }
 
         fn capabilities(&self) -> BackendCapabilities {
-            self.inner.capabilities()
+            let mut capabilities = self.inner.capabilities();
+            capabilities.exact_token_count = self
+                .prompt_token_count
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            capabilities
         }
 
         fn metrics(&self) -> BackendMetrics {
@@ -1139,6 +1264,7 @@ mod tests {
         }
 
         async fn count_prompt_tokens(&self, _messages: &[ChatMessage]) -> Option<u32> {
+            self.token_calls.fetch_add(1, Ordering::SeqCst);
             *self
                 .prompt_token_count
                 .lock()
@@ -1166,6 +1292,18 @@ mod tests {
                 .store(request.max_tokens, Ordering::SeqCst);
             self.last_tools
                 .store(request.tools.len() as u32, Ordering::SeqCst);
+            if let Some(max_prompt_tokens) = self.max_prompt_tokens {
+                let estimate = estimated_prompt_tokens(&request.messages);
+                if estimate > max_prompt_tokens {
+                    return Err(BackendError::context_overflow(
+                        format!(
+                            "request ({estimate} tokens) exceeds the available context size ({max_prompt_tokens} tokens)",
+                        ),
+                        estimate as u32,
+                        max_prompt_tokens,
+                    ));
+                }
+            }
             self.tool_message_ids
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1620,7 +1758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exact_count_overshoot_is_rejected_with_the_real_count() {
+    async fn exact_overflow_body_tokens_to_cut_arithmetic() {
         let (state, db_path) = roomy_state();
         let dir = db_path.parent().unwrap();
         let record = state
@@ -1628,6 +1766,7 @@ mod tests {
             .import_gguf(&model_with_context(dir, "Ff", 8_192))
             .unwrap();
         let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let token_calls = scripted.token_calls.clone();
         *scripted
             .prompt_token_count
             .lock()
@@ -1654,14 +1793,209 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        let message = value["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("40000"),
-            "the refusal must carry the tokenizer's count, not the estimate: {message}"
+        let error = &value["error"];
+        assert_eq!(error["code"], "context_overflow");
+        assert_eq!(error["error_kind"], "context_overflow");
+        assert_eq!(error["stage"], "admission");
+        assert_eq!(error["count_method"], "exact");
+        let prompt_tokens = error["prompt_tokens"].as_u64().unwrap();
+        let context_limit = error["context_limit"].as_u64().unwrap();
+        let tokens_to_cut = error["tokens_to_cut"].as_u64().unwrap();
+        assert_eq!(prompt_tokens, 40_000);
+        assert_eq!(context_limit, 8_192);
+        assert_eq!(
+            prompt_tokens - context_limit,
+            tokens_to_cut,
+            "the client cuts by prompt minus limit, nothing else"
+        );
+        assert!(error["outcome_id"].is_u64(), "the body names its row");
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn short_prompt_does_not_call_tokenize() {
+        let (state, db_path, record) = test_state();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let token_calls = scripted.token_calls.clone();
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(3_000);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let response = crate::app(state.clone())
+            .oneshot(chat_request(false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            0,
+            "an estimate far below the context must not pay the round trip"
         );
 
         cleanup(state, &db_path);
     }
+
+
+    #[tokio::test]
+    async fn near_limit_prompt_calls_tokenize() {
+        let (state, db_path, record) = test_state();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let token_calls = scripted.token_calls.clone();
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(3_000);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        // The plan holds 4,096 tokens; an estimate at 80 percent of it or
+        // more asks the tokenizer once.
+        let request = json!({
+            "messages": [{ "role": "user", "content": "x".repeat(12_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            1,
+            "a near-limit estimate must ask the tokenizer once"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+
+    #[tokio::test]
+    async fn model_switch_estimate_overshoot_real_fits_succeeds_after_load() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let first = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ca", 8_192))
+            .unwrap();
+        let second = state
+            .models
+            .import_gguf(&model_with_context(dir, "Db", 8_192))
+            .unwrap();
+        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend::new());
+        *state.loaded.write().await = Some(loaded(backend, first));
+
+        // The estimate overshoots model B's largest context, and the mock
+        // cannot count. An estimate alone must never refuse: load B, and the
+        // backend judges.
+        let request = json!({
+            "model": second.name,
+            "messages": [{ "role": "user", "content": "x".repeat(60_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let loaded_id = state.loaded.read().await.as_ref().unwrap().record.id;
+        assert_eq!(loaded_id, second.id, "the switch must have happened");
+
+        cleanup(state, &db_path);
+    }
+
+
+    #[tokio::test]
+    async fn model_switch_estimate_overshoot_real_overflows_returns_typed_tokens_to_cut() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let first = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ec", 8_192))
+            .unwrap();
+        let second = state
+            .models
+            .import_gguf(&model_with_context(dir, "Fd", 8_192))
+            .unwrap();
+        // The switch resolves the backend from the registry, so the scripted
+        // backend must be the one the registry holds.
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.max_prompt_tokens = Some(8_192);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        // Reopen the same database for the rebuilt state: the imported
+        // records live in the file, not in the old store instance.
+        let db_file = db_path.clone();
+        drop(state);
+        let store = ModelStore::open(&db_file).unwrap();
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend.clone());
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+        *state.loaded.write().await = Some(loaded(backend, first));
+
+        // The estimate overshoots, the backend cannot count before the load,
+        // and after the load its own count overflows. The rejection must be
+        // the typed overflow body with the backend's arithmetic, not a
+        // Newton estimate 400.
+        let request = json!({
+            "model": second.name,
+            "messages": [{ "role": "user", "content": "x".repeat(60_000) }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let error = &value["error"];
+        assert_eq!(error["code"], "context_overflow");
+        assert_eq!(error["stage"], "generate");
+        let prompt_tokens = error["prompt_tokens"].as_u64().unwrap();
+        let context_limit = error["context_limit"].as_u64().unwrap();
+        assert_eq!(
+            prompt_tokens - context_limit,
+            error["tokens_to_cut"].as_u64().unwrap(),
+        );
+
+        cleanup(state, &db_path);
+    }
+
 
     #[tokio::test]
     async fn dropping_the_guard_records_a_cancelled_outcome() {
@@ -2105,7 +2439,13 @@ mod tests {
     /// test hardware has none, and every load would fail with `insufficient_ram`.
     fn roomy_state() -> (Arc<AppState>, std::path::PathBuf) {
         let dir = newton_test_support::test_tempdir("context-floor");
-        let path = dir.join("newton-floor.db");
+        // A unique database per call: tests that use this state run in
+        // parallel and must not share a SQLite file.
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("newton-floor-{unique}.db"));
         let store = ModelStore::open(&path).unwrap();
         let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
         let mut backends = newton_backends::BackendRegistry::new();

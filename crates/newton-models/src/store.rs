@@ -143,6 +143,10 @@ pub enum PlanErrorKind {
     /// A chat request named another model while a generation held the engine.
     /// The client must retry after the switch.
     ModelSwitchInProgress,
+    /// The prompt does not fit the largest context Newton plans for the
+    /// model. Written from an exact tokenizer count or from the backend's own
+    /// overflow report, never from the characters-over-three estimate.
+    ContextOverflow,
     DraftArtifactMismatch,
     DraftKvMetadataMissing,
     DraftOutOfMemory,
@@ -185,6 +189,7 @@ impl PlanErrorKind {
             Self::EngineExit => "engine_exit",
             Self::ContextGrowRequired => "context_grow_required",
             Self::ModelSwitchInProgress => "model_switch_in_progress",
+            Self::ContextOverflow => "context_overflow",
             Self::DraftArtifactMismatch => "draft_artifact_mismatch",
             Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
             Self::DraftOutOfMemory => "draft_out_of_memory",
@@ -583,6 +588,9 @@ pub struct PlanOutcomeRecord {
     pub load_free_ram_bytes: Option<u64>,
     pub load_free_vram_bytes: Option<u64>,
     pub prompt_tokens_cached: Option<u32>,
+    /// How the context decision counted the prompt: `exact` or `estimated`.
+    #[serde(default)]
+    pub count_method: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1358,6 +1366,23 @@ impl ModelStore {
         )
     }
 
+    /// How the prompt token count used for the context decision was produced:
+    /// `exact` from the backend's tokenizer, `estimated` from the
+    /// characters-over-three heuristic. The panel warns on `estimated`.
+    pub fn set_plan_outcome_count_method(
+        &self,
+        outcome_id: i64,
+        method: &str,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET count_method = ?1 WHERE id = ?2",
+            params![method, outcome_id],
+            outcome_id,
+        )
+    }
+
     pub fn set_plan_outcome_warnings(
         &self,
         outcome_id: i64,
@@ -1669,7 +1694,7 @@ impl ModelStore {
                  draft_artifact_sha256, started_at, finished_at, recorded_at,
                  admission_free_ram_bytes, admission_free_vram_bytes,
                  load_free_ram_bytes, load_free_vram_bytes,
-                 prompt_tokens_cached
+                 prompt_tokens_cached, count_method
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -1723,6 +1748,7 @@ impl ModelStore {
                 prompt_tokens_cached: row
                     .get::<_, Option<i64>>(34)?
                     .map(|value| value as u32),
+                count_method: row.get(35)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2161,6 +2187,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
         "prompt_tokens_cached",
         "INTEGER",
     )?;
+    ensure_column(connection, "plan_outcomes", "count_method", "TEXT")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())
 }

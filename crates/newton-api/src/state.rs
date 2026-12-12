@@ -879,7 +879,13 @@ impl AppState {
     /// A chat request deferred because a generation holds the engine while a
     /// model switch or a context grow must run. The client sees a 429 with
     /// `Retry-After`, and the row keeps the typed kind for telemetry.
-    pub fn reject_chat_for_busy(&self, kind: PlanErrorKind, mut error: ApiError) -> ApiError {
+    /// `count_method` records how the request's prompt was counted.
+    pub fn reject_chat_for_busy(
+        &self,
+        kind: PlanErrorKind,
+        mut error: ApiError,
+        count_method: &str,
+    ) -> ApiError {
         let outcome = self.models.start_plan_outcome(&PlanOutcomeStart {
             plan_signature: "chat:rejected".to_string(),
             model_id: None,
@@ -919,6 +925,10 @@ impl AppState {
         if let Err(finish_error) = self.models.finish_plan_outcome(outcome_id, &finish) {
             tracing::warn!(error = %finish_error, "could not finish the deferred chat");
             return error;
+        }
+        if let Err(method_error) = self.models.set_plan_outcome_count_method(outcome_id, count_method)
+        {
+            tracing::warn!(error = %method_error, "could not record the count method");
         }
         error
             .details
