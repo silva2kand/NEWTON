@@ -266,6 +266,8 @@ mod tests {
                 ssd_stream: true,
                 slot: newton_core::StreamSlot::Single,
             }),
+            expert_routing: None,
+            kv_offload: None,
             warnings: Vec::new(),
         };
         ledger.insert(Reservation {
@@ -302,6 +304,8 @@ mod tests {
             },
             draft_claim: None,
             streaming_claim: None,
+            expert_routing: None,
+            kv_offload: None,
             warnings: vec![],
         };
         let ledger = MemoryLedger::new();

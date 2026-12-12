@@ -7,7 +7,25 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::BackendCapabilities;
 use crate::tokenizer::TokenizerIdentity;
+
+/// Where speculation comes from when a run records `spec_source`. `BackendMtp`
+/// is multi-token prediction inside the target model itself: no second
+/// artifact, no second tokenizer identity, and no second claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecSource {
+    BackendMtp,
+}
+
+impl SpecSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendMtp => "backend_mtp",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +55,11 @@ pub struct SpeculativePlan {
     /// a fallback must be explicit and recorded.
     #[serde(default)]
     pub fallback_allowed: bool,
+    /// Where the speculation runs, when it does. `Some(BackendMtp)` on a
+    /// disabled plan means the backend speculates inside the target and Newton
+    /// correctly loaded no draft.
+    #[serde(default)]
+    pub spec_source: Option<SpecSource>,
 }
 
 impl SpeculativePlan {
@@ -52,7 +75,38 @@ impl SpeculativePlan {
             max_draft_tokens: 0,
             acceptance_policy: AcceptancePolicy::default(),
             fallback_allowed: false,
+            spec_source: None,
         }
+    }
+
+    /// The plan for backend-managed speculation: no draft artifact, no draft
+    /// claim, and the source recorded so the run is auditable.
+    pub fn backend_managed(source: SpecSource) -> Self {
+        Self {
+            enabled: false,
+            draft_artifact_id: None,
+            draft_artifact_sha256: None,
+            draft_variant_id: None,
+            draft_tokenizer_identity: None,
+            draft_ngl: 0,
+            draft_ctx: 0,
+            max_draft_tokens: 0,
+            acceptance_policy: AcceptancePolicy::default(),
+            fallback_allowed: false,
+            spec_source: Some(source),
+        }
+    }
+
+    /// The plan a load actually carries. A backend that declares its own
+    /// speculation source always wins: Newton must not load a draft artifact
+    /// next to a mechanism the backend already runs inside the target. The
+    /// requested draft, if any, is replaced — recorded, never silent, because
+    /// the plan keeps the source and the outcome row writes it.
+    pub fn effective(requested: Option<Self>, capabilities: &BackendCapabilities) -> Option<Self> {
+        if let Some(source) = capabilities.spec_source {
+            return Some(Self::backend_managed(source));
+        }
+        requested
     }
 }
 
@@ -97,6 +151,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backend_declared_mtp_disables_the_draft_and_records_the_source() {
+        let mut capabilities = BackendCapabilities::default();
+        capabilities.spec_source = Some(SpecSource::BackendMtp);
+        let requested = SpeculativePlan {
+            enabled: true,
+            draft_artifact_id: Some("sha256:draft".into()),
+            draft_artifact_sha256: Some("draft".into()),
+            draft_variant_id: None,
+            draft_tokenizer_identity: None,
+            draft_ngl: 32,
+            draft_ctx: 4096,
+            max_draft_tokens: 4,
+            acceptance_policy: AcceptancePolicy::Greedy,
+            fallback_allowed: false,
+            spec_source: None,
+        };
+
+        let effective = SpeculativePlan::effective(Some(requested), &capabilities).unwrap();
+        assert!(!effective.enabled);
+        assert_eq!(effective.spec_source, Some(SpecSource::BackendMtp));
+        assert_eq!(effective.draft_artifact_id, None);
+        assert_eq!(effective.draft_ctx, 0);
+        assert_eq!(effective.max_draft_tokens, 0);
+
+        // A plain load on the same backend still records the source, so the
+        // outcome row is auditable without a draft request.
+        let plain = SpeculativePlan::effective(None, &capabilities).unwrap();
+        assert!(!plain.enabled);
+        assert_eq!(plain.spec_source, Some(SpecSource::BackendMtp));
+
+        // Without the declaration the requested plan passes through
+        // untouched; Newton assumes no mechanism it has not been told about.
+        let requested = SpeculativePlan {
+            enabled: true,
+            draft_artifact_sha256: Some("draft".into()),
+            draft_ctx: 4096,
+            max_draft_tokens: 4,
+            acceptance_policy: AcceptancePolicy::Greedy,
+            ..SpeculativePlan::disabled()
+        };
+        let passthrough = SpeculativePlan::effective(Some(requested), &BackendCapabilities::default());
+        assert_eq!(passthrough.unwrap().enabled, true);
+    }
+
+    #[test]
     fn plan_round_trips_with_none_fields_preserved() {
         let plan = SpeculativePlan {
             enabled: true,
@@ -109,12 +208,26 @@ mod tests {
             max_draft_tokens: 4,
             acceptance_policy: AcceptancePolicy::Sampling,
             fallback_allowed: false,
+            spec_source: None,
         };
         let json = serde_json::to_string(&plan).unwrap();
         let back: SpeculativePlan = serde_json::from_str(&json).unwrap();
         assert_eq!(back, plan);
         assert!(back.draft_variant_id.is_none());
         assert!(back.draft_tokenizer_identity.is_none());
+        assert!(back.spec_source.is_none());
+    }
+
+    #[test]
+    fn spec_source_round_trips_through_plan_json() {
+        let plan = SpeculativePlan {
+            spec_source: Some(SpecSource::BackendMtp),
+            ..SpeculativePlan::backend_managed(SpecSource::BackendMtp)
+        };
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(json.contains("\"spec_source\":\"backend_mtp\""));
+        let back: SpeculativePlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.spec_source, Some(SpecSource::BackendMtp));
     }
 
     #[test]

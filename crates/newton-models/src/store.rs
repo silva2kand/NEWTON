@@ -591,6 +591,10 @@ pub struct PlanOutcomeRecord {
     /// How the context decision counted the prompt: `exact` or `estimated`.
     #[serde(default)]
     pub count_method: Option<String>,
+    /// Where speculation ran for this row: `backend_mtp` today. `None` when
+    /// the run used no backend-managed speculation.
+    #[serde(default)]
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1383,6 +1387,23 @@ impl ModelStore {
         )
     }
 
+    /// Where speculation ran for this row, such as `backend_mtp`. `None`
+    /// writes nothing: an absent source is an absent column, not an empty
+    /// string.
+    pub fn set_plan_outcome_spec_source(
+        &self,
+        outcome_id: i64,
+        spec_source: &str,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET spec_source = ?1 WHERE id = ?2",
+            params![spec_source, outcome_id],
+            outcome_id,
+        )
+    }
+
     pub fn set_plan_outcome_warnings(
         &self,
         outcome_id: i64,
@@ -1694,7 +1715,7 @@ impl ModelStore {
                  draft_artifact_sha256, started_at, finished_at, recorded_at,
                  admission_free_ram_bytes, admission_free_vram_bytes,
                  load_free_ram_bytes, load_free_vram_bytes,
-                 prompt_tokens_cached, count_method
+                 prompt_tokens_cached, count_method, spec_source
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -1749,6 +1770,7 @@ impl ModelStore {
                     .get::<_, Option<i64>>(34)?
                     .map(|value| value as u32),
                 count_method: row.get(35)?,
+                spec_source: row.get(36)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2188,6 +2210,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
         "INTEGER",
     )?;
     ensure_column(connection, "plan_outcomes", "count_method", "TEXT")?;
+    ensure_column(connection, "plan_outcomes", "spec_source", "TEXT")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())
 }

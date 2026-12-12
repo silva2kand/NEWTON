@@ -651,6 +651,13 @@ impl InferenceBackend for LlamaCppBackend {
             // tokenizer, so its count is authoritative.
             exact_token_count: true,
             max_context_length: Some(131_072),
+            // Mainline llama.cpp runs no in-target MTP here, cannot route
+            // expert weights through a PLE path, and cannot offload cold KV
+            // tiers itself. A future build that gains any of these declares
+            // it here; Newton never assumes it.
+            spec_source: None,
+            ple_routing: false,
+            kv_offload: false,
         }
     }
 

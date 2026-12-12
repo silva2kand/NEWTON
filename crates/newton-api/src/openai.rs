@@ -534,6 +534,20 @@ impl RunGuard {
             {
                 tracing::warn!(error = %error, "could not record the count method");
             }
+            if let Some(source) = self
+                .loaded
+                .draft_plan
+                .as_ref()
+                .and_then(|plan| plan.spec_source)
+            {
+                if let Err(error) = self
+                    .state
+                    .models
+                    .set_plan_outcome_spec_source(self.outcome_id, source.as_str())
+                {
+                    tracing::warn!(error = %error, "could not record the spec source");
+                }
+            }
         }
 
         // A run row is written only when the prompt count is known. An unknown
@@ -1171,7 +1185,7 @@ mod tests {
     use newton_core::{
         BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream, HardwareInfo,
         InferenceBackend, Metric, ModelHandle, ModelLoadConfig, PlacementPlan, ResourceClaim,
-        Result,
+        Result, SpecSource,
     };
     use newton_moe::disabled_plan;
     use newton_models::{ModelRecord, ModelStore, PlanOutcomeRecord};
@@ -1234,6 +1248,9 @@ mod tests {
         /// When set, a generation whose prompt estimate passes this fails
         /// with the backend's structured overflow, as llama-server does.
         max_prompt_tokens: Option<u32>,
+        /// When set, the backend declares MTP speculation in its
+        /// capabilities: Newton must load no draft and record the source.
+        spec_source_mtp: bool,
         generating: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         last_max_tokens: Arc<AtomicU32>,
@@ -1249,6 +1266,7 @@ mod tests {
                 prompt_token_count: std::sync::Mutex::new(None),
                 token_calls: Arc::new(AtomicU32::new(0)),
                 max_prompt_tokens: None,
+                spec_source_mtp: false,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 last_max_tokens: Arc::new(AtomicU32::new(0)),
@@ -1271,6 +1289,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_some();
+            if self.spec_source_mtp {
+                capabilities.spec_source = Some(SpecSource::BackendMtp);
+            }
             capabilities
         }
 
@@ -1470,6 +1491,8 @@ mod tests {
             },
             draft_claim: None,
             streaming_claim: None,
+            expert_routing: None,
+            kv_offload: None,
             warnings: Vec::new(),
         };
         let artifact_id = format!("sha256:{}", record.sha256);
@@ -1824,6 +1847,58 @@ mod tests {
             "the client cuts by prompt minus limit, nothing else"
         );
         assert!(error["outcome_id"].is_u64(), "the body names its row");
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn backend_mtp_load_disables_the_draft_and_records_spec_source() {
+        // The registry must hold the MTP-declaring backend: the load path
+        // resolves its capabilities from the registry.
+        let dir = newton_test_support::test_tempdir("mtp-contract");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-mtp-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store.import_gguf(&model_with_context(&dir, "Hh", 8_192)).unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.spec_source_mtp = true;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        let loaded = state
+            .load_model(record.clone(), Profile::Balanced, None, false)
+            .await
+            .unwrap();
+        let plan = loaded.draft_plan.expect("the mtp plan is recorded");
+        assert!(
+            !plan.enabled,
+            "backend-managed mtp is never a draft load"
+        );
+        assert_eq!(plan.spec_source, Some(SpecSource::BackendMtp));
+        assert_eq!(loaded.draft_handle, None);
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let rows = state.models.list_plan_outcomes(10).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.stage == "generate")
+            .expect("the run must own a row");
+        assert_eq!(row.status, "ok");
+        assert_eq!(row.spec_source.as_deref(), Some("backend_mtp"));
 
         cleanup(state, &db_path);
     }

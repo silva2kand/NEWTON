@@ -45,11 +45,11 @@ pub use registry::{
     VerificationPolicy,
 };
 pub use scheduler::{
-    available_with_released, BackendCandidate, HardwareSnapshot, ModelRequirements, PlacementPlan,
-    Reservation, ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError,
-    ScheduleRequest,
+    available_with_released, BackendCandidate, ExpertRoutingPolicy, HardwareSnapshot,
+    KvOffload, ModelRequirements, PlacementPlan, Reservation, ReservationSummary, ResourceClaim,
+    ResourceScheduler, ScheduleError, ScheduleRequest,
 };
-pub use speculative::{AcceptancePolicy, SpeculativePlan, SpeculativeTelemetry};
+pub use speculative::{AcceptancePolicy, SpeculativePlan, SpecSource, SpeculativeTelemetry};
 pub use tokenizer::{
     draft_compatible, hash_version, tokenizer_identity_drift, DraftIncompatibilityReason,
     TokenizerHashVersion, TokenizerIdentity, TokenizerWarning,

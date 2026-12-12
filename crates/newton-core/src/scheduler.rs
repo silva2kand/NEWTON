@@ -72,6 +72,28 @@ impl ResourceClaim {
     }
 }
 
+/// How a backend routes MoE expert weights. `Direct` keeps the default path,
+/// `Mmap` file-backs the expert tensors, and `PleDirect` requires the
+/// backend's `ple_routing` capability — a request naming it against a backend
+/// that does not declare the capability is rejected at admission, never
+/// downgraded to a quieter policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpertRoutingPolicy {
+    Direct,
+    Mmap,
+    PleDirect,
+}
+
+/// Cold KV tiers the backend moves itself. `Auto` means the backend decides
+/// what to spill and reports it in the resource delta; `kv_on_ssd_bytes`
+/// stays zero because Newton never plans a live cache onto SSD itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvOffload {
+    Auto,
+}
+
 /// The decision the scheduler produces. The backend still has to validate and
 /// apply it. Newton never assumes that a plan was honored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +123,14 @@ pub struct PlacementPlan {
     /// SSD streaming slot. `None` when the load does not stream.
     #[serde(default)]
     pub streaming_claim: Option<StreamingClaim>,
+    /// Expert-weight routing the load asked for. `None` keeps the backend's
+    /// default path.
+    #[serde(default)]
+    pub expert_routing: Option<ExpertRoutingPolicy>,
+    /// Cold KV offload the load asked for. `None` keeps everything resident
+    /// by Newton's own accounting.
+    #[serde(default)]
+    pub kv_offload: Option<KvOffload>,
     pub warnings: Vec<String>,
 }
 
@@ -222,6 +252,12 @@ pub struct ScheduleRequest {
     pub profile_id: Option<String>,
     pub requirements: ModelRequirements,
     pub backend: BackendCandidate,
+    /// Expert-weight routing the load asked for. Checked against the
+    /// backend's capabilities before any plan is built.
+    pub expert_routing: Option<ExpertRoutingPolicy>,
+    /// Cold KV offload the load asked for. Checked against the backend's
+    /// capabilities before any plan is built.
+    pub kv_offload: Option<KvOffload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

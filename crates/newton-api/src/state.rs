@@ -1547,6 +1547,8 @@ impl AppState {
                 name: backend.name().to_string(),
                 capabilities: backend.capabilities(),
             },
+            expert_routing: None,
+            kv_offload: None,
         };
         self.scheduler
             .plan(&request, &self.snapshot)
@@ -2510,7 +2512,14 @@ impl AppState {
         let requirements = requirements(&record, profile);
         attempt.set_stage(OutcomeStage::Admission);
 
-        let requested_speculative = speculative.clone().filter(|plan| plan.enabled);
+        // A backend that speculates inside the target (MTP) never gets a
+        // draft artifact: the effective plan is disabled with the source
+        // recorded, and the outcome row stays auditable.
+        let effective_speculative =
+            SpeculativePlan::effective(speculative.clone(), &backend.capabilities());
+        let mtp_replaced_request =
+            effective_speculative.is_some() && effective_speculative != speculative;
+        let requested_speculative = effective_speculative.clone().filter(|plan| plan.enabled);
         if requested_speculative
             .as_ref()
             .is_some_and(|plan| plan.draft_ctx == 0)
@@ -2556,6 +2565,8 @@ impl AppState {
                 name: backend.name().to_string(),
                 capabilities: backend.capabilities(),
             },
+            expert_routing: None,
+            kv_offload: None,
         };
         let mut plan = match self.scheduler.plan_replacing(
             &request,
@@ -2629,6 +2640,10 @@ impl AppState {
             warnings
                 .iter()
                 .map(|warning| warning.as_str().to_string())
+                .chain(mtp_replaced_request.then(|| {
+                    "the backend speculates inside the target (mtp); the draft request was not loaded"
+                        .to_string()
+                }))
                 .collect(),
         );
         let reservation = match self
@@ -2925,7 +2940,7 @@ impl AppState {
             draft_artifact_id: draft_resolution
                 .as_ref()
                 .map(|resolution| resolution.artifact.id.clone()),
-            draft_plan: requested_speculative,
+            draft_plan: effective_speculative,
         };
         *self.last_resource_delta
             .lock()
@@ -3854,6 +3869,7 @@ mod tests {
             max_draft_tokens: 2,
             acceptance_policy: AcceptancePolicy::Greedy,
             fallback_allowed: false,
+            spec_source: None,
         }
     }
 

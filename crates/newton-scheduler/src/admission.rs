@@ -4,8 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use newton_core::{
     draft_compatible, tokenizer_identity_drift, ClaimInput, CombinedClaim, DraftClaim,
-    DraftIncompatibilityReason, HardwareSnapshot, PlacementPlan, Reservation, ReservationSummary,
-    ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest, TokenizerWarning,
+    DraftIncompatibilityReason, ExpertRoutingPolicy, HardwareSnapshot, PlacementPlan, Reservation,
+    ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest,
+    TokenizerWarning,
 };
 
 use crate::memory::MemoryLedger;
@@ -194,6 +195,8 @@ impl AdmissionScheduler {
             claim,
             draft_claim: None,
             streaming_claim: None,
+            expert_routing: request.expert_routing,
+            kv_offload: request.kv_offload,
             warnings,
         }
     }
@@ -212,6 +215,19 @@ impl ResourceScheduler for AdmissionScheduler {
         if !capabilities.gpu_layer_offload && !capabilities.cpu_offload {
             return Err(ScheduleError::UnsupportedCapability(
                 "backend declares neither GPU nor CPU offload".into(),
+            ));
+        }
+        if request.expert_routing == Some(ExpertRoutingPolicy::PleDirect)
+            && !capabilities.ple_routing
+        {
+            return Err(ScheduleError::UnsupportedCapability(
+                "expert_routing ple_direct requires the ple_routing capability".into(),
+            ));
+        }
+        if request.kv_offload.is_some() && !capabilities.kv_offload {
+            return Err(ScheduleError::UnsupportedCapability(
+                "kv_offload requires the kv_offload capability; Newton does not downgrade it"
+                    .into(),
             ));
         }
 
@@ -588,7 +604,8 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use newton_core::{
-        Accelerator, BackendCapabilities, BackendCandidate, ModelFormat, ModelRequirements,
+        Accelerator, BackendCapabilities, BackendCandidate, ExpertRoutingPolicy, KvOffload,
+        ModelFormat, ModelRequirements,
     };
 
     fn capabilities() -> BackendCapabilities {
@@ -620,6 +637,8 @@ mod tests {
             model_id: 1,
             variant_id: None,
             profile_id: Some("balanced".into()),
+            expert_routing: None,
+            kv_offload: None,
             requirements: ModelRequirements {
                 weights_bytes: weights,
                 kv_cache_bytes: kv,
@@ -648,6 +667,75 @@ mod tests {
         assert_eq!(plan.context_tokens, 8192);
         assert_eq!(plan.threads, 8);
         assert!(plan.claim.vram_bytes > 0);
+    }
+
+    #[test]
+    fn ple_direct_without_capability_is_rejected_at_admission() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * 1024 * MIB, 1024 * MIB, 8192);
+        request.expert_routing = Some(ExpertRoutingPolicy::PleDirect);
+        let error = scheduler
+            .plan(
+                &request,
+                &hardware(16 * 1024 * MIB, 32 * 1024 * MIB),
+            )
+            .unwrap_err();
+        match error {
+            ScheduleError::UnsupportedCapability(message) => {
+                assert!(message.contains("ple_routing"), "{message}");
+            }
+            other => panic!("expected UnsupportedCapability, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ple_direct_with_capability_is_admitted_and_plan_carries_it() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * 1024 * MIB, 1024 * MIB, 8192);
+        request.expert_routing = Some(ExpertRoutingPolicy::PleDirect);
+        request.backend.capabilities.ple_routing = true;
+        let plan = scheduler
+            .plan(
+                &request,
+                &hardware(16 * 1024 * MIB, 32 * 1024 * MIB),
+            )
+            .unwrap();
+        assert_eq!(plan.expert_routing, Some(ExpertRoutingPolicy::PleDirect));
+    }
+
+    #[test]
+    fn kv_offload_auto_without_capability_is_rejected_not_downgraded() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * 1024 * MIB, 1024 * MIB, 8192);
+        request.kv_offload = Some(KvOffload::Auto);
+        let error = scheduler
+            .plan(
+                &request,
+                &hardware(16 * 1024 * MIB, 32 * 1024 * MIB),
+            )
+            .unwrap_err();
+        match error {
+            ScheduleError::UnsupportedCapability(message) => {
+                assert!(message.contains("kv_offload"), "{message}");
+            }
+            other => panic!("expected UnsupportedCapability, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kv_offload_auto_with_capability_is_admitted_and_plan_carries_it() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * 1024 * MIB, 1024 * MIB, 8192);
+        request.kv_offload = Some(KvOffload::Auto);
+        request.backend.capabilities.kv_offload = true;
+        let plan = scheduler
+            .plan(
+                &request,
+                &hardware(16 * 1024 * MIB, 32 * 1024 * MIB),
+            )
+            .unwrap();
+        assert_eq!(plan.kv_offload, Some(KvOffload::Auto));
+        assert_eq!(plan.kv_on_ssd_bytes, 0);
     }
 
     #[test]
@@ -726,6 +814,8 @@ mod tests {
             model_id: 2,
             variant_id: None,
             profile_id: None,
+            expert_routing: None,
+            kv_offload: None,
             requirements: ModelRequirements {
                 weights_bytes: 1024 * MIB,
                 kv_cache_bytes: 256 * MIB,
@@ -795,6 +885,7 @@ mod tests {
                 max_draft_tokens: 4,
                 acceptance_policy: AcceptancePolicy::Greedy,
                 fallback_allowed: false,
+                spec_source: None,
             },
             draft_artifact_sha256: Some("draft".into()),
             draft_artifact_tokenizer: Some(draft.clone()),

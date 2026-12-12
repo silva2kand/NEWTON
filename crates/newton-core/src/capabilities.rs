@@ -87,6 +87,21 @@ pub struct BackendCapabilities {
     pub exact_token_count: bool,
     #[serde(default)]
     pub max_context_length: Option<u32>,
+    /// Speculation the backend runs inside the target model itself, such as
+    /// multi-token prediction. `Some` means Newton must never load a draft
+    /// artifact for this backend; the plan records the source instead.
+    #[serde(default)]
+    pub spec_source: Option<crate::speculative::SpecSource>,
+    /// The backend can route MoE expert weights through its PLE path on
+    /// request. Without it, an `ExpertRoutingPolicy::PleDirect` request is
+    /// rejected at admission, never downgraded.
+    #[serde(default)]
+    pub ple_routing: bool,
+    /// The backend can offload cold KV tiers itself and report what it did.
+    /// Without it, a `KvOffload::Auto` request is rejected at admission,
+    /// never downgraded.
+    #[serde(default)]
+    pub kv_offload: bool,
 }
 
 impl BackendCapabilities {
@@ -122,5 +137,13 @@ mod tests {
         .unwrap();
         assert!(caps.speculative_decoding);
         assert!(caps.draft_model_separate_process);
+    }
+
+    #[test]
+    fn placement_capability_flags_default_to_off() {
+        let caps: BackendCapabilities = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(caps.spec_source.is_none());
+        assert!(!caps.ple_routing);
+        assert!(!caps.kv_offload);
     }
 }
