@@ -1183,9 +1183,9 @@ mod tests {
     use crate::state::EngineState;
     use newton_backends::MockBackend;
     use newton_core::{
-        BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream, HardwareInfo,
-        InferenceBackend, Metric, ModelHandle, ModelLoadConfig, PlacementPlan, ResourceClaim,
-        Result, SpecSource,
+        Accelerator, BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream,
+        HardwareInfo, InferenceBackend, Metric, ModelFormat, ModelHandle, ModelLoadConfig,
+        PlacementPlan, ResourceClaim, Result, SpecSource,
     };
     use newton_moe::disabled_plan;
     use newton_models::{ModelRecord, ModelStore, PlanOutcomeRecord};
@@ -1767,7 +1767,13 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Ee", 8_192))
             .unwrap();
-        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend::new());
+        // The loaded handle must be the registry's own instance: state.loaded
+        // is a cache of the registry, and a foreign instance is a divergence
+        // the load path now rejects.
+        let backend = state
+            .backends
+            .select(ModelFormat::Gguf, Accelerator::Cpu)
+            .expect("the mock backend is registered");
         *state.loaded.write().await = Some(loaded(backend, record));
 
         // The characters-over-three estimate overshoots the largest

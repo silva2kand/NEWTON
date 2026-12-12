@@ -164,6 +164,11 @@ pub enum PlanErrorKind {
     RestoreFailed,
     SpeculativeNotReady,
     SpeculativeUnsupported,
+    /// The loaded handle and the registry's backend for that format are no
+    /// longer the same object. state.loaded is a cache of the registry; a
+    /// divergence means a partial unload or a stale cache, and the load or
+    /// unload is rejected until a restart reconciles it.
+    StateRegistryDivergence,
     Timeout,
     TokenizerHashVersionMismatch,
     TokenizerHashVersionUnsupported,
@@ -206,6 +211,7 @@ impl PlanErrorKind {
             Self::RestoreFailed => "restore_failed",
             Self::SpeculativeNotReady => "speculative_not_ready",
             Self::SpeculativeUnsupported => "speculative_unsupported",
+            Self::StateRegistryDivergence => "state_registry_divergence",
             Self::Timeout => "timeout",
             Self::TokenizerHashVersionMismatch => "tokenizer_hash_version_mismatch",
             Self::TokenizerHashVersionUnsupported => "tokenizer_hash_version_unsupported",
@@ -437,6 +443,7 @@ pub const ADMISSION_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
     PlanErrorKind::PerceptionOutOfMemory,
     PlanErrorKind::SpeculativeNotReady,
     PlanErrorKind::SpeculativeUnsupported,
+    PlanErrorKind::StateRegistryDivergence,
     PlanErrorKind::TokenizerHashVersionMismatch,
     PlanErrorKind::TokenizerHashVersionUnsupported,
     PlanErrorKind::TokenizerIdentityMissing,

@@ -2334,6 +2334,21 @@ impl AppState {
             attempt.reject(PlanErrorKind::EngineStopping, OutcomeStage::Admission, None);
             return Err(engine_stopping_error());
         }
+        // state.loaded is a cache of the registry, never authoritative.
+        // Prove identity before anything is planned: the loaded handle must
+        // still be the backend the registry selects now. A divergence means
+        // a partial unload or a stale cache; a restart reconciles it, so
+        // reject instead of guessing.
+        if let Some(previous) = self.loaded.read().await.as_ref() {
+            if self.loaded_diverges_from_registry(previous) {
+                attempt.reject(
+                    PlanErrorKind::StateRegistryDivergence,
+                    OutcomeStage::Admission,
+                    None,
+                );
+                return Err(state_registry_divergence_error());
+            }
+        }
         let backend = match self.select_backend(&record) {
             Ok(backend) => backend,
             Err(error) => {
@@ -2974,6 +2989,15 @@ impl AppState {
 
     pub async fn unload(&self) -> Result<(), ApiError> {
         let _guard = self.load_lock.lock().await;
+        // The same identity rule as the load path: a diverged cache must not
+        // be taken down, or the registry's instance would keep serving with
+        // no reservation. Engine off skips this on purpose: it force-stops
+        // regardless, because a safety exit is never blocked by bookkeeping.
+        if let Some(current) = self.loaded.read().await.as_ref() {
+            if self.loaded_diverges_from_registry(current) {
+                return Err(state_registry_divergence_error());
+            }
+        }
         self.unload_locked().await
     }
 
@@ -3039,6 +3063,16 @@ impl AppState {
         self.models.insert_run(run).map_err(ApiError::from)
     }
 
+    /// True when the loaded handle is no longer the backend the registry
+    /// selects for its format. state.loaded is a cache of the registry; this
+    /// proves identity, not just liveness.
+    fn loaded_diverges_from_registry(&self, loaded: &LoadedModel) -> bool {
+        self.backends
+            .select(loaded.record.format, self.hardware.best_accelerator())
+            .map(|current| !Arc::ptr_eq(&current, &loaded.backend))
+            .unwrap_or(true)
+    }
+
     fn select_backend(&self, record: &ModelRecord) -> Result<Arc<dyn InferenceBackend>, ApiError> {
         let accelerator = self.hardware.best_accelerator();
         self.backends
@@ -3054,6 +3088,14 @@ impl AppState {
                 )
             })
     }
+}
+
+fn state_registry_divergence_error() -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "state_registry_divergence",
+        "the loaded model's backend no longer matches the registry; restart Newton to reconcile",
+    )
 }
 
 fn rejection_kind(rejection: &ClaimRejection) -> PlanErrorKind {
@@ -4044,6 +4086,69 @@ mod tests {
         assert!(env.state.scheduler.reservations().is_empty());
         assert!(env.state.loaded.read().await.is_none());
         env.cleanup();
+    }
+
+    #[tokio::test]
+    async fn state_registry_divergence_rejects_load_and_unload_until_restart() {
+        let env = TestEnv::new();
+        env.load().await;
+
+        // Force the divergence: state.loaded now holds a backend instance the
+        // registry does not. The registry is the source of truth; the cache
+        // is stale.
+        let stale: Arc<dyn InferenceBackend> = Arc::new(FlakyBackend::new());
+        {
+            let mut loaded = env.state.loaded.write().await;
+            let current = loaded.as_mut().expect("a model is loaded");
+            current.backend = stale;
+        }
+
+        // The load is rejected with a typed reason, the old model stays, and
+        // the row names the divergence.
+        let error = env.load_fails().await;
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "state_registry_divergence");
+        assert!(env.state.loaded.read().await.is_some());
+        let row = env
+            .state
+            .models
+            .list_plan_outcomes(10)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the rejection must own a row");
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.stage, "admission");
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some("state_registry_divergence")
+        );
+
+        // The unload is rejected for the same reason: taking the stale handle
+        // down would leave the registry's instance serving with no
+        // reservation.
+        let error = env.state.unload().await.unwrap_err();
+        assert_eq!(error.code, "state_registry_divergence");
+
+        // Next start: a fresh state rebuilds the cache from the registry and
+        // loads cleanly. The reconciliation is the restart.
+        let record = env.record.clone();
+        let model_path = env.model_path.clone();
+        let db_path = env.db_path.clone();
+        drop(env.state);
+        let store = ModelStore::open(&db_path).unwrap();
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(FlakyBackend::new()) as Arc<dyn InferenceBackend>);
+        let fresh = AppState::new(test_hardware(), backends, store, None);
+        fresh
+            .load_model(record, Profile::Balanced, None, false)
+            .await
+            .expect("a fresh state must load cleanly");
+        drop(fresh);
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 
     #[tokio::test]

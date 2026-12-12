@@ -271,6 +271,28 @@ adapter starts:
 The first `strata_poly` commit does not land with the exit criterion
 quietly reduced to "the ratio looked fine".
 
+### 9.5 `state.loaded` is a cache of the registry
+
+The switch path resolves the backend from the registry, so `state.loaded`
+is a cache, never the source of truth. The two can diverge — a crash, a
+partial unload, a reconciliation edge case — and a diverged cache must not
+be trusted. The health check proves identity, not just liveness, the same
+rule as `alias_matches` and the port-ownership check:
+
+- At load and at unload, the loaded handle and the registry's currently
+  selected backend must be the same object. If they are not, the operation
+  is rejected with the typed `state_registry_divergence` reason and nothing
+  is taken down or replaced. Taking a stale handle down would leave the
+  registry's instance serving with no reservation behind it.
+- Engine `off` is the exception: it force-stops unconditionally, because a
+  safety exit may never be blocked by a bookkeeping mismatch.
+- A restart reconciles by construction: a fresh state rebuilds the cache
+  from the registry, so the rejection heals without a migration.
+
+Test: `state_registry_divergence_rejects_load_and_unload_until_restart`
+forces the divergence, asserts the typed rejection on both paths and the
+admission row that names it, and asserts a fresh state loads cleanly.
+
 ## 10. Telemetry every phase must produce
 
 - `prompt_tokens`, `prompt_tokens_cached`, `ttft_ms` on every outcome row
