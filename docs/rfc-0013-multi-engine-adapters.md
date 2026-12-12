@@ -112,7 +112,8 @@ Exit test, all on this machine:
    - Record the cause beside the ratio when the backend exposes it:
      `weights_paged_in_bytes` or major page faults. Today llama.cpp exposes
      neither, so the ratio runs without the cause — a `strata_poly` run must
-     supply it, because a ratio without the cause is still a symptom.
+     supply it, because a ratio without the cause is still a symptom. §9.4
+     pins what happens if it cannot.
 
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
@@ -246,6 +247,29 @@ judge, with the two switch tests:
 `model_switch_estimate_overshoot_real_fits_succeeds_after_load` and
 `model_switch_estimate_overshoot_real_overflows_returns_typed_tokens_to_cut`.
 An estimate alone must never 400.
+
+### 9.4 The exit criterion's cause metric is part of the deliverable
+
+The Phase 1 exit test (§5) measures a ratio, `cold_ttft_after_idle /
+warm_ttft <= 2x`, and the ratio can be measured today. The cause cannot:
+`weights_paged_in_bytes` and major page faults are exposed by no backend
+Newton ships. A ratio without the cause is the symptom this project has
+refused to accept from the start, so the resolution is pinned before the
+adapter starts:
+
+- Preferred, and the bar for Phase 1: the `strata_poly` adapter must report
+  `weights_paged_in_bytes` (or major page faults) in the outcome row, even
+  when the value is zero on a fully resident tier. Zero from a pinned
+  resident tier is a measurement; a missing column is not. If the adapter
+  cannot report it, Phase 1 is not done.
+- Fallback, and it must be stated this plainly if it is ever taken: the
+  exit criterion is the ratio alone, and the cause is inferred from the
+  design — the resident tier exists and is configured — rather than
+  measured. That is a weaker bar. It may not be taken silently, and it may
+  not be taken while the ratio is the only number the run produces.
+
+The first `strata_poly` commit does not land with the exit criterion
+quietly reduced to "the ratio looked fine".
 
 ## 10. Telemetry every phase must produce
 
