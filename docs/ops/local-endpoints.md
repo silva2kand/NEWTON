@@ -12,7 +12,7 @@ inventory is a read instead of an hour of process archaeology. Probed
 | 18082 | uncensored engine | qwen4-35b-a3b-uncensored | — | — | — | — | down |
 | 18083 | llama.cpp b12977 | minicpm5-15b-a2-5b-uncensored | — | 65,536 | — | — | down (was the silent router fallback — fixed) |
 | 7421 | hermes-engine | ternary-27B + lanes | **64k claimed, model limit TBD** | — | **only when no qwen4 engine holds the card** | — | active; cold 36 s / warm 3.1 s at short prompts; 64k cold unmeasured |
-| 8422 | Newton API | 7 registered models; DSH used Nanbeige (2.4 GiB) | 75k if DSH points here | pre-ceiling build caps 32,768 → 65,536 after deploy | **Nanbeige at 75k q8_0: yes (~9.6 GiB)**; **35B at 75k q8_0: no (15.1 GiB), q4_0: marginal (~14.4 GiB)** | pending first deploy.cmd run | old build until deploy |
+| 8422 | Newton API | 7 registered models; DSH used Nanbeige (2.4 GiB) | 75k if DSH points here | **65,536 (deployed)** | **Nanbeige at 75k q8_0: yes (~9.6 GiB)**; **35B at 75k q8_0: no (15.1 GiB), q4_0: marginal (~14.4 GiB)** | git 424d8d9 build; newtond.exe 3c889d7f…992ced, Newton.exe a51e7897…e50697 | **deployed 2026-12-12; measured: refuses 79,985-token prompt with `context_overflow` at 65,536 (row 424, exact, 0.6 s) — Newton cannot serve 75k at this ceiling; DSH uses strata 18080** |
 | 8423 | llama-server (Newton's engine) | Newton's loaded model | follows Newton | — | — | — | follows Newton |
 | 8491 | OpenDot profile | Meta-Llama-3.1-8B Q4_K_M | unknown | unknown | unknown | — | **unknown — do not re-discover, measure** |
 | 8008 | hermes omni-router | llama-3.3-70b (OpenDot profile) | unknown | unknown | unknown | — | **unknown** |
@@ -35,10 +35,13 @@ inventory is a read instead of an hour of process archaeology. Probed
   (~15.1 GiB) and only marginally on q4_0. Architecture answer on the table:
   DSH's long-context path stays on strata 18080; Newton serves the smaller
   and pinned models. Decision with the deploy report.
-- **Prefill wall**: a 75k fresh prompt is minutes of prefill on the 35B class;
-  `ttft_ms` on the outcome row is the prefill measure. The background
-  compaction worker moves up in priority if DSH-at-75k is the target
-  workload.
+- **Prefill wall, MEASURED on the deployed binary**: a ~60-65k exact-token
+  prompt was ACCEPTED at the 65,536 ceiling and prefill ran past **600 s
+  without a first token** before the client disconnect cancelled it (row 421,
+  count_method exact). The keepalive kept the client from erroring; it did
+  not make the turn usable. The background compaction worker is on the
+  critical path for any agent loop at this prompt size, and it moves up in
+  priority relative to strata_poly.
 
 ## Decisions written down so they are not re-diagnosed
 
