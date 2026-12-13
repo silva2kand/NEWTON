@@ -57,9 +57,15 @@ inventory is a read instead of an hour of process archaeology. Probed
   post-load `wddm_spill_detected`). Smoke evidence in the outcome rows:
   positive Nanbeige load 200 with `admission_free_vram_bytes` 13.4 GiB and
   no spill; grow turn-2 reloaded and answered; grow under a held card
-  refused `insufficient_vram` in 0.2 s; a 78k prompt against a held card
-  refused `context_exceeds_memory` in 0.2 s with `largest_fitting_context`
-  5,155 and `tokens_to_cut` 60,381.
+  refused `insufficient_vram` in 0.2 s; a 70,666-token prompt against a held card
+  refused `context_exceeds_memory` in 0.2 s. Relabel note (was "78k"):
+  the prompt is 70,666 exact tokens; the gate ran at the requirement
+  clamped to the 65,536 performance ceiling (70,666 + 4,096 -> 65,536),
+  so `largest_fitting_context` 5,155 + `tokens_to_cut` 60,381 = 65,536 is
+  internally consistent — the smoke proves the fit gate at the 65,536
+  requirement. Prompts above the per-model ceiling are refused earlier,
+  by `context_overflow` before the fit gate (demonstrated live: exact
+  70,666, tokens_to_cut 5,130, context_limit 65,536).
 - **deploy.cmd must start the CUDA llama-server with --llama-cuda.** Between
   2026-12-12 and 2026-12-13 the deployed engine silently ran the CPU build
   (no VRAM claim, CPU-rate prefill); b32b935 pins the CUDA path
