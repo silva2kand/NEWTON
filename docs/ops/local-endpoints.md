@@ -49,11 +49,23 @@ inventory is a read instead of an hour of process archaeology. Probed
   reservation hermes makes). A plan sized to the prompt alone leaves no room
   for the answer; the grow path (a reload with the grown requirement) runs
   the same fit check.
-- **Newton's VRAM fit check is committed but NOT deployed.** e953ebd adds the
-  admission-time fit check (fresh probe, headroom max(card/10, 1 GiB), typed
-  `insufficient_vram` / `context_exceeds_memory`, post-load `wddm_spill_detected`).
-  The deployed newtond is still 424d8d9; the check goes live at the next
-  deploy, which also needs the smoke gate rerun.
+- **The VRAM fit check is DEPLOYED (2026-12-13).** newtond.exe
+  51988de1…992ced at git b32b935 runs the admission-time fit check (fresh
+  probe, headroom max(card/10, 1 GiB), `prompt_tokens + max_tokens`
+  requirement, the context ladder f16-target → q8_0-target → f16-floor →
+  q8_0-floor → typed refusal, grow-path reloads through the same gate, and
+  post-load `wddm_spill_detected`). Smoke evidence in the outcome rows:
+  positive Nanbeige load 200 with `admission_free_vram_bytes` 13.4 GiB and
+  no spill; grow turn-2 reloaded and answered; grow under a held card
+  refused `insufficient_vram` in 0.2 s; a 78k prompt against a held card
+  refused `context_exceeds_memory` in 0.2 s with `largest_fitting_context`
+  5,155 and `tokens_to_cut` 60,381.
+- **deploy.cmd must start the CUDA llama-server with --llama-cuda.** Between
+  2026-12-12 and 2026-12-13 the deployed engine silently ran the CPU build
+  (no VRAM claim, CPU-rate prefill); b32b935 pins the CUDA path
+  (`tools\llama.cpp12977-cuda-12.4\llama-server.exe --llama-cuda`) in the
+  start line and the rollback hints. A Newton whose engine holds no VRAM is
+  a CPU Newton — check compute-apps when generation feels 26x slow.
 - **Newton at 75k**: the committed ceiling is 65,536 — below DSH's 75k
   requirement. Nanbeige (DSH's Newton model) fits 75k on q8_0 KV (~9.6 GiB
   total) if the ceiling rises to ~78k; the 35B does not fit 75k on q8_0
