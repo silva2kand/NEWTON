@@ -72,49 +72,31 @@ inventory is a read instead of an hour of process archaeology. Probed
   (~15.1 GiB) and only marginally on q4_0. Architecture answer on the table:
   DSH's long-context path stays on strata 18080; Newton serves the smaller
   and pinned models. Decision with the deploy report.
-- **The 600 s prefill, DIAGNOSED (2026-12-13)**: row 421's prefill was not a
-  wall and not KV thrash — it was **VRAM oversubscription with silent WDDM
-  spill**. Row 420 (16 s earlier) recorded `admission_free_vram_bytes = 5.06
-  GiB` while the admitted 65,536 f16 plan needed ~13.4 GiB (11.0 GiB KV +
-  2.4 GiB weights); the card was shared with hermes's ternary-27B PTQ1 lane
-  and SmolVLM2 (and strata's 35B engine was resident overnight). llama.cpp
-  reduced the offload (`partial offload: 36 of 44 layers on GPU`, logged on
-  the identical reload) and Windows WDDM silently placed the overflow in
-  shared system memory — no allocation failure, just PCIe-throttled
-  everything. Measured on the identical 36/44 split: 33,347 est. tokens →
-  TTFT 110.4 s ≈ **302 tok/s** (vs 8,000+ tok/s for the same 3B on a free
-  card); row 421's inferred 65,000/600 s ≈ **108 tok/s** is the same regime
-  at twice the depth. Do not read hermes's 27B full-offload prefill
-  (~312 tok/s, 2026-12-13) as the same regime: the numbers match and the
-  causes do not. Row 421's 3B ran **26x below its own full-GPU rate** —
-  spill/split-dominated, and the fit check is the fix. A 27B at
-  ~312 tok/s is that model's normal full-GPU rate. Same number, unrelated
-  causes. Unloading Nanbeige dropped the card 16,088 → 5,749
-  MiB, confirming ~3 GiB of the claim never existed as real VRAM. Fix: the
-  admission-time VRAM fit check (reject with `context_exceeds_memory` when
-  KV + weights do not fit observed free VRAM) — the scheduler already had
-  the number and did not use it. Compaction stays critical-path for
-  turn-size prompts but is not the fix for this. strata's engine died in the
-  same window (autostart: "could not free GPU from hermes-engine … timed
-  out", started anyway) and was restarted via the flip script.
-
-## Decisions written down so they are not re-diagnosed
-
-- **Router substitution.** A request naming a specific model id whose engine
-  is down fails with typed `model_not_served` (503, Retry-After 20) and may
-  autostart the owning engine first; it is never answered by a different
-  model. The canonical id `qwen4-35b-a3b` deliberately means "whatever is
-  serving now" — that substitution is by design and is named in the response
-  body (`served_model` / `requested_model` / `fallback_reason`) and in the
-  `x-qwen4-*` headers. DSH should surface a banner when those name a model
-  other than the one it asked for.
-- **hermes cold start is an accepted cost.** The ternary-27B lane answers in
-  36 s cold (model load) and 3.1 s warm. A keep-alive or a resident pin is
-  not fundable: the qwen4 engines and the local lanes each want the whole
-  16 GB card, and hermes-engine deliberately yields its VRAM when a qwen4
-  engine is selected. A keep-alive would fight the flip for memory — the
-  exact ungoverned path to memory this project avoids. If hermes cold starts
-  ever matter, the fix is a governed warm-up after a flip, not a cron.
+- **The 600 s prefill, RE-DIAGNOSED (2026-12-13, second pass)**: row 421's
+  600 s prefill was **CPU-only inference**, not WDDM spill. The first
+  diagnosis blamed VRAM oversubscription, but the check that matters was
+  missed: which llama-server binary the deployed engine actually ran.
+  deploy.cmd started newtond with
+  `--llama-server tools\llama.cpp12977\llama-server.exe` — a CPU-only
+  build (no cublas/cudart/ggml-cuda in that directory) — while
+  `--llama-cuda` made newtond *declare* GPU offload it could not perform.
+  The scheduler planned GPU layers, the engine ignored them, and prefill
+  ran at CPU rates (~108 tok/s for the 3B is a normal CPU rate; row 421's
+  65k prompt at 600 s is arithmetic, not pathology). The morning
+  measurements that shaped the first diagnosis ran on a DIFFERENT instance
+  (the CUDA binary `b12977-cuda-12.4`, `-ngl 36`, started outside
+  deploy.cmd), which is why its 302 tok/s did not match row 421's 108
+  tok/s: same numbers, unrelated engines, and the first pass read them as
+  one engine. Corrected attributions: row 421 = CPU-only engine (a deploy
+  wart, fixed in b32b935 which pins the CUDA binary and `--llama-cuda`);
+  the 302 tok/s measurement = real CUDA partial offload on the other
+  instance, still evidence that partial splits crawl, but not row 421's
+  cause. The admission-time fit check remains correct and required — the
+  GPU path needs it — and row 420's 5.06 GiB `admission_free_vram_bytes`
+  stands as evidence the scheduler did not consult real free VRAM; but
+  "WDDM spill" is struck as row 421's cause. Lesson recorded: a capability
+  a config flag declares is not a capability the launched binary can
+  perform — verify the launched binary, not the flag.
 - **LiteLLM relays are retired (user decision, 2026-12-13).** Both relays
   (4000/4002) are removed from the endpoint map: their upstream
   `api.tokenjuice.ai` is NXDOMAIN, and "NXDOMAIN is not a slow upstream" —
