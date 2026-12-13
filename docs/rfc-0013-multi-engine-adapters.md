@@ -522,48 +522,62 @@ Newton ships. A ratio without the cause is the symptom this project has
 refused to accept from the start, so the resolution is pinned before the
 adapter starts:
 
-- Preferred, and the bar for Phase 1: the `strata_poly` adapter must report
-  `weights_paged_in_bytes` (or major page faults) in the outcome row, even
-  when the value is zero on a fully resident tier. Zero from a pinned
-  resident tier is a measurement; a missing column is not. If the adapter
-  cannot report it, Phase 1 is not done. Mechanism, pinned: no backend
-  cooperation is required — the adapter owns the engine's process tree
-  (Job Objects) and samples the subtree's IO counters around every run, so
-  `weights_paged_in_bytes` is the subtree's read-from-storage byte delta
-  for that run. mmap'd weights read through page faults land in that
-  counter; the value is defined the same way cold and warm, which is what
-  the ratio's cause comparison needs. Three interpretation rules pin what
-  the number means before the adapter is built:
-- What the number counts. The adapter launches the engine directly, so the
-  sampled tree is the engine and its workers. The counter is therefore
-  "read bytes by the `strata-poly` process tree": weight page-ins dominate
-  it, but tokenizer, config and log reads are in there too and are bounded
-  and identical cold-to-warm. The interpretation is storage-read
-  amplification of the engine tree across one run — the delta between cold
-  and warm is what carries the cause, not an absolute weights-byte claim.
-  It is never presented as "exactly the weights that were paged in".
+- Preferred, and the bar for Phase 1, **amended after the live probe
+  (2026-12-13)**: the cause metric is the engine's own expert split. The
+  original pin — `weights_paged_in_bytes` from the strata process tree's
+  IO counters — is dead on this engine, and the probe proved it: the
+  process tree's `ReadTransferCount` read 4.1 MiB total through load,
+  `VRAM` and a first `GEN`, while 12.9 GB of weights were being read,
+  because the engine mmap-reads its weights and Windows IO counters do
+  not see mmap page-ins. A counter that reads 4 MiB cold and 0 MiB warm
+  is not a cause metric; calling it one would be the row-421 class of
+  lie. The engine itself emits the cause: `DONE`'s `experts from VRAM`
+  of `experts` lookups (2,230 of 3,256 on the probe's first generation)
+  and its per-request stderr line ("prompt N tokens = X reused + Y read
+  in Z ms, M generated in W ms"). The adapter records, per row:
+  `experts_from_vram`, `experts_looked_up`, and the derived
+  `expert_residency_share` — the share of expert lookups the resident
+  tier served. The IO-counter delta is still recorded, as the labeled
+  secondary it is: "does not see mmap page-ins on this engine". Zero
+  from a fully resident tier is a measurement; a missing column is not.
+  If a future engine stops emitting the split, the fallback is the
+  original IO-counter mechanism with its mmap-blindness stated in the
+  row — never silently.
+  Three interpretation rules pin what the number means before the
+  adapter is built:
+- What the number counts. `expert_residency_share` counts expert lookups,
+  not bytes: the share of the generation's routed-expert lookups that
+  the VRAM tier served. It is never presented as "the weights that were
+  paged in" — mmap page faults are invisible to the counters Newton can
+  read, and the row says so wherever the IO delta appears.
 - What "cold" means. After any previous run the OS page cache holds the
-  weights, and Windows gives Newton no reliable per-file cache purge, so a
-  "cold" run that was actually warm is a real failure mode. The cold
+  weights, and Windows gives Newton no reliable per-file cache purge, so
+  a "cold" run that was actually warm is a real failure mode. The cold
   condition is: first generation after engine start, following at least
-  10 minutes idle with no runs — and `weights_paged_in_bytes` is recorded
-  on BOTH the cold and the warm row, so a reader can see whether the cache
-  was warm. A near-zero cold delta next to a near-zero warm delta proves
-  the cache was warm and that pair is not evidence about the resident
-  tier; the row says so instead of hiding it.
-- Sampling and lifetime. The counters are 64-bit and monotonic for the
-  process lifetime; the adapter samples at generation start and end, never
-  across the process lifetime, and an engine restart begins a new process
-  with fresh counters. Phase 1's magnitudes do not approach a wrap.
-
+  10 minutes idle with no runs — and `experts_from_vram` and
+  `experts_looked_up` are recorded on BOTH the cold and the warm row, so
+  a reader can see whether the resident tier was actually exercised
+  differently. A cold row whose split matches the warm row's proves the
+  tier was warm and that pair is not evidence about residency; the row
+  says so instead of hiding it.
+- Sampling and lifetime. The IO-counter delta, where it is recorded as
+  the secondary, is sampled at generation start and end, never across
+  the process lifetime; the counters are 64-bit and monotonic for the
+  process lifetime, and an engine restart begins a new process with
+  fresh counters. The expert split needs no sampling window: the engine
+  reports the whole generation's lookups in its `DONE`.
 - Fallback, and it must be stated this plainly if it is ever taken: the
   exit criterion is the ratio alone, and the cause is inferred from the
   design — the resident tier exists and is configured — rather than
   measured. That is a weaker bar. It may not be taken silently, and it may
   not be taken while the ratio is the only number the run produces.
 
-The first `strata_poly` commit does not land with the exit criterion
-quietly reduced to "the ratio looked fine".
+The exit criterion reads, and every report of it repeats: **cause from
+engine expert split; ratio from raw TTFTs; IO delta recorded as
+secondary (mmap-blind on this engine)**. The first `strata_poly` commit
+does not land with the exit criterion quietly reduced to "the ratio
+looked fine", and not with a cause metric that cannot see the paging
+it claims to explain.
 
 ### 9.5 `state.loaded` is a cache of the registry
 
