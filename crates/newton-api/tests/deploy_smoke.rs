@@ -127,6 +127,17 @@ async fn chat_loads_by_name_and_finishes() {
                  to the admission gate; rerun the smoke with the card free for \
                  the full chat proof. Body: {chat}"
             );
+            if let Some(marker) = std::env::var_os("NEWTON_SMOKE_SKIP_MARKER") {
+                if let Err(e) = std::fs::write(&marker, b"chat skipped: insufficient_vram") {
+                    // The test binary runs at the workspace's LOW integrity label and
+                    // cannot write outside it; a lost marker would make the deploy
+                    // line overstate the smoke, so the failure must be loud.
+                    eprintln!(
+                        "WARNING: could not record the chat-skip marker ({e}); 
+                         the deploy line will overstate this smoke run"
+                    );
+                }
+            }
             return;
         }
         panic!("chat failed with {status}: {chat}");

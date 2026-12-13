@@ -80,12 +80,21 @@ curl -s -o nul --max-time 2 http://127.0.0.1:8422/health
 if errorlevel 1 goto wait
 
 echo [deploy] smoke: the Rust deploy smoke against the running server...
-cmd /c build.cmd test --release -p newton-api --test deploy_smoke -- --ignored --test-threads 1
+set "SMOKE_SKIP=%~dp0target\deploy-smoke-skip.tag"
+set "NEWTON_SMOKE_SKIP_MARKER=%SMOKE_SKIP%"
+del "%SMOKE_SKIP%" 2>nul
+cmd /c build.cmd test --release -p newton-api --test deploy_smoke -- --ignored --test-threads 1 --nocapture
 if errorlevel 1 (
     echo [deploy] smoke failed: the deploy smoke test failed.
     goto smoke_failed
 )
-echo [deploy] smoke passed: engine up, model loads and chats, row says estimated, engine clean.
+set "SMOKE_NOTE=engine up, model loads and chats, row says estimated, engine clean."
+if exist "%SMOKE_SKIP%" (
+    del "%SMOKE_SKIP%"
+    echo [deploy] smoke: 4/5 passed, 1 SKIPPED - card held, chat proof deferred. Rerun the smoke with the card free.
+) else (
+    echo [deploy] smoke passed: 5/5 - !SMOKE_NOTE!
+)
 echo [deploy] DEPLOYED git=%SHA% newtond.exe=%ND_HASH% Newton.exe=%APP_HASH% - %SUBJECT%
 echo [deploy] rollback if ever needed: stop the API, then
 echo [deploy]   copy /y "%ROLLBACK_DIR%-newtond.exe" "target\release\newtond.exe"
