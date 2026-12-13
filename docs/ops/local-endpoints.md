@@ -17,8 +17,6 @@ inventory is a read instead of an hour of process archaeology. Probed
 | 8491 | OpenDot profile | Meta-Llama-3.1-8B Q4_K_M | unknown | unknown | unknown | — | **unknown — do not re-discover, measure** |
 | 8008 | hermes omni-router | llama-3.3-70b (OpenDot profile) | unknown | unknown | unknown | — | **unknown** |
 | 11434 | ollama | qwen2.5:7b-instruct et al. | unknown | unknown | unknown | — | **unknown** |
-| 4000 | LiteLLM relay | DeepSeek-V4.1-Flash via TokenJuice | — | — | — | — | **dead upstream** — `api.tokenjuice.ai` NXDOMAIN; retire or repoint |
-| 4002 | LiteLLM desktop relay | same upstream, claude-shaped names | — | — | — | — | **dead upstream**, same cause |
 
 ## Open items (not closed)
 
@@ -35,13 +33,26 @@ inventory is a read instead of an hour of process archaeology. Probed
   (~15.1 GiB) and only marginally on q4_0. Architecture answer on the table:
   DSH's long-context path stays on strata 18080; Newton serves the smaller
   and pinned models. Decision with the deploy report.
-- **Prefill wall, MEASURED on the deployed binary**: a ~60-65k exact-token
-  prompt was ACCEPTED at the 65,536 ceiling and prefill ran past **600 s
-  without a first token** before the client disconnect cancelled it (row 421,
-  count_method exact). The keepalive kept the client from erroring; it did
-  not make the turn usable. The background compaction worker is on the
-  critical path for any agent loop at this prompt size, and it moves up in
-  priority relative to strata_poly.
+- **The 600 s prefill, DIAGNOSED (2026-12-13)**: row 421's prefill was not a
+  wall and not KV thrash — it was **VRAM oversubscription with silent WDDM
+  spill**. Row 420 (16 s earlier) recorded `admission_free_vram_bytes = 5.06
+  GiB` while the admitted 65,536 f16 plan needed ~13.4 GiB (11.0 GiB KV +
+  2.4 GiB weights); the card was shared with hermes's ternary-27B PTQ1 lane
+  and SmolVLM2 (and strata's 35B engine was resident overnight). llama.cpp
+  reduced the offload (`partial offload: 36 of 44 layers on GPU`, logged on
+  the identical reload) and Windows WDDM silently placed the overflow in
+  shared system memory — no allocation failure, just PCIe-throttled
+  everything. Measured on the identical 36/44 split: 33,347 est. tokens →
+  TTFT 110.4 s ≈ **302 tok/s** (vs 8,000+ tok/s for the same 3B on a free
+  card); row 421's inferred 65,000/600 s ≈ **108 tok/s** is the same regime
+  at twice the depth. Unloading Nanbeige dropped the card 16,088 → 5,749
+  MiB, confirming ~3 GiB of the claim never existed as real VRAM. Fix: the
+  admission-time VRAM fit check (reject with `context_exceeds_memory` when
+  KV + weights do not fit observed free VRAM) — the scheduler already had
+  the number and did not use it. Compaction stays critical-path for
+  turn-size prompts but is not the fix for this. strata's engine died in the
+  same window (autostart: "could not free GPU from hermes-engine … timed
+  out", started anyway) and was restarted via the flip script.
 
 ## Decisions written down so they are not re-diagnosed
 
@@ -60,8 +71,11 @@ inventory is a read instead of an hour of process archaeology. Probed
   engine is selected. A keep-alive would fight the flip for memory — the
   exact ungoverned path to memory this project avoids. If hermes cold starts
   ever matter, the fix is a governed warm-up after a flip, not a cron.
-- **LiteLLM relays are pending a user decision**: repoint at a live upstream
-  or decommission. Until then they are known-dead, not "slow".
+- **LiteLLM relays are retired (user decision, 2026-12-13).** Both relays
+  (4000/4002) are removed from the endpoint map: their upstream
+  `api.tokenjuice.ai` is NXDOMAIN, and "NXDOMAIN is not a slow upstream" —
+  nothing to repoint, nothing to keep warm. If a relay is ever needed again
+  it is a new decision with a live upstream.
 - **Newton deploys** go through `deploy.cmd`: refuse while the window is
   open, stop the old stack, build release, restart, smoke-probe, print the
   deployed SHA. The deployed SHA is the claim; "the fix landed" is not.
