@@ -101,38 +101,108 @@ fn byte_maps() -> (HashMap<u8, char>, HashMap<char, u8>) {
     (byte_to_char, char_to_byte)
 }
 
+/// The pinned pattern a GGUF's `pre` name selects. `Err` when the name is
+/// absent (and the model type does not pin GPT-2) or unknown to the table.
+/// An unknown name is not an error for a pack-backed load: the pack's own
+/// tokenizer.json is then authoritative.
+fn pinned_pattern(pre: Option<&str>, model: Option<&str>) -> Result<&'static str, BpeError> {
+    match pre {
+        Some("qwen2") => Ok(QWEN2_PATTERN),
+        Some("gpt2") => Ok(GPT2_PATTERN),
+        Some(_) => Err(BpeError::Unsupported {
+            reason: "the GGUF's pre name has no pinned pattern; the pack's tokenizer.json must supply the pattern".to_string(),
+        }),
+        None => match model {
+            Some("gpt2") | Some("bpe") => Ok(GPT2_PATTERN),
+            _ => Err(BpeError::Unsupported {
+                reason: "no tokenizer.ggml.pre and no pinning model type".to_string(),
+            }),
+        },
+    }
+}
+
+/// Extract the pre-tokenizer pattern a pack's tokenizer.json declares: the
+/// regex of a Split step, the GPT-2 pattern for a ByteLevel step that still
+/// splits, or the first of those inside a Sequence. `Ok(None)` when the pack
+/// declares no pre-tokenizer at all; an unsupported shape is a refusal,
+/// because an unreadable pattern cannot be verified against the GGUF.
+pub fn pattern_from_tokenizer_json(value: &serde_json::Value) -> Result<Option<String>, BpeError> {
+    let Some(pre) = value.get("pre_tokenizer") else {
+        return Ok(None);
+    };
+    match pre {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(map) => {
+            let kind = map.get("type").and_then(serde_json::Value::as_str);
+            match kind {
+                Some("ByteLevel") => {
+                    let splits = map
+                        .get("use_regex")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    Ok(splits.then(|| GPT2_PATTERN.to_string()))
+                }
+                Some("Split") => {
+                    let regex = map
+                        .get("pattern")
+                        .and_then(|pattern| pattern.get("Regex"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| BpeError::Unsupported {
+                            reason: "the pack's Split pre-tokenizer has no Regex pattern"
+                                .to_string(),
+                        })?;
+                    Ok(Some(regex.to_string()))
+                }
+                Some("Sequence") => {
+                    let steps = map
+                        .get("pretokenizers")
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| BpeError::Unsupported {
+                            reason: "the pack's Sequence pre-tokenizer has no steps".to_string(),
+                        })?;
+                    for step in steps {
+                        if let Ok(Some(regex)) = pattern_from_tokenizer_json(step) {
+                            return Ok(Some(regex));
+                        }
+                        if matches!(step, serde_json::Value::Object(_)) {
+                            let kind = step.get("type").and_then(serde_json::Value::as_str);
+                            if kind.is_none() {
+                                return Err(BpeError::Unsupported {
+                                    reason: "an unreadable step in the pack's pre-tokenizer sequence"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(None)
+                }
+                _ => Err(BpeError::Unsupported {
+                    reason: "the pack's pre_tokenizer is a shape this reader does not know"
+                        .to_string(),
+                }),
+            }
+        }
+        _ => Err(BpeError::Unsupported {
+            reason: "the pack's pre_tokenizer is not an object".to_string(),
+        }),
+    }
+}
+
 impl Bpe {
+    /// Build a BPE from raw tokenizer metadata. `pre` selects the
     /// Build a BPE from raw tokenizer metadata. `pre` selects the
     /// pre-tokenizer pattern; a missing `pre` falls back to the GPT-2
     /// pattern only for a `gpt2`-type model, and an unknown `pre` is
-    /// refused " the pattern is the tokenizer's identity, not a default.
+    /// refused — the pattern is the tokenizer's identity, not a default.
     pub fn from_parts(parts: &TokenizerParts) -> Result<Bpe, BpeError> {
-        let pattern_source = match parts.pre.as_deref() {
-            Some("qwen2") => QWEN2_PATTERN,
-            Some("gpt2") => GPT2_PATTERN,
-            Some(other) => {
-                return Err(BpeError::Unsupported {
-                    reason: format!(
-                        "pre-tokenizer {other:?} has no pinned pattern; refusing to guess"
-                    ),
-                })
-            }
-            None => match parts.model.as_deref() {
-                Some("gpt2") | Some("bpe") => GPT2_PATTERN,
-                Some(other) => {
-                    return Err(BpeError::Unsupported {
-                        reason: format!(
-                            "model type {other:?} is not byte-level BPE; refusing to guess"
-                        ),
-                    })
-                }
-                None => {
-                    return Err(BpeError::Unsupported {
-                        reason: "no tokenizer.ggml.model and no tokenizer.ggml.pre".to_string(),
-                    })
-                }
-            },
-        };
+        let pattern_source = pinned_pattern(parts.pre.as_deref(), parts.model.as_deref())?;
+        Bpe::from_pattern(parts, pattern_source)
+    }
+
+    /// Build a BPE with an explicit pre-tokenizer pattern — the pack's own,
+    /// when its tokenizer.json carries one the GGUF's `pre` name does not
+    /// pin. The pack wins: its ids are what the engine was trained against.
+    pub fn from_pattern(parts: &TokenizerParts, pattern_source: &str) -> Result<Bpe, BpeError> {
         if parts.tokens.is_empty() {
             return Err(BpeError::Unsupported {
                 reason: "the vocabulary is empty".to_string(),
@@ -191,7 +261,7 @@ impl Bpe {
             ranks,
             added,
             pattern: Regex::new(pattern_source).map_err(|error| BpeError::Unsupported {
-                reason: format!("the pinned pattern failed to compile: {error}"),
+                reason: format!("the pre-tokenizer pattern failed to compile: {error}"),
             })?,
             byte_to_char,
             char_to_byte,
@@ -430,6 +500,25 @@ pub fn verify_pack_tokenizer(parts: &TokenizerParts, pack_dir: &Path) -> Result<
             },
         });
     }
+    // The pre-tokenizer: the pack's tokenizer.json is the source of truth
+    // for what the ids were trained against. When the GGUF's `pre` name
+    // pins a pattern and the pack's regex differs, the two metadata sources
+    // disagree, and that is a typed mismatch, not a silent choice. When the
+    // name is absent or unknown to the table, the pack's regex is
+    // authoritative and the caller records the absent or unpinned GGUF
+    // field.
+    if let Some(pack_pattern) = pattern_from_tokenizer_json(&value)? {
+        if let Ok(pinned) = pinned_pattern(parts.pre.as_deref(), parts.model.as_deref()) {
+            if pack_pattern != pinned {
+                return Err(BpeError::IdentityMismatch {
+                    detail: format!(
+                        "the pack's pre-tokenizer regex differs from what the GGUF's pre name {:?} pins",
+                        parts.pre
+                    ),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -626,7 +715,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let parts = vocab_with_merges(&[("\u{0120}", "h")], &["\u{0120}h"]);
-        let document = pack_document(&parts);
+        let document = pack_document(&parts, None);
         std::fs::write(dir.join("tokenizer.json"), &document).unwrap();
         assert!(
             matches!(verify_pack_tokenizer(&parts, &dir), Ok(())),
@@ -637,7 +726,7 @@ mod tests {
         let mut changed = parts.clone();
         let victim = changed.tokens.iter_mut().find(|t| **t == "x").unwrap();
         *victim = "y".to_string();
-        let document = pack_document(&changed);
+        let document = pack_document(&changed, None);
         std::fs::write(dir.join("tokenizer.json"), &document).unwrap();
         let error = verify_pack_tokenizer(&parts, &dir).expect_err("a changed token refuses");
         assert!(matches!(error, BpeError::IdentityMismatch { .. }), "{error}");
@@ -660,18 +749,98 @@ mod tests {
 
     /// A tokenizer.json that faithfully represents `parts`, built through the
     /// same shape the real packs use (vocab map + merge list).
-    fn pack_document(parts: &TokenizerParts) -> String {
+    fn pack_document(parts: &TokenizerParts, pre_pattern: Option<&str>) -> String {
         let mut vocab = serde_json::Map::new();
         for (id, token) in parts.tokens.iter().enumerate() {
             vocab.insert(token.clone(), serde_json::json!(id));
         }
         let merges: Vec<String> = parts.merges.clone();
-        serde_json::json!({
+        let mut document = serde_json::json!({
             "model": { "type": "BPE", "vocab": vocab, "merges": merges },
             "added_tokens": parts.added_tokens.iter()
                 .map(|content| serde_json::json!({ "content": content }))
                 .collect::<Vec<_>>(),
-        })
-        .to_string()
+        });
+        if let Some(pattern) = pre_pattern {
+            document["pre_tokenizer"] = serde_json::json!({
+                "type": "Split",
+                "pattern": { "Regex": pattern },
+            });
+        }
+        document.to_string()
+    }
+
+    #[test]
+    fn pack_regex_wins_when_the_gguf_pre_name_is_unknown() {
+        // The real Qwen4 case: the GGUF's pre name has no pinned pattern,
+        // and the pack's tokenizer.json carries the regex. The pack wins;
+        // the unknown GGUF name is recorded, not a refusal.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/bpe-pack-wins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parts = vocab_with_merges(&[("\u{0120}", "h")], &["\u{0120}h"]);
+        parts.pre = Some("qwen4".to_string());
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            pack_document(&parts, Some(QWEN2_PATTERN)),
+        )
+        .unwrap();
+        assert!(
+            matches!(verify_pack_tokenizer(&parts, &dir), Ok(())),
+            "an unknown GGUF pre name defers to the pack's regex"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pack_regex_disagreeing_with_a_pinned_gguf_pre_is_a_mismatch() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/bpe-pack-mismatch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parts = vocab_with_merges(&[("\u{0120}", "h")], &["\u{0120}h"]);
+        parts.pre = Some("qwen2".to_string());
+        // The pack's regex is the GPT-2 one while the GGUF pins qwen2: the
+        // two sources disagree, and that is a typed mismatch.
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            pack_document(&parts, Some(GPT2_PATTERN)),
+        )
+        .unwrap();
+        let error = verify_pack_tokenizer(&parts, &dir).expect_err("disagreement refuses");
+        assert!(matches!(error, BpeError::IdentityMismatch { .. }), "{error}");
+        assert!(error.to_string().contains("tokenizer_identity_mismatch"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pack_regex_matching_the_pinned_gguf_pre_passes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/bpe-pack-agree");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parts = vocab_with_merges(&[("\u{0120}", "h")], &["\u{0120}h"]);
+        parts.pre = Some("qwen2".to_string());
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            pack_document(&parts, Some(QWEN2_PATTERN)),
+        )
+        .unwrap();
+        assert!(matches!(verify_pack_tokenizer(&parts, &dir), Ok(())));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bpe_builds_with_the_pack_regex() {
+        // The real Qwen4 pack shape: a Sequence whose Split regex includes
+        // \p{M} and single-digit grouping. from_pattern must compile it and
+        // the round trip must hold.
+        let parts = vocab_with_merges(&[("\u{0120}", "h")], &["\u{0120}h"]);
+        let qwen4_style = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        let bpe = Bpe::from_pattern(&parts, qwen4_style).expect("the pack regex compiles");
+        let text = "caf\u{e9} \u{0915}\u{094d}\u{0937} 12345 rest";
+        let ids = bpe.encode(text).expect("encode");
+        assert_eq!(bpe.decode(&ids).unwrap(), text);
     }
 }

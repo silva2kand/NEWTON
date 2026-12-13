@@ -210,6 +210,27 @@ over, so four pins:
   percent estimate gate does not apply — count always, no round trip; the
   gate stays for HTTP backends that count through `/tokenize`.
 
+- The pre-tokenizer's source of truth is the pack's `tokenizer.json`, and the
+  GGUF's `tokenizer.ggml.pre` name is subordinate to it in code, not just
+  in prose. When the GGUF name pins a pattern (`qwen2`, `gpt2`) and the
+  pack's regex differs, the two metadata sources disagree, and that is a
+  typed `tokenizer_identity_mismatch` — not a silent choice of either. When
+  the GGUF name is absent, or unknown to the pinned table (the real
+  Qwen4 GGUF declares `pre = "qwen4"`), the pack's regex is authoritative
+  and the absent or unpinned GGUF field is recorded in the row; a pack
+  with no GGUF `pre` at all must not fail. A GGUF without a pack keeps
+  the pinned-name path and refuses with `tokenizer_unsupported` when the
+  name is unknown — it cannot claim `gguf_with_bpe` on a name the table
+  cannot honor. Tests: `pack_regex_wins_when_the_gguf_pre_name_is_unknown`,
+  `pack_regex_disagreeing_with_a_pinned_gguf_pre_is_a_mismatch`,
+  `pack_regex_matching_the_pinned_gguf_pre_passes`,
+  `bpe_builds_with_the_pack_regex`.
+- Counting cost, measured: the lookahead pre-tokenizer needs
+  `fancy-regex` (the `regex` crate refuses `(?!)`), and the count of a
+  75,901-token prompt took **277 ms** (274 tok/ms) on the target GGUF,
+  single-threaded, release build. Under the 500 ms bar named for this
+  measurement; recorded so the cost per `strata_poly` prompt is a number,
+  not an assumption. Test: `bpe_count_time_on_a_75k_prompt_is_measured`.
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
 Edge0 owns its own expert cache: `--expert-cache auto` with a
@@ -345,6 +366,14 @@ split is already covered one test per branch:
 `a_local_counter_counts_always_without_the_gate` (local counting counts a
 short prompt and the row says exact) and `short_prompt_does_not_call_tokenize`
 (no local counting keeps the gate). So `strata_poly` does not inherit the
+HTTP gate. The bridge from per-backend to per-format is written as the
+  temporary state it is: `strata_poly` declares `counts_locally = true`
+  because every `strata_poly` load is GGUF-with-BPE; the per-format
+  capability replaces the backend-level flag when a non-GGUF adapter
+  lands. Note the boundary this bridge sits on: a GGUF whose `pre` name
+  the pinned table does not know is not countable on GGUF metadata alone
+  (`pre = "qwen4"` today); with the pack present — and a `strata_poly`
+  load always carries the pack — the pack's own regex counts.
 HTTP gate.
 
 Model switch: exact count must be obtained without a full weight load when

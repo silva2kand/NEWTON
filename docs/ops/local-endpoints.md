@@ -103,6 +103,11 @@ inventory is a read instead of an hour of process archaeology. Probed
   "WDDM spill" is struck as row 421's cause. Lesson recorded: a capability
   a config flag declares is not a capability the launched binary can
   perform — verify the launched binary, not the flag. WDDM spill remains a real failure mode for CUDA engines, and row 421 does not disprove it — it is untested by this row: `wddm_spill_detected` (card holds <85% of claim) is still the telemetry that catches it, and the admission fit check is still what prevents it. Phrase to keep: row 421 was CPU-only inference; the WDDM-spill path is untested, and the fit check plus spill telemetry is what closes it. The row-era -ngl 0 observation is consistent with the CPU build (a CPU binary offloads nothing regardless of the flag) but was not independently retained — the only captured process, from 08:38, was the CUDA instance with -ngl 36; the missing CUDA DLLs and the CLI code are the proof that stands on its own.
+- **WDDM-spill telemetry: implemented, unit-tested, never observed live.**
+  `wddm_spill_detected` has not fired in production on this machine; the
+  failure mode is real for CUDA engines and is untested by row 421. The
+  next person reading a spill row should know whether the code path has
+  ever run: it has not, beyond its unit test.
 - **LiteLLM relays are retired (user decision, 2026-12-13).** Both relays
   (4000/4002) are removed from the endpoint map: their upstream
   `api.tokenjuice.ai` is NXDOMAIN, and "NXDOMAIN is not a slow upstream" —

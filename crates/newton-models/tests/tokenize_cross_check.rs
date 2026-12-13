@@ -59,3 +59,55 @@ fn tokenize_cross_check_against_llama_server_on_the_target_gguf() {
         mismatches.join("\n")
     );
 }
+
+/// Print a GGUF's pre-tokenizer identity (model type and `pre` name) with
+/// Newton's own reader. Probe: `NEWTON_GGUF_PROBE=<path> cargo test -p
+/// newton-models --test tokenize_cross_check -- --ignored gguf_pre`.
+#[test]
+#[ignore]
+fn print_gguf_pre_tokenizer_identity() {
+    let path = std::env::var_os("NEWTON_GGUF_PROBE")
+        .map(PathBuf::from)
+        .expect("set NEWTON_GGUF_PROBE to the gguf path");
+    let info = read_gguf_info(&path).expect("read the gguf");
+    let parts = info.tokenizer_parts.as_ref().expect("tokenizer metadata");
+    println!(
+        "model={:?} pre={:?} tokens={} merges={} added={}",
+        parts.model,
+        parts.pre,
+        parts.tokens.len(),
+        parts.merges.len(),
+        parts.added_tokens.len()
+    );
+    println!(
+        "counts_locally (gguf_with_bpe): {}",
+        newton_models::bpe::counts_locally(parts)
+    );
+}
+
+/// The per-prompt cost of local counting with a lookahead pre-tokenizer.
+/// `counts_locally = true` means every `strata_poly` prompt pays this and
+/// the 80 percent gate does not apply, so the number is recorded in RFC
+/// 0013 §5.2. Runs against the repo's target GGUF; no server needed.
+#[test]
+fn bpe_count_time_on_a_75k_prompt_is_measured() {
+    let gguf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/models/qwen2.5-3b-instruct-q4_k_m.gguf");
+    let info = read_gguf_info(&gguf).expect("read the target gguf");
+    let parts = info.tokenizer_parts.expect("tokenizer metadata");
+    let bpe = Bpe::from_parts(&parts).expect("the target gguf counts locally");
+
+    let unit = "The scheduler derives what memory actually holds, and the admission gate refuses a load the card cannot hold; the agent loop carries tens of thousands of tokens of system prompt. ";
+    let text = unit.repeat(2_300);
+    let start = std::time::Instant::now();
+    let ids = bpe.encode(&text).expect("encode");
+    let elapsed = start.elapsed();
+    println!(
+        "counted {} tokens from {} chars in {:.1} ms ({:.0} tok/ms)",
+        ids.len(),
+        text.len(),
+        elapsed.as_secs_f64() * 1000.0,
+        ids.len() as f64 / (elapsed.as_secs_f64() * 1000.0)
+    );
+    assert!(ids.len() > 70_000, "the prompt must be in the 75k class: {}", ids.len());
+}
