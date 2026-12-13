@@ -783,6 +783,44 @@ indicator. The pins:
   interval) and on the explicit Refresh verdicts button; the models table
   itself refreshes on demand. One probe per call, never cached across
   calls, so a staring operator cannot drive `nvidia-smi` in a loop.
+- **The stored reason carries the check's arithmetic, not the
+  operator's typing.** A `finalize_archive_reason` step runs after the
+  write-time check and before the write: `weights_bytes` becomes the
+  artifact's actual size and `usable_vram_bytes` becomes card total minus
+  the headroom rule on the same fresh probe the check used. The record
+  never says "18.2 GiB did not fit in the 6.03 GiB a busy card happened to
+  show". `measured_at` is the decision's timestamp and stays whatever the
+  caller fixed, so a scripted flip reruns byte-identical. Test:
+  `archive_reason_usable_vram_is_card_total_minus_headroom_not_free`.
+- **The archive decision is written once.** Archiving an already-archived
+  model whose reason is set is a no-op: the reason and its timestamp stay
+  byte-identical across deploy reruns, and profiles deactivate nothing a
+  second time. A correction goes through unarchive first, which is a
+  person's click. Test: `archiving_twice_keeps_the_first_reason`.
+- **`/v1/models` is the OpenAI shape and nothing else.** `{object: "list",
+  data: [...]}`, with no Newton-only key at the top level: a strict client
+  SDK reads it without surprises. Archived models answer at
+  `GET /v1/newton/models/archived` with their typed verdicts, and the
+  panel's archived section reads the same rows from the batch fits-here
+  snapshot. One documented exception inside `data`: an archived model that
+  is still loaded keeps its row, flagged `"archived": true`, until it
+  unloads. Tests: the `models_body` helper asserts the two-key shape on
+  every call, and `archived_model_is_not_listed_in_openai_models` pins
+  `data` free of unarchived-but-retired models.
+- **The bare-id freeze is verified against the live store, not assumed.**
+  The migration backfills bindings for names unique at migration time, so
+  twice-named artifacts hold no bare binding and archiving one frees
+  nothing. `GET /v1/newton/models/id-bindings` exposes the rows, the
+  deploy smoke asserts them (`deploy_smoke_id_bindings_freeze_the_bare_names`),
+  and the deploy report quotes them.
+- **The deploy order lives in deploy.cmd.** Tests → restart (the migration
+  runs at store open) → the archive flips (`tools/deploy/archive_flips.py`,
+  fixed timestamps, rerun-safe) → the deploy smoke. The smoke asserts the
+  flips are visible (`deploy_smoke_archived_flip_is_visible_in_openai_list`)
+  and that an archived artifact refuses with the typed reason and an
+  admission row (`deploy_smoke_archived_model_load_is_refused_with_typed_reason`).
+  The 5 s poll gate is panel-side; direct HTTP calls are never throttled,
+  so the smoke cannot race itself.
 - **Unload and engine off are pinned by tests, not by code reading.** The
   button decisions are extracted into `newton-desktop/engine-buttons.js`
   (pure, same pattern as `catalog-panel.js`), and `node --test

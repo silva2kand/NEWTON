@@ -79,6 +79,18 @@ if %tries% gtr 90 goto start_failed
 curl -s -o nul --max-time 2 http://127.0.0.1:8422/health
 if errorlevel 1 goto wait
 
+REM ---- 5b. The archive flips, BEFORE the smoke: the migration ran at
+REM server start, the flips write the two typed verdicts (rerun-safe: the
+REM store never rewrites a first reason and the timestamps are fixed), and
+REM the smoke then asserts the flips are visible. The order lives here, in
+REM the script, not in prose.
+echo [deploy] archive flips: the two typed verdicts (rerun-safe)...
+python tools\deploy\archive_flips.py
+if errorlevel 1 (
+    echo [deploy] archive flips failed: the flips did not land. See the FAIL line above.
+    goto smoke_failed
+)
+
 echo [deploy] smoke: the Rust deploy smoke against the running server...
 set "SMOKE_SKIP=%~dp0target\deploy-smoke-skip.tag"
 set "NEWTON_SMOKE_SKIP_MARKER=%SMOKE_SKIP%"
@@ -92,15 +104,15 @@ set "SMOKE_NOTE=engine up, model loads and chats, row says estimated, engine cle
 REM The chat test records its outcome in the marker. A MISSING marker is
 REM chat-proof-indeterminate: assume skipped, never passed.
 if not exist "%SMOKE_SKIP%" (
-    echo [deploy] smoke: 4/5 passed, 1 SKIPPED - chat proof indeterminate (no marker). Rerun the smoke with the card free.
+    echo [deploy] smoke: 7/8 passed, 1 SKIPPED - chat proof indeterminate (no marker). Rerun the smoke with the card free.
 ) else (
     %FIND% /C:"skipped" "%SMOKE_SKIP%" >nul
     if not errorlevel 1 (
         del "%SMOKE_SKIP%"
-        echo [deploy] smoke: 4/5 passed, 1 SKIPPED - card held, chat proof deferred. Rerun the smoke with the card free.
+        echo [deploy] smoke: 7/8 passed, 1 SKIPPED - card held, chat proof deferred. Rerun the smoke with the card free.
     ) else (
         del "%SMOKE_SKIP%"
-        echo [deploy] smoke passed: 5/5 - !SMOKE_NOTE!
+        echo [deploy] smoke passed: 8/8 - !SMOKE_NOTE!
     )
 )
 )

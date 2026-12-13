@@ -892,6 +892,20 @@ impl ModelStore {
     /// The reason is the fit verdict the person saw when they clicked.
     pub fn archive_model(&self, id: i64, reason: &ArchiveReason) -> Result<usize, ModelError> {
         let connection = self.lock()?;
+        // Write the reason once: an already-archived model with a recorded
+        // reason is a no-op, so a rerun cannot rewrite the decision's
+        // timestamp or arithmetic. A correction goes through unarchive
+        // first, which is a person's click.
+        let existing = connection
+            .prepare("SELECT archived, archive_reason FROM models WHERE id = ?1")?
+            .query_row(params![id], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .ok();
+        if let Some((true, Some(_))) = existing {
+            tracing::info!(model_id = id, "archive rerun is a no-op; the first reason stands");
+            return Ok(0);
+        }
         let reason_json = serde_json::to_string(reason).map_err(|error| {
             ModelError::Invalid(format!("cannot encode the archive reason: {error}"))
         })?;
@@ -3933,5 +3947,38 @@ mod tests {
         let (store, _db) = open_store();
         let error = store.archive_model(424_242, &ArchiveReason::UserRequested).unwrap_err();
         assert!(matches!(error, ModelError::RecordNotFound(_)), "{error}");
+    }
+
+    #[test]
+    fn archiving_twice_keeps_the_first_reason() {
+        // The deploy script reruns; the decision is written once. A second
+        // archive of an already-archived model changes nothing: the reason
+        // and its timestamp stay byte-identical, so "archived for 18.2 >
+        // 13.4 at 2026-12-13" does not quietly become a different time.
+        let path = unique_path("newton-store-archive-rerun", "gguf");
+        write_gguf(&path, "Rerun Archive", 8192, 32, 4096, 32);
+        let (store, _db) = open_store();
+        let model = store.import_gguf(&path).unwrap();
+
+        let first = ArchiveReason::DoesNotFitHardware {
+            weights_bytes: 19_534_297_600,
+            usable_vram_bytes: 14_384_062_464,
+            measured_at: 1_765_603_200,
+        };
+        assert_eq!(store.archive_model(model.id, &first).unwrap(), 0);
+
+        let second = ArchiveReason::DoesNotFitHardware {
+            weights_bytes: 19_534_297_600,
+            usable_vram_bytes: 14_384_062_464,
+            measured_at: 1_999_999_999,
+        };
+        let deactivated = store.archive_model(model.id, &second).unwrap();
+        assert_eq!(deactivated, 0, "the rerun deactivates nothing");
+        assert_eq!(
+            serde_json::to_string(&store.archive_reason(model.id).unwrap().unwrap()).unwrap(),
+            serde_json::to_string(&first).unwrap(),
+            "the first reason stands byte-identical"
+        );
+        assert_eq!(store.get(model.id).unwrap().archived, true);
     }
 }

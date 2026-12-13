@@ -1776,6 +1776,41 @@ impl AppState {
         Ok(())
     }
 
+    /// The reason as it is stored: the server's own arithmetic, not the
+    /// operator's typing. `DoesNotFitHardware`'s weights and usable VRAM are
+    /// replaced with the same numbers the write-time check used (the
+    /// artifact's actual weights, the card total minus the headroom rule on
+    /// a fresh probe), so the record never says "18.2 GiB did not fit in the
+    /// 6.03 GiB a busy card happened to show". `measured_at` is the
+    /// decision's timestamp and stays whatever the caller fixed, so a
+    /// scripted flip reruns byte-identical.
+    pub async fn finalize_archive_reason(
+        &self,
+        record: &ModelRecord,
+        reason: &ArchiveReason,
+    ) -> Result<ArchiveReason, ApiError> {
+        let ArchiveReason::DoesNotFitHardware {
+            measured_at,
+            ..
+        } = reason
+        else {
+            return Ok(reason.clone());
+        };
+        let snapshot = self
+            .fresh_snapshot()
+            .await
+            .unwrap_or_else(|| HardwareSnapshot::from_hardware(&self.hardware));
+        let usable = snapshot
+            .vram_total
+            .saturating_sub(newton_scheduler::memory::vram_headroom(&snapshot));
+        let weights = requirements(record, Profile::Performance).weights_bytes;
+        Ok(ArchiveReason::DoesNotFitHardware {
+            weights_bytes: weights,
+            usable_vram_bytes: usable,
+            measured_at: *measured_at,
+        })
+    }
+
     pub fn scheduler_summary(&self) -> Value {
         let reservations = self.scheduler.reservations();
         let claimed_vram: u64 = reservations
@@ -4259,6 +4294,69 @@ mod tests {
             .validate_archive_reason(&boundary, &reason)
             .await
             .expect("weights that fit but KV that cannot hold 4,096 tokens do not fit here");
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[tokio::test]
+    async fn archive_reason_usable_vram_is_card_total_minus_headroom_not_free() {
+        // Model 3 is archived while hermes holds the card. The stored reason
+        // must say "the weights did not fit in the card's usable VRAM", not
+        // "in the 0.34 GiB the busy card happened to show". The finalize
+        // step overwrites weights and usable with the same arithmetic the
+        // write-time check used; the caller's measured_at stands.
+        let db_path = test_dir().join(format!(
+            "newton-api-reason-freeze-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
+        let record = store.import_gguf(&fixture).unwrap();
+        let state = Arc::new(AppState::new(
+            test_hardware(),
+            BackendRegistry::new(),
+            store,
+            None,
+        ));
+        // The card is held: the fresh probe sees almost no free VRAM while
+        // the total is unchanged.
+        let inner = Arc::into_inner(state).expect("the test owns the state");
+        let mut held = test_hardware();
+        held.gpus[0].vram_free_bytes = Some(346 * 1024 * 1024);
+        let mut state = inner;
+        state.hardware_probe = {
+            let owned = held;
+            Arc::new(move || {
+                let owned = owned.clone();
+                Box::pin(async move { Ok(owned) })
+            })
+        };
+        let state = Arc::new(state);
+        let claimed = ArchiveReason::DoesNotFitHardware {
+            weights_bytes: 6 * GIB,
+            usable_vram_bytes: 5_063_548_928,
+            measured_at: 1_765_603_200,
+        };
+        let stored = state
+            .finalize_archive_reason(&record, &claimed)
+            .await
+            .unwrap();
+        let ArchiveReason::DoesNotFitHardware {
+            weights_bytes,
+            usable_vram_bytes,
+            measured_at,
+        } = stored
+        else {
+            panic!("the reason keeps its kind");
+        };
+        // The card's total minus the scheduler's headroom rule, not the
+        // busy reading.
+        assert_eq!(usable_vram_bytes, 7 * GIB);
+        // The artifact's actual weights, not the operator's claim.
+        assert_eq!(weights_bytes, record.size_bytes);
+        // The decision's timestamp stands.
+        assert_eq!(measured_at, 1_765_603_200);
         std::fs::remove_file(&db_path).ok();
     }
 

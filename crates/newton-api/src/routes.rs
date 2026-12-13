@@ -42,6 +42,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/styles.css", get(crate::desktop::styles))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
+        .route("/v1/newton/models/archived", get(openai::archived_models))
+        .route("/v1/newton/models/id-bindings", get(list_id_bindings))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/newton/cancel", post(cancel_generation))
         .route("/v1/newton/terminal/run", post(terminal_run))
@@ -1312,6 +1314,15 @@ async fn list_models(
     Ok(Json(state.models.list()?))
 }
 
+/// The bare-id freeze, inspectable: the smoke asserts these rows instead of
+/// assuming them, and the deploy report quotes them.
+async fn list_id_bindings(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let bindings = state.models.model_id_bindings()?;
+    Ok(Json(json!({ "bindings": bindings })))
+}
+
 #[derive(Debug, Deserialize)]
 struct ArchiveRequest {
     /// The typed verdict the person archived the model under: the archived
@@ -1617,12 +1628,14 @@ async fn archive_model(
     let Json(body) = body.ok_or_else(|| {
         ApiError::bad_request("an archive needs a typed reason: {\"reason\": {\"kind\": \"...\", ...}}")
     })?;
-    state.validate_archive_reason(&state.models.get(id)?, &body.reason).await?;
-    let profiles_deactivated = state.models.archive_model(id, &body.reason)?;
+    let record = state.models.get(id)?;
+    state.validate_archive_reason(&record, &body.reason).await?;
+    let reason = state.finalize_archive_reason(&record, &body.reason).await?;
+    let profiles_deactivated = state.models.archive_model(id, &reason)?;
     Ok(Json(json!({
         "archived": true,
         "id": id,
-        "reason": body.reason,
+        "reason": reason,
         "profiles_deactivated": profiles_deactivated,
     })))
 }

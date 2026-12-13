@@ -243,3 +243,212 @@ async fn engine_clean_after_run() {
     let engine = get_json(&client, "/v1/newton/engine").await;
     panic!("a run is still active after the chat: {engine}");
 }
+
+/// The archive flips ran before the smoke (deploy.cmd, step 5b), so the
+/// flipped models are gone from /v1/models and visible under
+/// /v1/newton/models/archived with their typed verdicts. /v1/models is the
+/// OpenAI shape and nothing else: {object, data}; a strict client SDK must
+/// never meet a Newton-only key. The ordering lives in deploy.cmd, not in
+/// prose; this test fails loud if the flips did not land before it.
+#[tokio::test]
+#[ignore]
+async fn deploy_smoke_archived_flip_is_visible_in_openai_list() {
+    let client = client();
+    let models = get_json(&client, "/v1/models").await;
+    let keys: Vec<String> = models
+        .as_object()
+        .expect("/v1/models is an object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["data".to_string(), "object".to_string()],
+        "/v1/models must be the OpenAI shape and nothing else: {models}"
+    );
+    let data = models
+        .get("data")
+        .and_then(Value::as_array)
+        .expect("/v1/models has no data array");
+    let ids: Vec<&str> = data
+        .iter()
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !ids.iter().any(|id| id.contains("IQ3_S")),
+        "the archived IQ3_S artifact is still advertised: {ids:?}"
+    );
+
+    // The archived endpoint carries the typed verdicts. The stored reason's
+    // arithmetic is the server's truth: weights = the artifact's actual
+    // size, usable = card total minus the headroom rule, measured_at = the
+    // flip script's fixed timestamp, not the time of this run.
+    let archived = get_json(&client, "/v1/newton/models/archived").await;
+    let archived = archived
+        .get("data")
+        .and_then(Value::as_array)
+        .expect("/v1/newton/models/archived has no data array");
+    assert!(
+        archived.len() >= 2,
+        "the two flips (model 3 and model 1) are missing: {archived:?}"
+    );
+    for row in archived {
+        let because = row
+            .get("archived_because")
+            .expect("an archived row without its reason");
+        let kind = because
+            .get("kind")
+            .and_then(Value::as_str)
+            .expect("the reason carries its kind");
+        if kind == "does_not_fit_hardware" {
+            assert_eq!(
+                because.get("measured_at").and_then(Value::as_i64),
+                Some(1_797_172_320),
+                "the flip's fixed timestamp did not survive: {because}"
+            );
+            let weights = because
+                .get("weights_bytes")
+                .and_then(Value::as_u64)
+                .expect("weights_bytes");
+            let usable = because
+                .get("usable_vram_bytes")
+                .and_then(Value::as_u64)
+                .expect("usable_vram_bytes");
+            assert!(
+                weights > usable,
+                "the stored arithmetic does not say the weights cannot fit: {because}"
+            );
+            assert!(
+                usable > 100 * 1024 * 1024,
+                "usable_vram_bytes looks like a busy-card free reading, not card total minus headroom: {because}"
+            );
+        } else {
+            assert_eq!(kind, "internal_fixture", "an unexpected flip kind: {kind}");
+        }
+    }
+
+    // The batch verdicts: one shared reading, every model. The 5 s poll
+    // gate is panel-side (fitsFetchDue in model-table.js); direct HTTP
+    // calls are never throttled, so the smoke cannot race itself.
+    let batch = get_json(&client, "/v1/newton/models/fits-here").await;
+    assert!(
+        batch.get("measured_at").and_then(Value::as_i64).is_some(),
+        "the batch carries one shared measured_at: {batch}"
+    );
+    let rows = batch
+        .get("models")
+        .and_then(Value::as_array)
+        .expect("the batch has no models array");
+    assert!(!rows.is_empty(), "the batch listed zero models");
+    for row in rows {
+        assert!(
+            row.get("verdict").and_then(Value::as_object).is_some(),
+            "every row carries its verdict: {row}"
+        );
+        assert!(
+            row.get("measured_at").is_none() && row.get("free_bytes").is_none(),
+            "the reading is shared at the top level, never per row: {row}"
+        );
+    }
+}
+
+/// An archived artifact refuses at chat admission with the typed reason and
+/// its own admission row.
+#[tokio::test]
+#[ignore]
+async fn deploy_smoke_archived_model_load_is_refused_with_typed_reason() {
+    let client = client();
+    let archived = get_json(&client, "/v1/newton/models/archived").await;
+    let archived_id = archived
+        .get("data")
+        .and_then(Value::as_array)
+        .expect("no archived array")
+        .iter()
+        .filter_map(|row| row.get("id").and_then(Value::as_str).map(String::from))
+        .find(|id| id.contains("IQ3_S"))
+        .expect("the archived IQ3_S artifact is missing; did the flips run?");
+
+    let refusal = client
+        .post(format!("{}/v1/chat/completions", base_url()))
+        .json(&serde_json::json!({
+            "model": archived_id,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false,
+            "max_tokens": 8,
+        }))
+        .send()
+        .await
+        .expect("the chat request did not answer");
+    assert_eq!(
+        refusal.status(),
+        reqwest::StatusCode::CONFLICT,
+        "an archived model must refuse with 409"
+    );
+    let body: Value = refusal.json().await.expect("the refusal is JSON");
+    assert_eq!(
+        body
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str),
+        Some("model_archived"),
+        "the refusal is not the typed archive refusal: {body}"
+    );
+
+    // The refusal owns an admission row.
+    let outcomes = get_json(&client, "/v1/newton/plan-outcomes").await;
+    let outcomes = outcomes.as_array().expect("plan-outcomes is an array");
+    let admission = outcomes
+        .iter()
+        .find(|row| {
+            row.get("stage").and_then(Value::as_str) == Some("admission")
+                && row.get("status").and_then(Value::as_str) == Some("rejected")
+                && row.get("error_kind").and_then(Value::as_str) == Some("model_archived")
+        })
+        .expect("the archived refusal wrote no admission row");
+    assert!(
+        admission.get("model_id").and_then(Value::as_i64).is_some(),
+        "the admission row names the refused model: {admission}"
+    );
+}
+
+/// The bare-id freeze, asserted against the live store instead of assumed:
+/// the unique name holds the bare binding, the twice-named artifacts hold
+/// none, and their ids carry the quant.
+#[tokio::test]
+#[ignore]
+async fn deploy_smoke_id_bindings_freeze_the_bare_names() {
+    let client = client();
+    let bindings = get_json(&client, "/v1/newton/models/id-bindings").await;
+    let bindings = bindings
+        .get("bindings")
+        .and_then(Value::as_object)
+        .expect("id-bindings is an object");
+    assert!(
+        bindings.contains_key("Qwen4-35B-A3B"),
+        "the unique name lost its bare binding: {bindings:?}"
+    );
+    assert!(
+        !bindings.contains_key("Qwen4-35B-A3B-Uncensored"),
+        "the twice-named artifacts bound the bare id; archiving one would free it for silent rebind: {bindings:?}"
+    );
+
+    // The twice-named artifacts answer under their quant labels; the bare
+    // Uncensored id must not leak into data.
+    let models = get_json(&client, "/v1/models").await;
+    let data = models
+        .get("data")
+        .and_then(Value::as_array)
+        .expect("/v1/models has no data array");
+    let ids: Vec<String> = data
+        .iter()
+        .filter_map(|row| row.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+    assert!(
+        ids.iter().any(|id| id == "Qwen4-35B-A3B-Uncensored@IQ2_XS"),
+        "the IQ2_XS artifact is not under its quant label: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|id| id == "Qwen4-35B-A3B-Uncensored"),
+        "the bare Uncensored id leaked into data: {ids:?}"
+    );
+}

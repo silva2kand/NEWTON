@@ -81,18 +81,17 @@ pub async fn list_models(
         .as_ref()
         .map(|loaded| loaded.record.id);
 
-    // Archived models are out of the OpenAI list: they refuse to load with
-    // `model_archived`, so advertising them would advertise a capability the
-    // engine will not perform. They answer under `archived`, with the
-    // verdict the person archived them under.
+    // The response is the OpenAI shape and nothing else: {object, data}.
+    // Archived models are out of it entirely; they answer under
+    // /v1/newton/models/archived with the verdict the person archived them
+    // under, so a strict client SDK never meets a key it did not expect.
     // An archived model that is still loaded keeps its id in `data` until
-    // it unloads: mid-stream retries resolve instead of dying with
-    // model_not_found. Archive is retirement, not termination.
-    let (active, archived): (Vec<&ModelRecord>, Vec<&ModelRecord>) = models
+    // it unloads, flagged `archived: true`: mid-stream retries resolve
+    // instead of dying with model_not_found. Archive is retirement, not
+    // termination.
+    let data: Vec<Value> = models
         .iter()
-        .partition(|model| !model.archived || loaded_id == Some(model.id));
-    let data: Vec<Value> = active
-        .iter()
+        .filter(|model| !model.archived || loaded_id == Some(model.id))
         .map(|model| {
             json!({
                 "id": public_model_id(model, &labels),
@@ -104,30 +103,53 @@ pub async fn list_models(
             })
         })
         .collect();
-    let mut archived_section = Vec::new();
-    for model in &archived {
-        let reason = state.models.archive_reason(model.id).ok().flatten();
-        let archived_because = match &reason {
-            Some(reason) => serde_json::to_value(reason).ok(),
-            None => None,
-        };
-        archived_section.push(json!({
-            "id": public_model_id(model, &labels),
-            "object": "model",
-            "created": model.imported_at,
-            "owned_by": "newton",
-            "archived": true,
-            "archived_because": archived_because,
-            "quantization": model.quantization,
-            "size_bytes": model.size_bytes,
-            "loaded": loaded_id == Some(model.id),
-        }));
-    }
 
     Ok(Json(json!({
         "object": "list",
         "data": data,
-        "archived": archived_section,
+    })))
+}
+
+/// The archived models, off the OpenAI path: id, the typed verdict, and the
+/// quant facts a future "would it fit now?" question needs.
+pub async fn archived_models(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let models = state.models.list()?;
+    let bindings = state.models.model_id_bindings()?;
+    let labels = model_id_labels(&models, &bindings);
+    let loaded_id = state
+        .loaded
+        .read()
+        .await
+        .as_ref()
+        .map(|loaded| loaded.record.id);
+    let data: Vec<Value> = models
+        .iter()
+        .filter(|model| model.archived)
+        .map(|model| {
+            let reason = state.models.archive_reason(model.id).ok().flatten();
+            let archived_because = match &reason {
+                Some(reason) => serde_json::to_value(reason).ok(),
+                None => None,
+            };
+            json!({
+                "id": public_model_id(model, &labels),
+                "object": "model",
+                "created": model.imported_at,
+                "owned_by": "newton",
+                "archived": true,
+                "archived_because": archived_because,
+                "quantization": model.quantization,
+                "size_bytes": model.size_bytes,
+                "loaded": loaded_id == Some(model.id),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
     })))
 }
 
@@ -2179,10 +2201,23 @@ mod tests {
     }
 
     async fn models_body(state: &Arc<AppState>) -> Value {
+        let body = openai_body(state, "/v1/models").await;
+        // The OpenAI shape and nothing else: a strict client SDK reads
+        // {object, data} and must never meet a Newton-only key.
+        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["data", "object"], "the response is object+data only: {body}");
+        body
+    }
+
+    async fn archived_body(state: &Arc<AppState>) -> Value {
+        openai_body(state, "/v1/newton/models/archived").await
+    }
+
+    async fn openai_body(state: &Arc<AppState>, uri: &str) -> Value {
         let response = crate::app(state.clone())
             .oneshot(
                 Request::builder()
-                    .uri("/v1/models")
+                    .uri(uri)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2218,14 +2253,16 @@ mod tests {
             .expect("the loaded archived model stays visible");
         assert_eq!(row["archived"], true);
         assert_eq!(row["loaded"], true);
-        assert!(body["archived"].as_array().unwrap().is_empty());
 
-        // Once it unloads, the id leaves `data` for the archived section.
+        // Once it unloads, the id leaves `data` for the archived endpoint.
         *state.loaded.write().await = None;
         let body = models_body(&state).await;
         let data = body["data"].as_array().unwrap();
         assert!(data.iter().all(|entry| entry["id"] != record.name));
-        let archived = body["archived"].as_array().unwrap();
+        let archived = archived_body(&state).await["data"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(archived.len(), 1);
         cleanup(state, &db_path);
     }
@@ -2319,7 +2356,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         let body = models_body(&state).await;
-        assert!(body["archived"].as_array().unwrap().is_empty());
+        assert!(
+            archived_body(&state).await["data"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "the unarchive empties the archived endpoint"
+        );
         assert!(
             body["data"]
                 .as_array()
@@ -2410,7 +2453,12 @@ mod tests {
             data.iter().any(|entry| entry["id"] == record.name),
             "an unarchived model is listable again: {data:?}"
         );
-        assert!(body["archived"].as_array().unwrap().is_empty());
+        assert!(
+            archived_body(&state).await["data"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         // Loadability: the chat no longer refuses with model_archived. The
         // mock registry loads it and the answer is 200.
@@ -2450,8 +2498,8 @@ mod tests {
         let reason = ArchiveReason::DoesNotFitHardware { weights_bytes: 19_534_297_600, usable_vram_bytes: 14_384_062_464, measured_at: 1_765_603_200 };
         state.models.archive_model(record.id, &reason).unwrap();
 
-        let body = models_body(&state).await;
-        let archived = body["archived"].as_array().unwrap();
+        let body = archived_body(&state).await;
+        let archived = body["data"].as_array().unwrap();
         assert_eq!(archived.len(), 1, "the archived section lists the model");
         assert_eq!(archived[0]["id"], record.name);
         assert_eq!(archived[0]["archived"], true);
