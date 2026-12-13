@@ -69,7 +69,7 @@ REM chats once: that verifies the count gate (a short prompt must say
 REM estimated and never call /tokenize), the outcome row, and a clean engine
 REM after the run. A deploy must not silently do a minutes-long 35B load.
 echo [deploy] starting the API...
-start "newton-api" /min /d "%~dp0" cmd /c build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe ^< NUL ^> data\launcher.log 2^>^&1
+start "newton-api" /min /d "%~dp0" cmd /c build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977-cuda-12.4\llama-server.exe --llama-cuda ^< NUL ^> data\launcher.log 2^>^&1
 
 set /a tries=0
 :wait
@@ -127,20 +127,20 @@ echo [deploy] DEPLOYED git=%SHA% newtond.exe=%ND_HASH% Newton.exe=%APP_HASH% - %
 echo [deploy] rollback if ever needed: stop the API, then
 echo [deploy]   copy /y "%ROLLBACK_DIR%-newtond.exe" "target\release\newtond.exe"
 echo [deploy]   copy /y "%ROLLBACK_DIR%-Newton.exe" "target\release\Newton.exe"
-echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe"
+echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977-cuda-12.4\llama-server.exe --llama-cuda"
 exit /b 0
 
 :smoke_failed
 echo [deploy] smoke failed. Rollback if needed:
 echo [deploy]   copy /y "%ROLLBACK_DIR%-newtond.exe" "target\release\newtond.exe"
 echo [deploy]   copy /y "%ROLLBACK_DIR%-Newton.exe" "target\release\Newton.exe"
-echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe"
+echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977-cuda-12.4\llama-server.exe --llama-cuda"
 exit /b 1
 
 :start_failed
 echo [deploy] the API did not come up within 90 s; check data\n.log. Rollback:
 echo [deploy]   copy /y "%ROLLBACK_DIR%-newtond.exe" "target\release\newtond.exe"
-echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe"
+echo [deploy]   start "newton-api" /min cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977-cuda-12.4\llama-server.exe --llama-cuda"
 exit /b 1
 
 :build_failed
