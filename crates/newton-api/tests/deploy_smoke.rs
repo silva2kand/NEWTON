@@ -179,11 +179,13 @@ fn write_marker(marker: &std::path::Path, content: &str) -> Result<(), std::io::
 }
 
 /// The short-prompt row must say count_method estimated: the count gate
-/// answered locally and never called a backend /tokenize. When the card is
-/// held, the chat test's load is refused at admission and the newest row is
-/// that typed refusal instead — also a row the pipeline wrote, so accept
-/// either. The row closes a beat after the HTTP answer, so poll for it
-/// instead of racing it.
+/// answered locally and never called a backend /tokenize. The chat row is
+/// the newest GENERATE-stage row, not the absolute newest: the archive
+/// smoke legitimately writes admission-stage refusal rows after the chat.
+/// When the card is held, the chat test's load is refused at admission and
+/// the newest row is that typed insufficient_vram refusal instead — also a
+/// row the pipeline wrote, so accept either. The row closes a beat after
+/// the HTTP answer, so poll for it instead of racing it.
 #[tokio::test]
 #[ignore]
 async fn newest_row_says_estimated() {
@@ -192,26 +194,32 @@ async fn newest_row_says_estimated() {
         let outcomes = get_json(&client, "/v1/newton/plan-outcomes").await;
         let rows = outcomes.as_array().expect("plan-outcomes is not an array");
         if let Some(newest) = rows.first() {
-            match newest.get("count_method").and_then(Value::as_str) {
+            let outcome = newest.get("outcome").and_then(Value::as_str);
+            let error_kind = newest.get("error_kind").and_then(Value::as_str);
+            if outcome == Some("rejected") && error_kind == Some("insufficient_vram") {
+                eprintln!(
+                    "NOTE: the newest row is the typed insufficient_vram                      refusal from the held-card load, not a chat row"
+                );
+                return;
+            }
+        }
+        let chat_row = rows.iter().find(|row| {
+            row.get("stage").and_then(Value::as_str) == Some("generate")
+        });
+        if let Some(chat_row) = chat_row {
+            match chat_row.get("count_method").and_then(Value::as_str) {
                 Some("estimated") => return,
                 other => {
-                    let outcome = newest.get("outcome").and_then(Value::as_str);
-                    let error_kind = newest.get("error_kind").and_then(Value::as_str);
-                    if outcome == Some("rejected") && error_kind == Some("insufficient_vram") {
-                        eprintln!(
-                            "NOTE: the newest row is the typed insufficient_vram \
-                             refusal from the held-card load, not a chat row"
-                        );
-                        return;
-                    }
-                    eprintln!("newest row count_method is {other:?}; polling for the chat row");
+                    eprintln!("newest chat row count_method is {other:?}; polling for the chat row");
                 }
             }
+        } else {
+            eprintln!("no generate-stage row yet; polling");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let outcomes = get_json(&client, "/v1/newton/plan-outcomes").await;
-    panic!("the newest outcome row never said count_method estimated: {outcomes:?}");
+    panic!("the newest chat row never said count_method estimated: {outcomes:?}");
 }
 
 /// The pin: a marker write that fails cannot read as a proven chat. The
