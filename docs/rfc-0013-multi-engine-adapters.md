@@ -408,13 +408,23 @@ Landed after that (commits after 4b509a9, tested):
   card is tens of seconds warm and minutes cold, so the busy hint is the
   slow-engine value. The grow-429 test now pins the header.
 
-Still open for Phase 1, in order: the live registration end to end
-through newtond (the launcher-side registration and its gate are tested;
-a real load of the Qwen4 pack through newtond has not run yet) and the
-exit probe's live run (cold/warm ratio from raw TTFTs, cause from the
-engine's expert split, the cold condition from a byte-identical copy at
-an untouched path per the cold-copy spec). The exit-criterion arithmetic
-is done when the probe says so, not before.
+The exit criterion splits (2026-12-13, the probe's architectural
+finding): **the explicit expert tier and the OS page cache compete for
+the same job, and the explicit tier wins only under memory pressure.**
+On this 127 GiB machine the OS cache is the cache -- the cold-TTFT
+claim is not failed here, it is ill-posed: no measurement can establish
+the cold condition. Phase 1's exit closes on the lower-bound claim,
+measured (record: `docs/ops/exit-probe-2026-12-13.json`): a resident
+tier of 4.6 percent of routed experts served 47-69 percent of first-`T`
+lookups; prefill ran 425-510 tok/s at the profile's fit with
+`vram_free_at_probe` 4.2 GiB and the caveat recorded. Phase 1.5 carries
+the cold claim to a memory-constrained machine: **cold TTFT <= 2x warm
+where the OS cache cannot hold the model** -- the A5000 laptop with the
+other models live, or a memory-constrained VM.
+
+Still open for Phase 1: the live registration end to end through newtond
+(the launcher-side registration and its gate are tested; a real load of
+the Qwen4 pack through newtond has not run yet).
 
 Error mapping: the engine's `ERR <message>` replies map to typed reasons —
 `wrong_model_family` for the observed "is a 'llama' model, which this engine
@@ -1023,3 +1033,40 @@ measured, and what it refuses to claim:
   secondary axis is not measurable on this engine binary. The DFlash2
   `SpeculativePlan` work targets the llama.cpp path and later engine
   versions.
+
+The probe's capability findings are declarations the adapter must make,
+because the engine's flags do not mean what they say:
+
+- **`spec_disabled_honored: false` on 0.1.66.** The engine drafted in
+  every run including the `--no-draft` ones; the flag is accepted and
+  inert (`--mtp off` exits code 2). The adapter declares the capability
+  honestly, records `spec_source_observed` from `DONE`'s draft counters
+  (what the engine chose, never the flag), and a request for
+  `SpeculativePlan.enabled = false` against this engine is refused at
+  admission with typed `spec_disabled_not_honored` -- Newton never turns
+  speculation off silently, and here it cannot turn it off at all.
+- **The lossless claim becomes three fields, not one:**
+  `lossless_claimed` (from the drafter's docs), `lossless_verified`
+  (true only when a baseline run and a spec-path run reproduce the same
+  output), and `deterministic_at_temp_zero` (true only when three
+  identical greedy runs match). On 0.1.66 all three are false: measured,
+  not assumed. The single `lossless: bool` retires from the plan.
+- **`prompt + max_new <= context` is enforced client-side.** `gen_with`
+  pre-checks and returns typed `prompt_plus_max_exceeds_context` with
+  `prompt_tokens`, `max_new`, `context`, `tokens_to_cut` -- the same
+  shape as the admission `context_overflow` body, so an agent retries
+  the same way. The engine's own ERR is the backstop, not the contract.
+- **The measurement-harness rule, earned the hard way.** This session
+  caught six "the tool did not do what it said" failures by live test
+  and none by review: the CPU deploy with `--llama-cuda`, the router's
+  silent MiniCPM fallback, `--mock`, the vacuous tasklist polls, the
+  flip matcher reading a key, and the probe harness that reported
+  "engine silent" while never having sent the `GEN`. The rule: every
+  measurement harness carries a self-test that proves it sent the
+  command before the measurement counts --
+  `probe_harness_sends_gen_before_reading` (a scripted engine that
+  answers `ERR` on no-`GEN`; the harness must fail with
+  `gen_not_sent` if it reads before writing) and
+  `probe_harness_stall_returns_prefill_stalled` (a scripted engine that
+  emits `READY` then silence; the harness returns `prefill_stalled`
+  within the 120 s cap, never hangs).
