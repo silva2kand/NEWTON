@@ -163,6 +163,14 @@ impl CountMethod {
     }
 }
 
+/// The reply budget a chat admission reserves when the client did not name
+/// `max_tokens`. Prompt tokens alone are half of a context requirement: a
+/// plan sized to the prompt leaves nothing for the answer, and generation
+/// either truncates at `finish_reason: length` or grows the KV mid-flight
+/// and spills. hermes reserves the same 4,096 for its lanes, which is why a
+/// 65,536 request reports a 61,440 window there.
+const DEFAULT_REPLY_BUDGET_TOKENS: u32 = 4_096;
+
 /// Grow the context when the loaded plan is too small for the prompt. A model
 /// loaded with the balanced profile stops at 8192 tokens, and a client can
 /// send more. When the request named a model, grow only that model. Returns
@@ -171,6 +179,7 @@ async fn ensure_context_for_prompt(
     state: &Arc<AppState>,
     messages: &[ChatMessage],
     target: Option<i64>,
+    reply_budget: u32,
 ) -> Result<CountMethod, ApiError> {
     let Some(loaded) = ({ state.loaded.read().await.clone() }) else {
         return Ok(CountMethod::Estimated);
@@ -238,6 +247,10 @@ async fn ensure_context_for_prompt(
         );
     }
     let profile = profile_for_prompt(&loaded.record, needed);
+    // The grow is a load: the required context is the prompt plus the room
+    // the answer needs, so the same fit gate that refuses an oversized first
+    // load refuses an oversized tenth turn before the KV ever moves.
+    let required = needed.saturating_add(reply_budget);
     if state.active_generation_count() > 0 {
         // A 409 reads as fatal to an agent client; a 429 with `Retry-After`
         // is the one error every framework retries.
@@ -257,8 +270,16 @@ async fn ensure_context_for_prompt(
         profile = profile.as_str(),
         "reloading the model with a larger context"
     );
+    let performance = newton_models::target_context(&loaded.record, Profile::Performance)
+        .min(loaded.max_context_fit_tokens);
     state
-        .load_model(loaded.record.clone(), profile, None, false)
+        .load_model_for_prompt(
+            loaded.record.clone(),
+            profile,
+            None,
+            false,
+            required.min(performance),
+        )
         .await?;
     Ok(method)
 }
@@ -270,6 +291,7 @@ async fn load_requested_model(
     state: &Arc<AppState>,
     requested: Option<&str>,
     needed: u32,
+    reply_budget: u32,
 ) -> Result<Option<i64>, ApiError> {
     let Some(requested) = requested.map(str::trim).filter(|name| !name.is_empty()) else {
         return Ok(None);
@@ -331,6 +353,7 @@ async fn load_requested_model(
     // Keep the context a long prompt needed, capped by what this model can
     // hold, so a switch after one long prompt does not drop back to 8,192.
     let wanted = needed
+        .saturating_add(reply_budget)
         .max(state.prompt_context_floor())
         .min(newton_models::target_context(&target, Profile::Performance));
     // The target model's tokenizer is not loaded yet, so the count stays an
@@ -722,13 +745,18 @@ pub async fn chat_completions(
     // before the engine gate, because a load takes the engine write lock.
     let needed = estimated_prompt_tokens(&messages);
     state.note_prompt_context(needed);
+    // The client's own reply budget, else the default reservation. Prompt
+    // tokens alone are half of a context requirement.
+    let reply_budget = max_tokens.unwrap_or(DEFAULT_REPLY_BUDGET_TOKENS);
     let mut attempt = 0u8;
     let mut count_used = CountMethod::Estimated;
     let (engine, loaded) = loop {
-        let target = load_requested_model(&state, model.as_deref(), needed).await?;
+        let target = load_requested_model(&state, model.as_deref(), needed, reply_budget).await?;
         // A model loaded with a small context must grow before it can read a
         // long prompt. This also covers a profile the user chose by hand.
-        if ensure_context_for_prompt(&state, &messages, target).await? == CountMethod::Exact {
+        if ensure_context_for_prompt(&state, &messages, target, reply_budget).await?
+            == CountMethod::Exact
+        {
             count_used = CountMethod::Exact;
         }
 

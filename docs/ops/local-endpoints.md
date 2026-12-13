@@ -11,7 +11,7 @@ inventory is a read instead of an hour of process archaeology. Probed
 | 18081 | PolyStrata | qwen4-35b-a3b-ud-iq2_xs | — | — | — | engine-poly 0.1.66 | down |
 | 18082 | uncensored engine | qwen4-35b-a3b-uncensored | — | — | — | — | down |
 | 18083 | llama.cpp b12977 | minicpm5-15b-a2-5b-uncensored | — | 65,536 | — | — | down (was the silent router fallback — fixed) |
-| 7421 | hermes-engine | ternary-27B + lanes | **64k VERIFIED (trained 262,144)** | — | **only when no qwen4 engine holds the card** | — | 2026-12-13: trained context 262,144 (GGUF qwen35.context_length) — 64k is configuration, not a model limit; served 65,536 ctx q8_0 KV full offload cold in 24.4 s; 55k-token prompt TTFT 176.2 s (~312 tok/s prefill), identical prompt cached TTFT 421 ms; card 13,980/16,384 with the qwen4 engine resident; hermes reports a 61,440 window for a 65,536 request |
+| 7421 | hermes-engine | ternary-27B + lanes | **64k VERIFIED (trained 262,144)** | — | **only when no qwen4 engine holds the card** | — | 2026-12-13: trained context 262,144 (GGUF qwen35.context_length) — 64k is configuration, not a model limit; served 65,536 ctx q8_0 KV full offload cold in 24.4 s; 55k-token prompt TTFT 176.2 s (~312 tok/s prefill), identical prompt cached TTFT 421 ms; card 13,980/16,384 with the qwen4 engine resident; hermes reports a 61,440 window for a 65,536 request — that gap is hermes's own reply reservation (`_slot_window`: per-slot window minus `min(per_slot/2, 4096)` = 65,536 − 4,096 reply budget), not a model or config clamp |
 | 8422 | Newton API | 7 registered models; DSH used Nanbeige (2.4 GiB) | 75k if DSH points here | **65,536 (deployed)** | **Nanbeige at 75k q8_0: yes (~9.6 GiB)**; **35B at 75k q8_0: no (15.1 GiB), q4_0: marginal (~14.4 GiB)** | git 424d8d9 build; newtond.exe 3c889d7f…992ced, Newton.exe a51e7897…e50697 | **deployed 2026-12-12; measured: refuses 79,985-token prompt with `context_overflow` at 65,536 (row 424, exact, 0.6 s) — Newton cannot serve 75k at this ceiling; DSH uses strata 18080** |
 | 8423 | llama-server (Newton's engine) | Newton's loaded model | follows Newton | — | — | — | follows Newton |
 | 8491 | OpenDot profile | Meta-Llama-3.1-8B Q4_K_M | unknown | unknown | unknown | — | **unknown — do not re-discover, measure** |
@@ -38,6 +38,17 @@ inventory is a read instead of an hour of process archaeology. Probed
   deliberately. Not solved: the yield itself can still time out; the honest
   state is "refuse, don't spill". The card holder on 2026-12-13 was
   hermes-engine's ternary-bonsai-2-5-27b-uncensored-ptq1-0 lane.
+- **The admission probe is fresh in production, static in tests.** Production
+  probes the machine at every admission; Newton never caches that reading
+  across calls. Unit tests inject a static snapshot for determinism
+  (`cfg!(test)` in `AppState::new`). Do not "optimize" the probe back into a
+  snapshot — that reintroduces the stale-startup-snapshot bug that admitted
+  row 421.
+- **The reply budget is part of a context requirement.** Admission requires
+  `prompt_tokens + max_tokens` (client value, else 4,096 — the same
+  reservation hermes makes). A plan sized to the prompt alone leaves no room
+  for the answer; the grow path (a reload with the grown requirement) runs
+  the same fit check.
 - **Newton's VRAM fit check is committed but NOT deployed.** e953ebd adds the
   admission-time fit check (fresh probe, headroom max(card/10, 1 GiB), typed
   `insufficient_vram` / `context_exceeds_memory`, post-load `wddm_spill_detected`).
@@ -61,7 +72,12 @@ inventory is a read instead of an hour of process archaeology. Probed
   everything. Measured on the identical 36/44 split: 33,347 est. tokens →
   TTFT 110.4 s ≈ **302 tok/s** (vs 8,000+ tok/s for the same 3B on a free
   card); row 421's inferred 65,000/600 s ≈ **108 tok/s** is the same regime
-  at twice the depth. Unloading Nanbeige dropped the card 16,088 → 5,749
+  at twice the depth. Do not read hermes's 27B full-offload prefill
+  (~312 tok/s, 2026-12-13) as the same regime: the numbers match and the
+  causes do not. Row 421's 3B ran **26x below its own full-GPU rate** —
+  spill/split-dominated, and the fit check is the fix. A 27B at
+  ~312 tok/s is that model's normal full-GPU rate. Same number, unrelated
+  causes. Unloading Nanbeige dropped the card 16,088 → 5,749
   MiB, confirming ~3 GiB of the claim never existed as real VRAM. Fix: the
   admission-time VRAM fit check (reject with `context_exceeds_memory` when
   KV + weights do not fit observed free VRAM) — the scheduler already had

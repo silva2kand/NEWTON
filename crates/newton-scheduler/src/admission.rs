@@ -464,62 +464,78 @@ impl ResourceScheduler for AdmissionScheduler {
             );
         }
 
-        // The fit gate for a load that named a required context: the full
-        // requirement - every layer's weights and the whole KV cache at the
-        // required context - must fit the fresh free VRAM minus headroom
-        // before any placement is attempted. A plan that "fits" only by
-        // splitting layers across PCIe is the 600 s prefill pathology
-        // (row 421, 2026-12-12): the claim is arithmetically honest and the
-        // prefill still runs at CPU rates. A load without a required context
-        // keeps the fit loop's own reduction floor.
-        let mut kv_per_token_used = kv_per_token;
-        let mut quantized_by_gate = false;
-        if let Some(required) = request.required_context_tokens {
-            // A backend that cannot place anything on GPU has no VRAM
-            // claim to gate; the RAM budget governs it.
-            let gated = capabilities.gpu_layer_offload;
-            let floor = required.max(MIN_CONTEXT).min(base_context);
-            let total_layers = requirements.total_layers.max(1);
-            let overhead = target_overhead(requirements.weights_bytes);
-            let full = target_claim(
-                requirements.weights_bytes,
-                kv_per_token.saturating_mul(u64::from(floor)),
-                total_layers,
-                total_layers,
-                overhead,
-            )
-            .vram_bytes;
-            if gated && full > available.vram_bytes {
-                let quantized_per_token = kv_per_token / 2;
-                let quantized_fits = request.kv_quant_allowed
-                    && capabilities.kv_quant_q8_0
-                    && quantized_per_token > 0
-                    && target_claim(
-                        requirements.weights_bytes,
-                        quantized_per_token.saturating_mul(u64::from(floor)),
-                        total_layers,
-                        total_layers,
-                        overhead,
-                    )
-                    .vram_bytes
-                        <= available.vram_bytes;
-                if !quantized_fits {
-                    return Err(self.fit_rejection(
-                        request,
-                        kv_per_token,
-                        &available,
-                        hardware,
-                        floor,
-                        full,
-                    ));
+        // The fit gate for a load that named a required context. The full
+        // requirement - every layer's weights and the whole KV cache - must
+        // fit the fresh free VRAM minus headroom at the context the plan
+        // will use, before any placement is attempted. A plan that "fits"
+        // only by splitting layers across PCIe is the 600 s prefill
+        // pathology (row 421, 2026-12-12): the claim is arithmetically
+        // honest and the prefill still runs at CPU rates. The ladder picks
+        // the largest context the memory actually holds: f16 at the profile
+        // target, then q8_0 there, then f16 at the required floor, then
+        // q8_0 at the floor, then a typed refusal. A load without a required
+        // context keeps the fit loop's own reduction floor.
+        let (fit_request, kv_per_token_used, quantized_by_gate) =
+            match request.required_context_tokens {
+                None => (request.clone(), kv_per_token, false),
+                Some(required) => {
+                    let gated = capabilities.gpu_layer_offload;
+                    let floor = required.max(MIN_CONTEXT).min(base_context);
+                    let total_layers = requirements.total_layers.max(1);
+                    let overhead = target_overhead(requirements.weights_bytes);
+                    let full_at = |context: u32, per_token: u64| {
+                        target_claim(
+                            requirements.weights_bytes,
+                            per_token.saturating_mul(u64::from(context)),
+                            total_layers,
+                            total_layers,
+                            overhead,
+                        )
+                        .vram_bytes
+                    };
+                    let quantized_per_token = kv_per_token / 2;
+                    let quant_allowed = request.kv_quant_allowed
+                        && capabilities.kv_quant_q8_0
+                        && quantized_per_token > 0;
+                    if gated {
+                        let choice = if full_at(base_context, kv_per_token)
+                            <= available.vram_bytes
+                        {
+                            (base_context, kv_per_token, false)
+                        } else if quant_allowed
+                            && full_at(base_context, quantized_per_token)
+                                <= available.vram_bytes
+                        {
+                            (base_context, quantized_per_token, true)
+                        } else if full_at(floor, kv_per_token) <= available.vram_bytes {
+                            (floor, kv_per_token, false)
+                        } else if quant_allowed
+                            && full_at(floor, quantized_per_token) <= available.vram_bytes
+                        {
+                            (floor, quantized_per_token, true)
+                        } else {
+                            return Err(self.fit_rejection(
+                                request,
+                                kv_per_token,
+                                &available,
+                                hardware,
+                                floor,
+                                full_at(floor, kv_per_token),
+                            ));
+                        };
+                        let mut clamped = request.clone();
+                        clamped.requirements.context_tokens = choice.0;
+                        (clamped, choice.1, choice.2)
+                    } else {
+                        // A backend that cannot place anything on GPU has no
+                        // VRAM claim to gate; the RAM budget governs it.
+                        (request.clone(), kv_per_token, false)
+                    }
                 }
-                kv_per_token_used = quantized_per_token;
-                quantized_by_gate = true;
-            }
-        }
+            };
 
         let (mut plan, reduced) =
-            self.fit_context(request, hardware, kv_per_token_used, &available, warnings)?;
+            self.fit_context(&fit_request, hardware, kv_per_token_used, &available, warnings)?;
         if quantized_by_gate {
             plan.kv_cache_type = KvCacheType::Q8_0;
             plan.warnings.push(
@@ -1012,6 +1028,27 @@ mod tests {
             error,
             ScheduleError::ContextExceedsMemory(_) | ScheduleError::VramFitExceeded(_)
         ));
+    }
+
+    #[test]
+    fn largest_fitting_context_retries_successfully() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.required_context_tokens = Some(65_536);
+        let error = scheduler
+            .plan(&request, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .unwrap_err();
+        let ScheduleError::ContextExceedsMemory(fit) = error else {
+            panic!("expected ContextExceedsMemory");
+        };
+        let retry_at = fit.largest_fitting_tokens;
+        assert!(retry_at >= 512, "the number must be usable: {retry_at}");
+        let mut retry = request;
+        retry.required_context_tokens = Some(retry_at);
+        let plan = scheduler
+            .plan(&retry, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .expect("the named largest context must admit on the same reading");
+        assert_eq!(plan.context_tokens, retry_at);
     }
 
     #[test]

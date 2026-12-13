@@ -4424,7 +4424,96 @@ mod tests {
         fit_cleanup(state, &model_path, &db_path);
     }
 
-    #[tokio::test]
+    #[tokio::test]
+    async fn chat_load_requires_prompt_plus_max_tokens() {
+        let probe: HardwareProbe = Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.gpus[0].vram_free_bytes = Some(2 * GIB + 256 * 1024 * 1024);
+            Box::pin(async move { Ok(hardware) })
+        });
+        let (state, record, model_path, db_path) = gpu_env_with_probe(probe);
+
+        // The prompt alone fits: a 500-token floor plans at the minimum.
+        let prompt_only = state
+            .load_model_for_prompt(record.clone(), Profile::Balanced, None, false, 500)
+            .await;
+        assert!(
+            prompt_only.is_ok(),
+            "the prompt alone must admit: {:?}",
+            prompt_only.err().map(|error| error.code)
+        );
+        // Unload: the next load must stand on its own arithmetic.
+        state.unload().await.unwrap();
+
+        // The prompt plus the reply budget does not: a 500-token prompt with
+        // max_tokens 4_096 needs 4_596 tokens of context, and the card only
+        // holds a fraction of that.
+        let error = match state
+            .load_model_for_prompt(record, Profile::Balanced, None, false, 500 + 4_096)
+            .await
+        {
+            Ok(loaded) => panic!("the prompt-plus-reply load must be refused: {:?}", loaded.plan.signature()),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "context_exceeds_memory");
+        let largest = error
+            .details
+            .get("largest_fitting_context")
+            .and_then(|value| value.as_u64())
+            .expect("the largest fitting context is named");
+        assert!(largest >= 500, "the prompt itself fits: {largest}");
+        assert!(largest < 4_596, "the reply budget is the driver: {largest}");
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    #[tokio::test]
+    async fn kv_grow_rejects_with_context_exceeds_memory() {
+        let probe: HardwareProbe = Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.gpus[0].vram_free_bytes = Some(2 * GIB + 256 * 1024 * 1024);
+            Box::pin(async move { Ok(hardware) })
+        });
+        let (state, record, model_path, db_path) = gpu_env_with_probe(probe);
+
+        // Turn one: the model loads at the smallest context the card holds.
+        let first = state
+            .load_model_for_prompt(record.clone(), Profile::Balanced, None, false, 512)
+            .await
+            .expect("turn one must load");
+        let first_context = first.plan.context_tokens;
+        drop(first);
+
+        // Turn ten: the conversation grew past what the card can hold. The
+        // grow is a load and the fit gate refuses it; the old model stays
+        // loaded and serving, and nothing was reserved for the refusal.
+        let error = match state
+            .load_model_for_prompt(record, Profile::Performance, None, false, 512 + 4_096)
+            .await
+        {
+            Ok(loaded) => panic!("the grow must be refused: {:?}", loaded.plan.signature()),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "context_exceeds_memory");
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let rejected = outcomes
+            .iter()
+            .find(|row| row.error_kind.as_deref() == Some("context_exceeds_memory"))
+            .expect("the grow refusal writes its own row");
+        assert_eq!(rejected.stage, "admission");
+        assert!(
+            state.scheduler.reservations().len() == 1,
+            "the refusal takes no new reservation; the old model keeps its own"
+        );
+        let loaded = state.loaded.read().await;
+        assert!(
+            loaded.as_ref().is_some_and(|model| model.plan.context_tokens == first_context),
+            "the old model stays on its context"
+        );
+        drop(loaded);
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    #[tokio::test]
     async fn claim_rejection_records_an_admission_outcome() {
         let env = TestEnv::new();
         let id = env
