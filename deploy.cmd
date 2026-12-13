@@ -79,49 +79,12 @@ if %tries% gtr 90 goto start_failed
 curl -s -o nul --max-time 2 http://127.0.0.1:8422/health
 if errorlevel 1 goto wait
 
-curl -s --max-time 5 http://127.0.0.1:8422/v1/newton/engine | %FIND% /C:"state" >nul
+echo [deploy] smoke: the Rust deploy smoke against the running server...
+cmd /c build.cmd test --release -p newton-api --test deploy_smoke -- --ignored --test-threads 1
 if errorlevel 1 (
-    echo [deploy] smoke failed: /v1/newton/engine did not answer.
+    echo [deploy] smoke failed: the deploy smoke test failed.
     goto smoke_failed
 )
-curl -s --max-time 5 http://127.0.0.1:8422/v1/models | %FIND% /C:"object" >nul
-if errorlevel 1 (
-    echo [deploy] smoke failed: /v1/models did not answer with a list.
-    goto smoke_failed
-)
-
-echo [deploy] smoke: loading qwen2.5-3b-instruct by name and chatting once...
-REM The chat names the model, so the load cannot rot with a hardcoded id.
-curl -s --max-time 90 -X POST http://127.0.0.1:8422/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"qwen2.5-3b-instruct\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":4,\"stream\":false}" >"%TEMP%\deploy-chat.json"
-%FIND% /C:"finish_reason" "%TEMP%\deploy-chat.json" >nul
-if errorlevel 1 (
-    echo [deploy] smoke failed: the chat did not finish.
-    type "%TEMP%\deploy-chat.json"
-    goto smoke_failed
-)
-REM The outcomes response is one long JSON line; findstr silently misses
-REM matches on lines over ~8 KB. Ask the newest row directly instead.
-powershell -NoProfile -Command "$r = Invoke-RestMethod 'http://127.0.0.1:8422/v1/newton/plan-outcomes'; if ($r[0].count_method -eq 'estimated') { exit 0 } else { exit 1 }"
-if errorlevel 1 (
-    echo [deploy] smoke failed: the short-prompt row must say count_method estimated.
-    goto smoke_failed
-)
-REM The outcome row closes a beat after the HTTP answer: poll, never race.
-set /a etries=0
-:engine_clean
-set /a etries+=1
-powershell -NoProfile -Command "$e = Invoke-RestMethod 'http://127.0.0.1:8422/v1/newton/engine'; if ($e.active_runs -eq 0) { exit 0 } else { exit 1 }"
-if not errorlevel 1 goto engine_clean_ok
-if %etries% lss 10 (
-    %WAIT1% >nul
-    goto engine_clean
-)
-echo [deploy] smoke failed: a run is still active after the chat.
-curl -s --max-time 5 http://127.0.0.1:8422/v1/newton/engine
-echo.
-goto smoke_failed
-:engine_clean_ok
-
 echo [deploy] smoke passed: engine up, model loads and chats, row says estimated, engine clean.
 echo [deploy] DEPLOYED git=%SHA% newtond.exe=%ND_HASH% Newton.exe=%APP_HASH% - %SUBJECT%
 echo [deploy] rollback if ever needed: stop the API, then
