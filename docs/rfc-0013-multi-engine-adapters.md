@@ -755,6 +755,34 @@ indicator. The pins:
   fits-here verdict is the fresh reading, and a
   `temporarily_unavailable` row whose model now fits shows the new verdict
   next to its Unarchive button. (RFC pin; panel work.)
+- **`does_not_fit_hardware` means "cannot serve here", not "cannot
+  load".** The write-time check compares the model's weights plus its KV at
+  the smallest usable context (4,096 tokens, the floor anyone would call a
+  turn) plus the headroom rule against the card's total: the reason is
+  accepted only when `weights + KV(4096) + headroom > card_total`. A model
+  whose weights fit but whose KV cannot hold one turn is honestly retired;
+  a model that can serve 4,096 tokens is not, whatever the busy card's
+  free reading says. `DoesNotFitHardware` keeps its name because the
+  meaning is "cannot serve on this machine", which is what the operator
+  reads. The boundary case (weights the weights-only reading would call
+  fitting, pushed out by KV at the floor) is pinned in the test.
+- **No auto-unarchive.** The panel-open re-check is a surface: the fresh
+  verdict is shown next to the Unarchive button, and nothing flips
+  `profiles.active` or the archive flag by itself. The only mutations are
+  the archive POST and the unarchive DELETE, both issued by a person,
+  symmetric with no-auto-archive.
+- **Reconciliation finishes before the panel can look.** `reconcile_dead_runs`
+  runs synchronously at store open, before `newtond` accepts connections,
+  so stale `running` rows from a crash are already `engine_exit` when the
+  panel queries anything. The Loaded indicator is sourced from
+  `/v1/newton/engine`'s `loaded_model` only; the panel never paints `idle`
+  over a row reconciliation is about to convert, because there is no
+  observable window in which it could.
+- **The panel is a poller, not a hammer.** The batch fits-here re-reads at
+  most every 5 seconds (`model-table.js`'s `fitsFetchDue` pins the
+  interval) and on the explicit Refresh verdicts button; the models table
+  itself refreshes on demand. One probe per call, never cached across
+  calls, so a staring operator cannot drive `nvidia-smi` in a loop.
 - **Unload and engine off are pinned by tests, not by code reading.** The
   button decisions are extracted into `newton-desktop/engine-buttons.js`
   (pure, same pattern as `catalog-panel.js`), and `node --test

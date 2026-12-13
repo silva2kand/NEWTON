@@ -214,11 +214,18 @@
           <div class="row">
             <button id="browse-models" class="ghost">Browse models</button>
             <button id="import-model" class="ghost">Import GGUF</button>
+            <button id="refresh-verdicts" class="ghost">Refresh verdicts</button>
             <button id="reload-models" class="ghost">Refresh</button>
           </div>
         </div>
         <div class="scroll"><table id="models-table"><thead></thead><tbody></tbody></table></div>
-        <p class="hint">Load accepts a placement profile and an optional behaviour profile. Strict verify hashes the file again before it loads.</p>
+        <p class="hint">Load accepts a placement profile and an optional behaviour profile. Strict verify hashes the file again before it loads. "Context here" is what this card serves right now, from one shared probe; the trained context rides in the tooltip.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Archived</h2></div>
+        <div class="scroll"><table id="archived-table"><thead></thead><tbody></tbody></table></div>
+        <p class="hint">Archived models are retired on this machine: out of the OpenAI list, refused at load with model_archived, profiles inactive, the file untouched. Unarchive restores all three.</p>
       </section>
 
       <section class="card">
@@ -412,6 +419,7 @@
 
   <script src="/catalog-panel.js"></script>
   <script src="/engine-buttons.js"></script>
+  <script src="/model-table.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

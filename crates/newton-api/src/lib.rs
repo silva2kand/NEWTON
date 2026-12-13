@@ -279,11 +279,14 @@ mod tests {
         let buttons = html
             .find("<script src=\"/engine-buttons.js\"></script>")
             .expect("index.html must load /engine-buttons.js");
+        let model_table = html
+            .find("<script src=\"/model-table.js\"></script>")
+            .expect("index.html must load /model-table.js");
         let app_js = html
             .find("<script src=\"/app.js\"></script>")
             .expect("index.html must load /app.js");
         assert!(
-            panel < buttons && buttons < app_js,
+            panel < buttons && buttons < model_table && model_table < app_js,
             "index.html must load the pure modules before /app.js"
         );
 

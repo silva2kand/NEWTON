@@ -38,6 +38,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/app.js", get(crate::desktop::script))
         .route("/catalog-panel.js", get(crate::desktop::catalog_panel))
         .route("/engine-buttons.js", get(crate::desktop::engine_buttons))
+        .route("/model-table.js", get(crate::desktop::model_table))
         .route("/styles.css", get(crate::desktop::styles))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
@@ -1559,6 +1560,7 @@ async fn batch_fits_here(
                 "id": model.id,
                 "name": model.name,
                 "archived": model.archived,
+                "archive_reason": state.models.archive_reason(model.id).ok().flatten(),
                 "verdict": state.fits_here_with_snapshot(model, &snapshot),
             })
         })
@@ -1593,6 +1595,7 @@ async fn model_fits_here(
         "id": model.id,
         "name": model.name,
         "archived": model.archived,
+        "archive_reason": state.models.archive_reason(model.id).ok().flatten(),
         "measured_at": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_secs())

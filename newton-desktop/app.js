@@ -453,39 +453,178 @@ async function refreshDelta() {
 }
 
 // ─── Models ──────────────────────────────────────────────────────────
+// Fit verdicts come from the batch endpoint: one probe, every model, rows
+// that are comparable with each other. The panel re-reads at most every 5
+// seconds and on the explicit Refresh verdicts button, so a user staring
+// at the table is not hammering nvidia-smi.
+let fitVerdicts = { measured_at: 0, free_bytes: 0, byId: new Map(), reasonById: new Map(), error: null };
+let fitFetchedAt = 0;
+let fitFetchInFlight = null;
+
+async function refreshFitVerdicts(force) {
+  const now = Date.now();
+  if (!force && now - fitFetchedAt < 5000) return;
+  if (fitFetchInFlight) return fitFetchInFlight;
+  fitFetchedAt = now;
+  fitFetchInFlight = api("/v1/newton/models/fits-here")
+    .then((data) => {
+      fitVerdicts = {
+        measured_at: data.measured_at,
+        free_bytes: data.free_bytes,
+        byId: new Map(data.models.map((row) => [row.id, row.verdict])),
+        reasonById: new Map(data.models.filter((row) => row.archive_reason).map((row) => [row.id, row.archive_reason])),
+        error: null,
+      };
+    })
+    .catch((error) => {
+      fitVerdicts = {
+        measured_at: 0,
+        free_bytes: 0,
+        byId: new Map(),
+        reasonById: new Map(),
+        error: error.message,
+      };
+    })
+    .finally(() => {
+      fitFetchInFlight = null;
+    });
+  return fitFetchInFlight;
+}
+
+function fitCell(row) {
+  return ModelTable.fitVerdictHtml(row, fitVerdicts.byId.get(row.id), {
+    measured_at: fitVerdicts.measured_at,
+    free_bytes: fitVerdicts.free_bytes,
+    error: fitVerdicts.error,
+    escapeHtml,
+    formatBytes,
+  });
+}
+
 async function refreshModels() {
   try {
     models = await api("/v1/newton/models");
     refreshChatMeta();
-    fillTable(
-      "models-table",
-      models,
-      [
-        { label: "#", key: "id" },
-        { label: "Name", cell: (row) => ({ html: `<span title="${escapeHtml(row.path)}">${escapeHtml(row.name)}</span>` }) },
-        { label: "Quant", key: "quantization" },
-        { label: "Size", cell: (row) => formatBytes(row.size_bytes) },
-        { label: "Context", cell: (row) => (row.context_length ? row.context_length : "—") },
-        { label: "SHA-256", cell: (row) => maybe(row.sha256, shortHash) },
-        {
-          label: "Actions",
-          cell: (row) => ({
-            html: `<span class="actions">
-              <button class="small" data-act="load" data-id="${row.id}">Load</button>
-              <button class="small" data-act="preview" data-id="${row.id}">Plan</button>
-              <button class="small" data-act="recommend" data-id="${row.id}">Recommend</button>
-              <button class="small" data-act="variant" data-id="${row.id}">Variant</button>
-              <button class="small" data-act="reregister" data-id="${row.id}">Replace</button>
-            </span>`,
-          }),
-        },
-      ],
-      "No models yet. Use Import GGUF to add one."
-    );
+    await refreshFitVerdicts();
+    renderModelTables();
   } catch (error) {
     $("models-table").querySelector("tbody").innerHTML =
       `<tr><td class="empty" colspan="7">${escapeHtml(error.message)}</td></tr>`;
   }
+}
+
+function renderModelTables() {
+  const active = models.filter((row) => !row.archived);
+  const archived = models.filter((row) => row.archived);
+  fillTable(
+    "models-table",
+    active,
+    [
+      { label: "#", key: "id" },
+      {
+        label: "Name",
+        cell: (row) => ({
+          html: `<span title="${escapeHtml(row.path)}">${escapeHtml(row.name)}</span>` +
+            (row.id === loadedModelId ? ` <span class="loaded-chip">Loaded</span>` : ""),
+        }),
+      },
+      { label: "Quant", key: "quantization" },
+      { label: "Size", cell: (row) => formatBytes(row.size_bytes) },
+      { label: "Context here", cell: fitCell },
+      { label: "SHA-256", cell: (row) => maybe(row.sha256, shortHash) },
+      {
+        label: "Actions",
+        cell: (row) => ({
+          html: `<span class="actions">
+            <button class="small" data-act="load" data-id="${row.id}">Load</button>
+            <button class="small" data-act="preview" data-id="${row.id}">Plan</button>
+            <button class="small" data-act="recommend" data-id="${row.id}">Recommend</button>
+            <button class="small" data-act="variant" data-id="${row.id}">Variant</button>
+            <button class="small" data-act="reregister" data-id="${row.id}">Replace</button>
+            <button class="small" data-act="archive" data-id="${row.id}">Archive</button>
+          </span>`,
+        }),
+      },
+    ],
+    "No models yet. Use Import GGUF to add one."
+  );
+  fillTable(
+    "archived-table",
+    archived,
+    [
+      { label: "#", key: "id" },
+      { label: "Name", cell: (row) => ({ html: `<span title="${escapeHtml(row.path)}">${escapeHtml(row.name)}</span>` }) },
+      {
+        label: "Reason",
+        cell: (row) => {
+          const reason = fitVerdicts.reasonById.get(row.id) || row.archive_reason;
+          return reason ? archiveReasonText(reason) : "—";
+        },
+      },
+      { label: "Context here", cell: fitCell },
+      {
+        label: "Actions",
+        cell: (row) => ({
+          html: `<span class="actions">
+            <button class="small" data-act="unarchive" data-id="${row.id}">Unarchive</button>
+          </span>`,
+        }),
+      },
+    ],
+    "Nothing is archived. Archive is a person's decision; the system never retires a model by itself."
+  );
+}
+
+function archiveReasonText(reason) {
+  return ModelTable.archiveReasonText(reason, escapeHtml);
+}
+
+function archiveDialog(model) {
+  openForm(
+    `Archive ${model.name}`,
+    [
+      {
+        name: "kind",
+        label: "Reason",
+        type: "select",
+        value: "user_requested",
+        options: ModelTable.ARCHIVE_KINDS,
+      },
+      { name: "weights_gib", label: "Weights GiB (does_not_fit_hardware only)", type: "number", step: "0.01", value: (model.size_bytes / 1024 ** 3).toFixed(2) },
+      { name: "usable_gib", label: "Usable VRAM GiB (does_not_fit_hardware only)", type: "number", step: "0.01" },
+      { name: "note", label: "Note (other) or replacing SHA-256 (superseded)" },
+    ],
+    async (values) => {
+      let reason;
+      if (values.kind === "does_not_fit_hardware") {
+        reason = {
+          kind: values.kind,
+          weights_bytes: Math.round(Number(values.weights_gib) * 1024 ** 3),
+          usable_vram_bytes: Math.round(Number(values.usable_gib) * 1024 ** 3),
+          measured_at: Math.floor(Date.now() / 1000),
+        };
+      } else if (values.kind === "superseded") {
+        reason = { kind: values.kind, by_artifact_sha256: values.note.trim() };
+      } else if (values.kind === "other") {
+        reason = { kind: values.kind, note: values.note.trim() };
+      } else {
+        reason = { kind: values.kind };
+      }
+      await api(`/v1/newton/models/${model.id}/archive`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      notice(`Model ${model.name} archived.`, "ok");
+      await Promise.all([refreshModels(), refreshOpenAiModels(), refreshProfiles()]);
+    },
+    ModelTable.ARCHIVE_DIALOG_NOTICE
+  );
+}
+
+async function unarchiveModel(modelId) {
+  await api(`/v1/newton/models/${modelId}/archive`, { method: "DELETE" });
+  notice(`Model #${modelId} unarchived.`, "ok");
+  await Promise.all([refreshModels(), refreshOpenAiModels(), refreshProfiles()]);
 }
 
 async function refreshOpenAiModels() {
@@ -2894,6 +3033,19 @@ if (typeof document !== "undefined") {
     else if (button.dataset.act === "recommend") recommendModel(id);
     else if (button.dataset.act === "variant") variantDialog(id);
     else if (button.dataset.act === "reregister") reregisterDialog(id);
+    else if (button.dataset.act === "archive") {
+      const model = models.find((row) => row.id === id);
+      if (model) archiveDialog(model);
+    }
+  });
+  $("archived-table").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-act]");
+    if (!button) return;
+    if (button.dataset.act === "unarchive") unarchiveModel(Number(button.dataset.id));
+  });
+  $("refresh-verdicts").addEventListener("click", async () => {
+    await refreshFitVerdicts(true);
+    if (models.length) renderModelTables();
   });
   $("profiles-table").addEventListener("click", (event) => {
     const edit = event.target.closest("button[data-prof]");

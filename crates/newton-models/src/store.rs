@@ -250,9 +250,9 @@ impl PlanErrorKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArchiveReason {
-    /// The weights alone do not fit the card's usable VRAM at any context
-    /// under any KV quantization: `weights_bytes > usable_vram_bytes` at a
-    /// free-card probe. Permanent on this machine.
+    /// The model cannot serve even the smallest usable context (4,096
+    /// tokens) on an empty card: `weights + KV(4096) + headroom > card
+    /// total` at a free-card probe. Permanent on this machine.
     DoesNotFitHardware {
         weights_bytes: u64,
         usable_vram_bytes: u64,

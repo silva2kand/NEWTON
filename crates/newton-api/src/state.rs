@@ -1727,10 +1727,11 @@ impl AppState {
 
     /// The write-time check on a typed archive reason. `DoesNotFitHardware`
     /// is permanent, so it must be true at the moment it is written: the
-    /// model's weights must not fit on this card when the card is empty. The
-    /// comparison uses the card's total minus the scheduler's headroom rule,
-    /// never the current free reading " a busy card (the chat or the shared
-    /// desktop app holding VRAM) is not evidence that a model does not fit.
+    /// model's weights and its KV at the smallest usable context must not
+    /// fit on this card when the card is empty. The comparison uses the
+    /// card's total minus the scheduler's headroom rule, never the current
+    /// free reading " a busy card (the chat or the shared desktop app
+    /// holding VRAM) is not evidence that a model does not fit.
     pub async fn validate_archive_reason(
         &self,
         record: &ModelRecord,
@@ -1748,18 +1749,26 @@ impl AppState {
             // No card to compare against; the reason stands unverifiable.
             return Ok(());
         }
-        let usable = snapshot
-            .vram_total
-            .saturating_sub(newton_scheduler::memory::vram_headroom(&snapshot));
+        let headroom = newton_scheduler::memory::vram_headroom(&snapshot);
         let weights = requirements(record, Profile::Performance).weights_bytes;
-        if weights <= usable {
+        // The smallest context anyone would call usable. Weights that fit but
+        // whose KV cannot hold even this many tokens mean the model cannot
+        // serve a single turn here: "cannot serve", not "cannot load".
+        const MIN_USABLE_CONTEXT: u32 = 4_096;
+        let min_kv = newton_models::estimate_kv_bytes(record, MIN_USABLE_CONTEXT);
+        if weights
+            .saturating_add(min_kv)
+            .saturating_add(headroom)
+            <= snapshot.vram_total
+        {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                 "archive_reason_invalid",
                 format!(
-                    "does_not_fit_hardware is a permanent verdict and this model fits on an empty card: weights {:.2} GiB <= usable {:.2} GiB (card total {:.2} GiB minus headroom). A card that is busy right now is temporarily_unavailable, not a hardware verdict",
+                    "does_not_fit_hardware is a permanent verdict and this model can serve on an empty card: weights {:.2} GiB + KV at {MIN_USABLE_CONTEXT} tokens {:.2} GiB + headroom {:.2} GiB <= card total {:.2} GiB. A card that is busy right now is temporarily_unavailable, not a hardware verdict",
                     weights as f64 / GIB as f64,
-                    usable as f64 / GIB as f64,
+                    min_kv as f64 / GIB as f64,
+                    headroom as f64 / GIB as f64,
                     snapshot.vram_total as f64 / GIB as f64,
                 ),
             ));
@@ -4231,6 +4240,25 @@ mod tests {
             .validate_archive_reason(&oversized, &reason)
             .await
             .expect("a model that cannot fit on the empty card is honestly retired");
+
+        // The KV clause has teeth: weights the weights-only reading would
+        // call fitting (so it would refuse the reason as a lie) are pushed
+        // out by the KV at the smallest usable context. A 4,096-token turn
+        // is the floor of "can serve here", and this model cannot serve it.
+        assert!(
+            newton_models::estimate_kv_bytes(&record, 4_096) > 0,
+            "the fixture carries KV geometry"
+        );
+        let min_kv = newton_models::estimate_kv_bytes(&record, 4_096);
+        let mut boundary = record.clone();
+        // Weights at (usable - min_kv/2): the weights-only arithmetic calls
+        // them fitting, but weights + KV(4,096) + headroom exceeds the card,
+        // so the reason is true and the archive passes.
+        boundary.size_bytes = 7 * GIB - min_kv / 2;
+        state
+            .validate_archive_reason(&boundary, &reason)
+            .await
+            .expect("weights that fit but KV that cannot hold 4,096 tokens do not fit here");
         std::fs::remove_file(&db_path).ok();
     }
 

@@ -8,6 +8,7 @@ const INDEX: &str = include_str!("../../../newton-desktop/index.html");
 const SCRIPT: &str = include_str!("../../../newton-desktop/app.js");
 const CATALOG_PANEL: &str = include_str!("../../../newton-desktop/catalog-panel.js");
 const ENGINE_BUTTONS: &str = include_str!("../../../newton-desktop/engine-buttons.js");
+const MODEL_TABLE: &str = include_str!("../../../newton-desktop/model-table.js");
 const STYLES: &str = include_str!("../../../newton-desktop/styles.css");
 
 pub async fn index() -> Response {
@@ -34,6 +35,10 @@ pub async fn catalog_panel() -> Response {
 
 pub async fn engine_buttons() -> Response {
     asset(ENGINE_BUTTONS, "text/javascript; charset=utf-8")
+}
+
+pub async fn model_table() -> Response {
+    asset(MODEL_TABLE, "text/javascript; charset=utf-8")
 }
 
 pub async fn styles() -> Response {

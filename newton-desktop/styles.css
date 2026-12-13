@@ -743,3 +743,11 @@ button.icon-button svg { width: 15px; height: 15px; }
 .download-bar { height: 6px; margin-top: 6px; overflow: hidden; border: 1px solid var(--line); border-radius: 999px; background: #0d1117; }
 .download-bar > i { display: block; width: 0; height: 100%; background: var(--blue); }
 @media (max-width: 900px) { .sheet-body { grid-template-columns: 1fr; } }
+/* The model table's fit column: fits-here is the fact, trained rides in
+   the tooltip. Red says a card cannot serve the model; grey says no
+   reading, never a guess. */
+.fit { font-size: 12px; white-space: nowrap; }
+.fit-ok { color: #7ee787; }
+.fit-no { color: #ff7b72; font-weight: 600; }
+.fit-unknown { color: var(--muted); }
+.loaded-chip { padding: 1px 7px; border: 1px solid #2ea04366; border-radius: 999px; font-size: 10px; color: #7ee787; }
