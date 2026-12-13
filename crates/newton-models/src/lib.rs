@@ -12,6 +12,7 @@ pub use recommend::{
     recommend, requirements, target_context, Profile, Recommendation,
 };
 pub use store::{
+    ArchiveReason,
     sha256_file, verify_file_sha256, ArtifactRecord, BenchmarkRecord, FreeMemory, ModelError, ModelRecord,
     ModelStore, MoePlanInput, MoePlanRecord, OutcomeStage, OutcomeStatus, PeakMeasurementSource,
     PlanErrorKind, PlanOutcomeFinish, PlanOutcomeInput, PlanOutcomeRecord, PlanOutcomeStart,

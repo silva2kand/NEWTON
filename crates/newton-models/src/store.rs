@@ -239,6 +239,53 @@ impl PlanErrorKind {
     }
 }
 
+/// Why a model is archived. Typed, because the archived section must be
+/// filterable and a future hardware change must be able to ask "which
+/// `does_not_fit_hardware` rows would fit now" " a question free text
+/// cannot answer. `DoesNotFitHardware` is permanent-only: it means the
+/// weights alone exceed the card's usable VRAM at a free-card probe, not
+/// that VRAM was busy at the moment. A busy card is `TemporarilyUnavailable`
+/// or `UserRequested`, and the distinction keeps a model archived "because
+/// the card was busy" from silently disappearing forever.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArchiveReason {
+    /// The weights alone do not fit the card's usable VRAM at any context
+    /// under any KV quantization: `weights_bytes > usable_vram_bytes` at a
+    /// free-card probe. Permanent on this machine.
+    DoesNotFitHardware {
+        weights_bytes: u64,
+        usable_vram_bytes: u64,
+        measured_at: u64,
+    },
+    /// A test or internal asset (a tokenizer fixture, a bench model): it
+    /// fits trivially and must not answer a production model list.
+    InternalFixture,
+    /// A better quant of the same model replaced it.
+    Superseded { by_artifact_sha256: String },
+    /// The card was busy (another engine held VRAM); the model fits when
+    /// the card frees. Nothing unarchives it automatically " a person does,
+    /// when the card frees.
+    TemporarilyUnavailable,
+    /// The operator retired it for their own reason.
+    UserRequested,
+    /// Anything else, with the note kept verbatim.
+    Other { note: String },
+}
+
+impl ArchiveReason {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ArchiveReason::DoesNotFitHardware { .. } => "does_not_fit_hardware",
+            ArchiveReason::InternalFixture => "internal_fixture",
+            ArchiveReason::Superseded { .. } => "superseded",
+            ArchiveReason::TemporarilyUnavailable => "temporarily_unavailable",
+            ArchiveReason::UserRequested => "user_requested",
+            ArchiveReason::Other { .. } => "other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRecord {
     pub id: i64,
@@ -742,6 +789,23 @@ impl ModelStore {
                 [],
             )?;
         }
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS model_id_bindings (
+                bare_name TEXT PRIMARY KEY,
+                model_id INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                tombstoned INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        // Backfill: a name that is unique today freezes to its artifact, so
+        // tomorrow's second quant cannot claim the bare id.
+        connection.execute(
+            "INSERT OR IGNORE INTO model_id_bindings (bare_name, model_id, sha256)
+             SELECT name, id, sha256 FROM models m
+             WHERE archived = 0
+               AND (SELECT COUNT(*) FROM models o WHERE o.name = m.name) = 1",
+            [],
+        )?;
         if !has_column("profiles", "active")? {
             connection.execute(
                 "ALTER TABLE profiles ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
@@ -826,13 +890,16 @@ impl ModelStore {
     /// Archive a model: out of the OpenAI list and the default table, refused
     /// at load with `model_archived`, profiles inactive, the file untouched.
     /// The reason is the fit verdict the person saw when they clicked.
-    pub fn archive_model(&self, id: i64, reason: &str) -> Result<usize, ModelError> {
+    pub fn archive_model(&self, id: i64, reason: &ArchiveReason) -> Result<usize, ModelError> {
         let connection = self.lock()?;
+        let reason_json = serde_json::to_string(reason).map_err(|error| {
+            ModelError::Invalid(format!("cannot encode the archive reason: {error}"))
+        })?;
         let archived = connection
             .prepare(
                 "UPDATE models SET archived = 1, archive_reason = ?2 WHERE id = ?1",
             )?
-            .execute(params![id, reason])?;
+            .execute(params![id, reason_json])?;
         if archived != 1 {
             return Err(ModelError::RecordNotFound(format!(
                 "model {id} was not found"
@@ -849,7 +916,7 @@ impl ModelStore {
         tracing::info!(
             model_id = id,
             profiles_deactivated = profiles,
-            reason = %reason,
+            reason = reason.kind(),
             "model archived"
         );
         Ok(profiles)
@@ -879,13 +946,64 @@ impl ModelStore {
     /// The archived reason a model carries, if any is recorded. The reason
     /// is prose from the person who archived it, shown in the archived
     /// section next to the fit verdict.
-    pub fn archive_reason(&self, id: i64) -> Result<Option<String>, ModelError> {
+    pub fn archive_reason(&self, id: i64) -> Result<Option<ArchiveReason>, ModelError> {
         let connection = self.lock()?;
-        let reason = connection
+        let raw = connection
             .prepare("SELECT archive_reason FROM models WHERE id = ?1")?
             .query_row(params![id], |row| row.get::<_, Option<String>>(0))
             .optional()?;
-        Ok(reason.flatten())
+        Ok(raw.flatten().and_then(|raw| match serde_json::from_str(&raw) {
+            Ok(reason) => Some(reason),
+            // A free-text reason from before the typed enum keeps its words.
+            Err(_) => Some(ArchiveReason::Other { note: raw }),
+        }))
+    }
+
+    /// The bare-name bindings: the frozen `name -> artifact` map that keeps
+    /// a bare OpenAI id pointing at the artifact that first answered under
+    /// it. `tombstoned` rows are kept for deleted artifacts so a request
+    /// gets `model_removed`, never a fall to the next quant.
+    pub fn model_id_bindings(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (i64, String, bool)>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT bare_name, model_id, sha256, tombstoned FROM model_id_bindings")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                ),
+            ))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (name, value) = row?;
+            map.insert(name, value);
+        }
+        Ok(map)
+    }
+
+    /// Freeze a bare name to the artifact that just imported it, when the
+    /// name is new and unique. Called from the import path; a name that
+    /// already has a binding is never rebound.
+    pub fn bind_bare_name(
+        &self,
+        name: &str,
+        model_id: i64,
+        sha256: &str,
+    ) -> Result<bool, ModelError> {
+        let connection = self.lock()?;
+        let inserted = connection
+            .prepare(
+                "INSERT OR IGNORE INTO model_id_bindings (bare_name, model_id, sha256)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![name, model_id, sha256])?;
+        Ok(inserted == 1)
     }
 
     /// A profile's active flag, for the panel and the tests.
@@ -1073,6 +1191,18 @@ impl ModelStore {
         )?;
         transaction.commit()?;
         drop(connection);
+        // Freeze the bare OpenAI id when the name is new and unique: the
+        // artifact that first answers under a bare name keeps it. A second
+        // artifact of the same name gets a quant-bearing id at label time
+        // and never claims the bare one.
+        let duplicates = self
+            .list()?
+            .into_iter()
+            .filter(|other| other.name == model_name)
+            .count();
+        if duplicates == 1 {
+            self.bind_bare_name(&model_name, model_id, &sha256)?;
+        }
         self.get(model_id)
     }
 
@@ -3781,15 +3911,15 @@ mod tests {
         store.upsert_profile(&profile).unwrap();
         assert_eq!(store.profile_active("profile-arch").unwrap(), Some(true));
 
-        let deactivated = store
-            .archive_model(model.id, "does not fit (18.2 GiB weights > 13.4 GiB usable)")
-            .unwrap();
+        let reason = ArchiveReason::DoesNotFitHardware {
+            weights_bytes: 19_534_297_600,
+            usable_vram_bytes: 14_384_062_464,
+            measured_at: 0,
+        };
+        let deactivated = store.archive_model(model.id, &reason).unwrap();
         assert_eq!(deactivated, 1, "the profile flips in the same transaction");
         assert_eq!(store.profile_active("profile-arch").unwrap(), Some(false));
-        assert_eq!(
-            store.archive_reason(model.id).unwrap().as_deref(),
-            Some("does not fit (18.2 GiB weights > 13.4 GiB usable)")
-        );
+        assert_eq!(store.archive_reason(model.id).unwrap(), Some(reason));
 
         // Unarchive restores the exact state the archive transaction changed.
         let reactivated = store.unarchive_model(model.id).unwrap();
@@ -3801,7 +3931,7 @@ mod tests {
     #[test]
     fn archiving_an_unknown_model_refuses() {
         let (store, _db) = open_store();
-        let error = store.archive_model(424_242, "no such model").unwrap_err();
+        let error = store.archive_model(424_242, &ArchiveReason::UserRequested).unwrap_err();
         assert!(matches!(error, ModelError::RecordNotFound(_)), "{error}");
     }
 }

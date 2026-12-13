@@ -662,3 +662,57 @@ indicator. The pins:
   fitting context is the fact. (Panel work, lands with the Loaded
   indicator, the Unload-disable-when-nothing-is-loaded fix, and the
   archived section.)
+  archived section.)
+- **The archive reason is typed, structured, and filterable.**
+  `ArchiveReason` is a serde-tagged enum (`"kind"`), stored as JSON in
+  `models.archive_reason`, with kinds `does_not_fit_hardware` (carrying
+  `weights_bytes`, `usable_vram_bytes`, `measured_at` so the arithmetic is
+  recorded with the decision), `internal_fixture`, `superseded` (carrying
+  `by_artifact_sha256`), `temporarily_unavailable`, `user_requested`, and
+  `other` (carrying a note). `DoesNotFitHardware` is permanent only: a busy
+  card is `temporarily_unavailable` or `user_requested`, never a hardware
+  verdict. Legacy free-text reasons parse back as `other`. The archive
+  endpoint takes the typed reason as a required body field, so every
+  retirement is explained at the moment it happens, not reconstructed later.
+- **Archive during an active run is retirement, not termination.**
+  Archiving a loaded model never kills its runs: the loaded archived model
+  keeps its id visible in `data` (marked `"archived": true`) until it
+  unloads, so mid-stream retries resolve; chat admission against an
+  archived model's profile refuses with typed `model_archived`; unarchive
+  reinstates both the id and the profile's active flag. Tests:
+  `archiving_a_loaded_model_keeps_its_id_visible_until_unloaded`,
+  `chat_against_archived_profile_is_refused_with_model_archived`,
+  `unarchive_reinstates_the_id_and_profile`.
+- **The bare id is frozen at first issuance.** A `model_id_bindings` row
+  (backfilled at migration for names unique at that moment, issued at
+  import when a name is new-and-unique) pins bare-name to artifact-sha.
+  A second same-name artifact gets `@quant` or `#sha8` on issuance and
+  never claims the bare id, even if the first is archived; archiving does
+  not free the bare id. If the original is deleted the binding is
+  tombstoned and requests get `model_removed`, never a silent fall to the
+  next quant. (The tombstone branch is design pinned here; the delete path
+  does not exist yet, so the binding rule is what today's code enforces.)
+- **Unload and engine off are two different buttons with two different
+  endpoints, verified in the UI code.** "Unload" (`#unload`) calls
+  `POST /v1/newton/unload` and is disabled when `loaded_model` is null;
+  "Turn engine off" (`#switch`) calls `POST /v1/newton/engine/{on|off}` and
+  is disabled during transitions
+  (`newton-desktop/app.js` lines 314-348). Unload frees the model but
+  leaves the engine process running; engine off tears the process down.
+  Both routes exist server-side. Verification is code-level: the repo has
+  no browser-automation harness, so this pin records the line-level wiring
+  rather than a click-through test.
+- **`fits_here_context` reuses admission's plan, not a parallel formula.**
+  `AppState::fits_here_context(&ModelRecord) -> FitHereContext` calls
+  `plan_model` (Performance profile, same scheduler, same probe snapshot,
+  same context ladder), so the panel's number and a rejection's
+  `largest_fitting_context` cannot disagree. `Fits { ctx, kv_kind }` names
+  what a load would admit right now; `WeightsDoNotFit { weights_bytes,
+  usable_vram_bytes }` mirrors the rejection's detail; `Unknown { reason }`
+  when the rejection carries no fit arithmetic (pre-ladder admissions like
+  `insufficient_ram`) " never a fabricated or trained number.
+  `fits_here_context_matches_largest_fitting_context_at_the_same_probe`
+  pins the equality in both directions that reachable states produce (the
+  admitted plan and the no-detail rejection). Loading now re-reads the
+  archive flag from the store before admitting, so a caller holding a
+  pre-archive record cannot bypass retirement.

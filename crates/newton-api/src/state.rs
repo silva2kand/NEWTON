@@ -391,6 +391,29 @@ pub type HardwareProbe = Arc<
         + Sync,
 >;
 
+/// The context this card can serve for a model right now, from the same
+/// arithmetic an admission rejection carries. The trained context is
+/// metadata; this is the fact the panel shows.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "fits", rename_all = "snake_case")]
+pub enum FitHereContext {
+    /// The largest context the fit ladder admits at the current reading.
+    /// The same number `largest_fitting_context` would name in a rejection.
+    Fits {
+        ctx: u32,
+        kv_kind: KvCacheType,
+    },
+    /// The weights alone exceed the card's usable VRAM: no context helps.
+    WeightsDoNotFit {
+        weights_bytes: u64,
+        usable_vram_bytes: u64,
+    },
+    /// No trustworthy reading: never fall back to the trained number.
+    Unknown {
+        reason: String,
+    },
+}
+
 pub struct AppState {
     pub hardware: HardwareInfo,
     pub snapshot: HardwareSnapshot,
@@ -1580,6 +1603,39 @@ impl AppState {
             .map_err(ApiError::from)
     }
 
+    /// What this card can serve for the model right now. Reuses the
+    /// admission plan " the same scheduler, the same probe, the same ladder "
+    /// so the panel's number and a rejection's `largest_fitting_context`
+    /// cannot disagree.
+    pub fn fits_here_context(&self, record: &ModelRecord) -> FitHereContext {
+        match self.plan_model(record, Profile::Performance) {
+            Ok(plan) => FitHereContext::Fits {
+                ctx: plan.context_tokens,
+                kv_kind: plan.kv_cache_type,
+            },
+            Err(error) => {
+                let detail =
+                    |key: &str| error.details.get(key).and_then(serde_json::Value::as_u64);
+                // The scheduler's own floor: below it the weights themselves
+                // do not fit, which no context choice can repair.
+                const MIN_CONTEXT: u64 = 512;
+                match detail("largest_fitting_context") {
+                    Some(largest) if largest >= MIN_CONTEXT => FitHereContext::Fits {
+                        ctx: largest as u32,
+                        kv_kind: KvCacheType::F16,
+                    },
+                    Some(_) => FitHereContext::WeightsDoNotFit {
+                        weights_bytes: detail("weights_bytes").unwrap_or(0),
+                        usable_vram_bytes: detail("available_bytes").unwrap_or(0),
+                    },
+                    None => FitHereContext::Unknown {
+                        reason: error.message.clone(),
+                    },
+                }
+            }
+        }
+    }
+
     pub fn scheduler_summary(&self) -> Value {
         let reservations = self.scheduler.reservations();
         let claimed_vram: u64 = reservations
@@ -2239,6 +2295,17 @@ impl AppState {
         placement: PlacementRequest,
     ) -> Result<LoadedModel, ApiError> {
         let _guard = self.load_lock.lock().await;
+        // Re-read the archive flag: a caller holding a pre-archive record
+        // must not bypass retirement. A direct refusal (no store row) keeps
+        // the caller's own flag.
+        let record = if record.archived {
+            record
+        } else {
+            match self.models.get(record.id) {
+                Ok(fresh) => fresh,
+                Err(_) => record,
+            }
+        };
         if record.archived {
             // Archived is a person's decision, recorded with its reason. The
             // refusal is typed and distinct from `insufficient_vram`:
@@ -3905,6 +3972,79 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fits_here_context_matches_largest_fitting_context_at_the_same_probe() {
+        // The panel's number and a rejection's arithmetic come from the same
+        // scheduler plan at the same snapshot, so they cannot disagree. Two
+        // states pin the property: one where the plan admits (the Fits pair
+        // equals the plan's context and kv kind), one where the plan rejects
+        // (the pair equals the fit detail's weights/available).
+        let db_path = test_dir().join(format!(
+            "newton-api-fits-here-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
+        let record = store.import_gguf(&fixture).unwrap();
+
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(SlowBackend::new()));
+
+        // Roomy: the plan admits, so fits_here reports the plan's own pair.
+        let roomy = AppState::new(cpu_hardware(), backends, store, None);
+        let plan = roomy.plan_model(&record, Profile::Performance).expect("the roomy plan admits");
+        assert_eq!(
+            roomy.fits_here_context(&record),
+            FitHereContext::Fits { ctx: plan.context_tokens, kv_kind: plan.kv_cache_type },
+        );
+
+        // Tight: almost no memory, so the weights themselves cannot fit and
+        // the plan rejects with a fit detail to mirror.
+        drop(roomy);
+        let store = ModelStore::open(&db_path).unwrap();
+        let mut backends = BackendRegistry::new();
+        backends.register(Arc::new(SlowBackend::new()));
+        let mut tight = cpu_hardware();
+        tight.memory.available_bytes = 1024;
+        let tight_state = AppState::new(tight, backends, store, None);
+        let fits_here = tight_state.fits_here_context(&record);
+        match tight_state.plan_model(&record, Profile::Performance) {
+            Ok(_) => panic!("the tight plan was expected to reject"),
+            Err(error) => {
+                let detail = |key: &str| {
+                    error.details.get(key).and_then(serde_json::Value::as_u64)
+                };
+                match detail("largest_fitting_context") {
+                    Some(largest) if largest >= 512 => assert_eq!(
+                        fits_here,
+                        FitHereContext::Fits { ctx: largest as u32, kv_kind: KvCacheType::F16 },
+                    ),
+                    Some(_) => assert_eq!(
+                        fits_here,
+                        FitHereContext::WeightsDoNotFit {
+                            weights_bytes: detail("weights_bytes").unwrap_or(0),
+                            usable_vram_bytes: detail("available_bytes").unwrap_or(0),
+                        },
+                    ),
+                    None => {
+                        // A pre-ladder rejection (insufficient_ram and
+                        // friends) carries no fit arithmetic, so the honest
+                        // answer is Unknown with the rejection's own reason,
+                        // never a fabricated or trained number.
+                        assert_eq!(
+                            fits_here,
+                            FitHereContext::Unknown { reason: error.message.clone() },
+                        );
+                    }
+                }
+            }
+        }
+        drop(tight_state);
+        std::fs::remove_file(&db_path).ok();
     }
 
     fn cpu_hardware() -> HardwareInfo {

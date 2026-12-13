@@ -72,7 +72,8 @@ pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
     let models = state.models.list()?;
-    let labels = model_id_labels(&models);
+    let bindings = state.models.model_id_bindings()?;
+    let labels = model_id_labels(&models, &bindings);
     let loaded_id = state
         .loaded
         .read()
@@ -84,9 +85,12 @@ pub async fn list_models(
     // `model_archived`, so advertising them would advertise a capability the
     // engine will not perform. They answer under `archived`, with the
     // verdict the person archived them under.
+    // An archived model that is still loaded keeps its id in `data` until
+    // it unloads: mid-stream retries resolve instead of dying with
+    // model_not_found. Archive is retirement, not termination.
     let (active, archived): (Vec<&ModelRecord>, Vec<&ModelRecord>) = models
         .iter()
-        .partition(|model| !model.archived);
+        .partition(|model| !model.archived || loaded_id == Some(model.id));
     let data: Vec<Value> = active
         .iter()
         .map(|model| {
@@ -96,19 +100,24 @@ pub async fn list_models(
                 "created": model.imported_at,
                 "owned_by": "newton",
                 "loaded": loaded_id == Some(model.id),
+                "archived": model.archived,
             })
         })
         .collect();
     let mut archived_section = Vec::new();
     for model in &archived {
         let reason = state.models.archive_reason(model.id).ok().flatten();
+        let archived_because = match &reason {
+            Some(reason) => serde_json::to_value(reason).ok(),
+            None => None,
+        };
         archived_section.push(json!({
             "id": public_model_id(model, &labels),
             "object": "model",
             "created": model.imported_at,
             "owned_by": "newton",
             "archived": true,
-            "archived_because": reason,
+            "archived_because": archived_because,
             "quantization": model.quantization,
             "size_bytes": model.size_bytes,
             "loaded": loaded_id == Some(model.id),
@@ -127,32 +136,46 @@ pub async fn list_models(
 /// the quant (`name@IQ2_XS`) when the quant distinguishes them, and the short
 /// SHA (`name@IQ2_XS#c64444d6`) when it does not. Row numbers are forbidden
 /// here: a re-import shifts them and silently repoints every cached id.
-fn model_id_labels(models: &[ModelRecord]) -> HashMap<i64, String> {
+fn model_id_labels(
+    models: &[ModelRecord],
+    bindings: &HashMap<String, (i64, String, bool)>,
+) -> HashMap<i64, String> {
     let mut groups: HashMap<&str, Vec<&ModelRecord>> = HashMap::new();
     for model in models {
         groups.entry(model.name.as_str()).or_default().push(model);
     }
     let mut labels = HashMap::with_capacity(models.len());
     for (name, group) in groups {
-        if group.len() == 1 {
-            labels.insert(group[0].id, name.to_string());
-            continue;
-        }
+        // The frozen binding: the artifact that first answered under the
+        // bare name keeps it, through archives and new quants. A tombstoned
+        // or deleted binding frees nothing " the bare id resolves to the
+        // original artifact or says `model_removed`; it never falls to the
+        // next quant.
+        let frozen = bindings.get(name).and_then(|(id, sha, tombstoned)| {
+            (!*tombstoned
+                && group.iter().any(|model| model.id == *id && model.sha256 == *sha))
+            .then_some(*id)
+        });
+        let others: Vec<&&ModelRecord> = group
+            .iter()
+            .filter(|model| Some(model.id) != frozen)
+            .collect();
         let mut quant_counts: HashMap<&str, usize> = HashMap::new();
-        for model in &group {
+        for model in &others {
             if let Some(quant) = &model.quantization {
                 *quant_counts.entry(quant.as_str()).or_insert(0) += 1;
             }
         }
         for model in group {
+            if frozen == Some(model.id) {
+                labels.insert(model.id, name.to_string());
+                continue;
+            }
             let label = match model.quantization.as_deref() {
                 Some(quant) if quant_counts.get(quant).copied().unwrap_or(0) == 1 => {
                     format!("{name}@{quant}")
                 }
-                Some(quant) => format!(
-                    "{name}@{quant}#{}",
-                    short_sha(&model.sha256)
-                ),
+                Some(quant) => format!("{name}@{quant}#{}", short_sha(&model.sha256)),
                 None => format!("{name}#{}", short_sha(&model.sha256)),
             };
             labels.insert(model.id, label);
@@ -359,7 +382,8 @@ async fn load_requested_model(
         return Ok(None);
     };
     let models = state.models.list()?;
-    let labels = model_id_labels(&models);
+    let bindings = state.models.model_id_bindings()?;
+    let labels = model_id_labels(&models, &bindings);
 
     let loaded = { state.loaded.read().await.clone() };
     if let Some(loaded) = &loaded {
@@ -1341,10 +1365,10 @@ mod tests {
         Accelerator, BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream,
         KvCacheType,
         HardwareInfo, InferenceBackend, Metric, ModelFormat, ModelHandle, ModelLoadConfig,
-        PlacementPlan, ResourceClaim, Result, SpecSource,
+        PlacementPlan, PlacementRequest, ResourceClaim, Result, SpecSource,
     };
     use newton_moe::disabled_plan;
-    use newton_models::{ModelRecord, ModelStore, PlanOutcomeRecord};
+    use newton_models::{ArchiveReason, ModelRecord, ModelStore, PlanOutcomeRecord};
     use std::sync::atomic::AtomicU64;
     use tower::ServiceExt;
 
@@ -2162,6 +2186,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archiving_a_loaded_model_keeps_its_id_visible_until_unloaded() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ct", 8_192))
+            .unwrap();
+        let backend: Arc<dyn InferenceBackend> = Arc::new(MockBackend::new());
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+        state.models.archive_model(
+            record.id,
+            &ArchiveReason::TemporarilyUnavailable,
+        ).unwrap();
+
+        // The archive is retirement, not termination: the loaded model's id
+        // stays in `data` so mid-stream retries resolve, marked archived.
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        let row = data
+            .iter()
+            .find(|entry| entry["id"] == record.name)
+            .expect("the loaded archived model stays visible");
+        assert_eq!(row["archived"], true);
+        assert_eq!(row["loaded"], true);
+        assert!(body["archived"].as_array().unwrap().is_empty());
+
+        // Once it unloads, the id leaves `data` for the archived section.
+        *state.loaded.write().await = None;
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        assert!(data.iter().all(|entry| entry["id"] != record.name));
+        let archived = body["archived"].as_array().unwrap();
+        assert_eq!(archived.len(), 1);
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn chat_against_archived_profile_is_refused_with_model_archived() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cu", 8_192))
+            .unwrap();
+        let profile = newton_core::ModelProfile {
+            id: "profile-archived-chat".to_string(),
+            name: "Archived profile".to_string(),
+            model_id: record.id,
+            variant_id: None,
+            variant: newton_core::ModelVariant::Native,
+            system_prompt: String::new(),
+            generation: Default::default(),
+            runtime: Default::default(),
+            metadata: Default::default(),
+            tool_permissions: vec![],
+        };
+        state.models.upsert_profile(&profile).unwrap();
+        state.models.archive_model(
+            record.id,
+            &ArchiveReason::DoesNotFitHardware {
+                weights_bytes: 19_534_297_600,
+                usable_vram_bytes: 14_384_062_464,
+                measured_at: 1_765_603_200,
+            },
+        ).unwrap();
+        assert_eq!(state.models.profile_active("profile-archived-chat").unwrap(), Some(false));
+
+        // A load that goes through the archived model's record refuses at
+        // admission with the typed reason, whichever path named it.
+        let error = state
+            .load_model_with_placement(
+                record.clone(),
+                Profile::Balanced,
+                None,
+                false,
+                None,
+                PlacementRequest::default(),
+            )
+            .await
+            .err()
+            .expect("an archived model refuses");
+        assert_eq!(error.code, "model_archived");
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn unarchive_reinstates_the_id_and_profile() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cv", 8_192))
+            .unwrap();
+        let profile = newton_core::ModelProfile {
+            id: "profile-reinstate".to_string(),
+            name: "Reinstated profile".to_string(),
+            model_id: record.id,
+            variant_id: None,
+            variant: newton_core::ModelVariant::Native,
+            system_prompt: String::new(),
+            generation: Default::default(),
+            runtime: Default::default(),
+            metadata: Default::default(),
+            tool_permissions: vec![],
+        };
+        state.models.upsert_profile(&profile).unwrap();
+        state.models.archive_model(
+            record.id,
+            &ArchiveReason::TemporarilyUnavailable,
+        ).unwrap();
+        assert_eq!(state.models.profile_active("profile-reinstate").unwrap(), Some(false));
+
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/newton/models/{}/archive", record.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = models_body(&state).await;
+        assert!(body["archived"].as_array().unwrap().is_empty());
+        assert!(
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == record.name),
+            "the id is back in data"
+        );
+        assert_eq!(
+            state.models.profile_active("profile-reinstate").unwrap(),
+            Some(true),
+            "the profile comes back active"
+        );
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
     async fn archived_model_is_not_listed_in_openai_models() {
         let (state, db_path) = roomy_state();
         let dir = db_path.parent().unwrap();
@@ -2169,7 +2336,7 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Cn", 8_192))
             .unwrap();
-        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+        state.models.archive_model(record.id, &ArchiveReason::DoesNotFitHardware { weights_bytes: 19_534_297_600, usable_vram_bytes: 14_384_062_464, measured_at: 0 }).unwrap();
 
         let body = models_body(&state).await;
         let data = body["data"].as_array().unwrap();
@@ -2188,7 +2355,7 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Co", 8_192))
             .unwrap();
-        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+        state.models.archive_model(record.id, &ArchiveReason::DoesNotFitHardware { weights_bytes: 19_534_297_600, usable_vram_bytes: 14_384_062_464, measured_at: 0 }).unwrap();
 
         let request = json!({
             "model": record.name,
@@ -2226,7 +2393,7 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Cp", 8_192))
             .unwrap();
-        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+        state.models.archive_model(record.id, &ArchiveReason::DoesNotFitHardware { weights_bytes: 19_534_297_600, usable_vram_bytes: 14_384_062_464, measured_at: 0 }).unwrap();
         state.models.unarchive_model(record.id).unwrap();
 
         let body = models_body(&state).await;
@@ -2272,15 +2439,18 @@ mod tests {
             .models
             .import_gguf(&model_with_context(dir, "Cq", 8_192))
             .unwrap();
-        let reason = "does not fit (18.2 GiB weights > 13.4 GiB usable)";
-        state.models.archive_model(record.id, reason).unwrap();
+        let reason = ArchiveReason::DoesNotFitHardware { weights_bytes: 19_534_297_600, usable_vram_bytes: 14_384_062_464, measured_at: 1_765_603_200 };
+        state.models.archive_model(record.id, &reason).unwrap();
 
         let body = models_body(&state).await;
         let archived = body["archived"].as_array().unwrap();
         assert_eq!(archived.len(), 1, "the archived section lists the model");
         assert_eq!(archived[0]["id"], record.name);
         assert_eq!(archived[0]["archived"], true);
-        assert_eq!(archived[0]["archived_because"], reason);
+        assert_eq!(
+            archived[0]["archived_because"],
+            serde_json::to_value(&reason).unwrap()
+        );
         assert_eq!(archived[0]["loaded"], false);
         cleanup(state, &db_path);
     }
@@ -2309,13 +2479,36 @@ mod tests {
             .map(|entry| entry["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids.len(), 2, "both artifacts are listed: {ids:?}");
-        for id in &ids {
-            assert!(
-                id.contains('@') && id.contains('#'),
-                "a duplicated name carries quant and SHA: {id}"
-            );
-        }
-        assert_ne!(ids[0], ids[1], "the ids distinguish the artifacts");
+        // The freeze rule: the first import took the bare name and keeps it;
+        // the second gets the quant-bearing id and never claims the bare one.
+        assert!(
+            ids.contains(&"Cr") && ids.contains(&"Cr@F16"),
+            "bare stays frozen to the first artifact, the second takes @quant: {ids:?}"
+        );
+
+        // A third same-name import cannot claim the bare id either, and its
+        // quant now collides with the second's, so it takes the SHA form.
+        let third_path = dir.join("Cr-third.gguf");
+        std::fs::rename(model_with_context(dir, "Cr", 24_576), &third_path).unwrap();
+        let third = state.models.import_gguf(&third_path).unwrap();
+        assert_ne!(third.sha256, second.sha256);
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        let ids: Vec<&str> = data
+            .iter()
+            .filter(|entry| entry["id"].as_str().unwrap_or("").starts_with("Cr"))
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3, "all three are listed: {ids:?}");
+        assert!(
+            ids.iter().any(|id| id.starts_with("Cr@F16#")),
+            "the colliding quant takes the SHA form: {ids:?}"
+        );
+        assert_eq!(
+            ids.iter().filter(|id| **id == "Cr").count(),
+            1,
+            "the bare id is still held by exactly the frozen artifact"
+        );
 
         // A unique name keeps its bare id: no suffix noise.
         let _ = state

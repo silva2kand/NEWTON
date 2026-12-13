@@ -22,7 +22,7 @@ use newton_core::{
 };
 use newton_model_catalog::StoreStatus;
 use newton_models::{
-    recommend, BenchmarkRecord, ModelRecord, MoePlanRecord, PlanOutcomeRecord, Profile,
+    recommend, ArchiveReason, BenchmarkRecord, ModelRecord, MoePlanRecord, PlanOutcomeRecord, Profile,
     Recommendation, RestoreEventRecord, RunRecord, ReregisterOutcome, VariantRecord,
 };
 use serde::Deserialize;
@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use crate::error::ApiError;
 use crate::openai;
-use crate::state::AppState;
+use crate::state::{AppState, FitHereContext};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -1310,9 +1310,10 @@ async fn list_models(
 
 #[derive(Debug, Deserialize)]
 struct ArchiveRequest {
-    /// The verdict the person archived the model under, shown in the
-    /// archived section next to the model.
-    reason: Option<String>,
+    /// The typed verdict the person archived the model under: the archived
+    /// section is filterable by kind, and a hardware change can later ask
+    /// which `does_not_fit_hardware` rows would fit now.
+    reason: ArchiveReason,
 }
 
 async fn import_model(
@@ -1542,14 +1543,14 @@ async fn archive_model(
     Path(id): Path<i64>,
     body: Option<Json<ArchiveRequest>>,
 ) -> Result<Json<Value>, ApiError> {
-    let reason = body
-        .and_then(|Json(body)| body.reason)
-        .unwrap_or_else(|| "archived by the operator".to_string());
-    let profiles_deactivated = state.models.archive_model(id, &reason)?;
+    let Json(body) = body.ok_or_else(|| {
+        ApiError::bad_request("an archive needs a typed reason: {\"reason\": {\"kind\": \"...\", ...}}")
+    })?;
+    let profiles_deactivated = state.models.archive_model(id, &body.reason)?;
     Ok(Json(json!({
         "archived": true,
         "id": id,
-        "reason": reason,
+        "reason": body.reason,
         "profiles_deactivated": profiles_deactivated,
     })))
 }
