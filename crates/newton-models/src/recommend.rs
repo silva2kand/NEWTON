@@ -302,6 +302,7 @@ mod tests {
             expert_bytes_max: None,
             tokenizer: None,
             tokenizer_warnings: Vec::new(),
+            archived: false,
         }
     }
 
@@ -385,6 +386,7 @@ mod tests {
             expert_bytes_max: None,
             tokenizer: None,
             tokenizer_warnings: Vec::new(),
+            archived: false,
         };
         assert_eq!(target_context(&model, Profile::Performance), 65_536);
         // A model that declares less keeps its own ceiling.

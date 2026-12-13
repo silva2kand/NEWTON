@@ -72,7 +72,7 @@ pub async fn list_models(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, ApiError> {
     let models = state.models.list()?;
-    let duplicates = duplicate_names(&models);
+    let labels = model_id_labels(&models);
     let loaded_id = state
         .loaded
         .read()
@@ -80,11 +80,18 @@ pub async fn list_models(
         .as_ref()
         .map(|loaded| loaded.record.id);
 
-    let data: Vec<Value> = models
+    // Archived models are out of the OpenAI list: they refuse to load with
+    // `model_archived`, so advertising them would advertise a capability the
+    // engine will not perform. They answer under `archived`, with the
+    // verdict the person archived them under.
+    let (active, archived): (Vec<&ModelRecord>, Vec<&ModelRecord>) = models
+        .iter()
+        .partition(|model| !model.archived);
+    let data: Vec<Value> = active
         .iter()
         .map(|model| {
             json!({
-                "id": public_model_id(model, &duplicates),
+                "id": public_model_id(model, &labels),
                 "object": "model",
                 "created": model.imported_at,
                 "owned_by": "newton",
@@ -92,31 +99,79 @@ pub async fn list_models(
             })
         })
         .collect();
+    let mut archived_section = Vec::new();
+    for model in &archived {
+        let reason = state.models.archive_reason(model.id).ok().flatten();
+        archived_section.push(json!({
+            "id": public_model_id(model, &labels),
+            "object": "model",
+            "created": model.imported_at,
+            "owned_by": "newton",
+            "archived": true,
+            "archived_because": reason,
+            "quantization": model.quantization,
+            "size_bytes": model.size_bytes,
+            "loaded": loaded_id == Some(model.id),
+        }));
+    }
 
     Ok(Json(json!({
         "object": "list",
         "data": data,
+        "archived": archived_section,
     })))
 }
 
-/// How many models carry each name. Two artifacts of the same model share a
-/// name, and an OpenAI model list needs a unique id for each one.
-fn duplicate_names(models: &[ModelRecord]) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
+/// The OpenAI model id for every model. The id names the artifact, never the
+/// row: a unique name stands alone; a name shared by several artifacts takes
+/// the quant (`name@IQ2_XS`) when the quant distinguishes them, and the short
+/// SHA (`name@IQ2_XS#c64444d6`) when it does not. Row numbers are forbidden
+/// here: a re-import shifts them and silently repoints every cached id.
+fn model_id_labels(models: &[ModelRecord]) -> HashMap<i64, String> {
+    let mut groups: HashMap<&str, Vec<&ModelRecord>> = HashMap::new();
     for model in models {
-        *counts.entry(model.name.clone()).or_insert(0) += 1;
+        groups.entry(model.name.as_str()).or_default().push(model);
     }
-    counts
+    let mut labels = HashMap::with_capacity(models.len());
+    for (name, group) in groups {
+        if group.len() == 1 {
+            labels.insert(group[0].id, name.to_string());
+            continue;
+        }
+        let mut quant_counts: HashMap<&str, usize> = HashMap::new();
+        for model in &group {
+            if let Some(quant) = &model.quantization {
+                *quant_counts.entry(quant.as_str()).or_insert(0) += 1;
+            }
+        }
+        for model in group {
+            let label = match model.quantization.as_deref() {
+                Some(quant) if quant_counts.get(quant).copied().unwrap_or(0) == 1 => {
+                    format!("{name}@{quant}")
+                }
+                Some(quant) => format!(
+                    "{name}@{quant}#{}",
+                    short_sha(&model.sha256)
+                ),
+                None => format!("{name}#{}", short_sha(&model.sha256)),
+            };
+            labels.insert(model.id, label);
+        }
+    }
+    labels
+}
+
+fn short_sha(sha256: &str) -> &str {
+    &sha256[..sha256.len().min(8)]
 }
 
 /// The id a client sees and sends back. A duplicate name gets its registry
 /// id, so both Qwen4 artifacts appear in a model picker.
-fn public_model_id(model: &ModelRecord, duplicates: &HashMap<String, usize>) -> String {
-    if duplicates.get(&model.name).copied().unwrap_or(0) > 1 {
-        format!("{} (#{})", model.name, model.id)
-    } else {
-        model.name.clone()
-    }
+fn public_model_id(model: &ModelRecord, labels: &HashMap<i64, String>) -> String {
+    labels
+        .get(&model.id)
+        .cloned()
+        .unwrap_or_else(|| model.name.clone())
 }
 
 /// A cheap, conservative token estimate. Newton has no tokenizer for the
@@ -304,20 +359,32 @@ async fn load_requested_model(
         return Ok(None);
     };
     let models = state.models.list()?;
-    let duplicates = duplicate_names(&models);
+    let labels = model_id_labels(&models);
+
     let loaded = { state.loaded.read().await.clone() };
     if let Some(loaded) = &loaded {
         if loaded.record.name == requested
-            || public_model_id(&loaded.record, &duplicates) == requested
+            || public_model_id(&loaded.record, &labels) == requested
         {
             return Ok(Some(loaded.record.id));
         }
     }
     let target = match models
         .iter()
-        .find(|model| public_model_id(model, &duplicates) == requested)
+        .find(|model| public_model_id(model, &labels) == requested)
     {
-        Some(model) => model.clone(),
+        Some(model) => {
+            if model.archived {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "model_archived",
+                    format!(
+                        "model '{requested}' is archived on this machine and cannot load; unarchive it first"
+                    ),
+                ));
+            }
+            model.clone()
+        }
         None => {
             let named: Vec<&ModelRecord> = models
                 .iter()
@@ -2076,6 +2143,191 @@ mod tests {
         assert_eq!(error["context_limit"], 65_536);
         assert_eq!(error["tokens_to_cut"], 9_226);
 
+        cleanup(state, &db_path);
+    }
+
+    async fn models_body(state: &Arc<AppState>) -> Value {
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn archived_model_is_not_listed_in_openai_models() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cn", 8_192))
+            .unwrap();
+        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        assert!(
+            data.iter().all(|entry| entry["id"] != record.name),
+            "an archived model must not answer /v1/models: {data:?}"
+        );
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn archived_model_load_is_refused_with_model_archived() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Co", 8_192))
+            .unwrap();
+        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+
+        let request = json!({
+            "model": record.name,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "model_archived");
+        assert!(value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("archived"));
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn unarchive_restores_visibility_and_loadability() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cp", 8_192))
+            .unwrap();
+        state.models.archive_model(record.id, "does not fit this machine").unwrap();
+        state.models.unarchive_model(record.id).unwrap();
+
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        assert!(
+            data.iter().any(|entry| entry["id"] == record.name),
+            "an unarchived model is listable again: {data:?}"
+        );
+        assert!(body["archived"].as_array().unwrap().is_empty());
+
+        // Loadability: the chat no longer refuses with model_archived. The
+        // mock registry loads it and the answer is 200.
+        let request = json!({
+            "model": record.name,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false,
+            "max_tokens": 8,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "unarchive must restore loadability"
+        );
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn archived_model_still_appears_in_the_archived_section_with_fit_verdict() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cq", 8_192))
+            .unwrap();
+        let reason = "does not fit (18.2 GiB weights > 13.4 GiB usable)";
+        state.models.archive_model(record.id, reason).unwrap();
+
+        let body = models_body(&state).await;
+        let archived = body["archived"].as_array().unwrap();
+        assert_eq!(archived.len(), 1, "the archived section lists the model");
+        assert_eq!(archived[0]["id"], record.name);
+        assert_eq!(archived[0]["archived"], true);
+        assert_eq!(archived[0]["archived_because"], reason);
+        assert_eq!(archived[0]["loaded"], false);
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn quant_bearing_ids_name_the_artifact_not_the_row() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        // Two artifacts of the same model name in the same quant: their ids
+        // must carry the short SHA, because a bare `name@quant` would be
+        // ambiguous and a row number would shift on re-import.
+        // Same name, same quant, different bytes: a re-import cannot collide
+        // with the store's sha dedup, so the ids must carry the short SHA.
+        let second_path = dir.join("Cr-second.gguf");
+        std::fs::rename(model_with_context(dir, "Cr", 8_192), &second_path).unwrap();
+        let first_path = model_with_context(dir, "Cr", 16_384);
+        let first = state.models.import_gguf(&first_path).unwrap();
+        let second = state.models.import_gguf(&second_path).unwrap();
+        assert_ne!(first.sha256, second.sha256, "different files, same name");
+
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        let ids: Vec<&str> = data
+            .iter()
+            .filter(|entry| entry["id"].as_str().unwrap_or("").starts_with("Cr"))
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "both artifacts are listed: {ids:?}");
+        for id in &ids {
+            assert!(
+                id.contains('@') && id.contains('#'),
+                "a duplicated name carries quant and SHA: {id}"
+            );
+        }
+        assert_ne!(ids[0], ids[1], "the ids distinguish the artifacts");
+
+        // A unique name keeps its bare id: no suffix noise.
+        let _ = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cs", 8_192))
+            .unwrap();
+        let body = models_body(&state).await;
+        let data = body["data"].as_array().unwrap();
+        assert!(
+            data.iter().any(|entry| entry["id"] == "Cs"),
+            "a unique name keeps its bare id: {data:?}"
+        );
         cleanup(state, &db_path);
     }
 

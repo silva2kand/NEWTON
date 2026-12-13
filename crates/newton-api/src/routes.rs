@@ -72,6 +72,10 @@ pub fn router() -> Router<Arc<AppState>> {
             "/v1/newton/models/:id/recommendation",
             get(model_recommendation),
         )
+        .route(
+            "/v1/newton/models/:id/archive",
+            post(archive_model).delete(unarchive_model),
+        )
         .route("/v1/newton/catalog", get(list_catalog))
         .route("/v1/newton/catalog/discover", post(discover_catalog))
         .route(
@@ -1304,6 +1308,13 @@ async fn list_models(
     Ok(Json(state.models.list()?))
 }
 
+#[derive(Debug, Deserialize)]
+struct ArchiveRequest {
+    /// The verdict the person archived the model under, shown in the
+    /// archived section next to the model.
+    reason: Option<String>,
+}
+
 async fn import_model(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ImportModelRequest>,
@@ -1520,6 +1531,41 @@ async fn discover_catalog(State(state): State<Arc<AppState>>) -> Result<Json<Val
         .await
         .map_err(|error| ApiError::internal(format!("discovery task failed: {error}")))?;
     Ok(Json(json!({ "report": report, "entries": entries })))
+}
+
+/// Archive a model: out of the OpenAI list and the default table, refused at
+/// load with `model_archived`, profiles inactive, the file untouched. The
+/// reason is the verdict the person saw when they clicked; archiving is
+/// never automatic.
+async fn archive_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    body: Option<Json<ArchiveRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    let reason = body
+        .and_then(|Json(body)| body.reason)
+        .unwrap_or_else(|| "archived by the operator".to_string());
+    let profiles_deactivated = state.models.archive_model(id, &reason)?;
+    Ok(Json(json!({
+        "archived": true,
+        "id": id,
+        "reason": reason,
+        "profiles_deactivated": profiles_deactivated,
+    })))
+}
+
+/// Undo an archive: the model is listable and loadable again and its
+/// profiles come back active.
+async fn unarchive_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let profiles_reactivated = state.models.unarchive_model(id)?;
+    Ok(Json(json!({
+        "archived": false,
+        "id": id,
+        "profiles_reactivated": profiles_reactivated,
+    })))
 }
 
 async fn model_recommendation(

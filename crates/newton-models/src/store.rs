@@ -24,7 +24,8 @@ pub const COLUMNS: &str = "id, path, name, format, architecture, parameter_count
      context_length, block_count, embedding_length, head_count, head_count_kv, key_length, \
      value_length, size_bytes, license, imported_at, sha256, expert_count, expert_used_count, \
      moe_layer_count, expert_bytes_min, expert_bytes_max, tokenizer_model_type, \
-     tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings";
+     tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings, \
+     archived";
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -151,6 +152,10 @@ pub enum PlanErrorKind {
     /// usable context. Decided at admission from a fresh probe, before any
     /// load, so the row is a 0.6 s refusal instead of a 600 s spill.
     InsufficientVram,
+    /// The model was archived on this machine: it is retired from the lists
+    /// and refuses to load until someone unarchives it. Deliberate, never
+    /// automatic: the fit check shows the verdict, a person clicks.
+    ModelArchived,
     /// The required context does not fit memory while a smaller context
     /// would: the prompt is the driver. Admission-only, with the largest
     /// fitting context in the error details.
@@ -204,6 +209,7 @@ impl PlanErrorKind {
             Self::ModelSwitchInProgress => "model_switch_in_progress",
             Self::ContextOverflow => "context_overflow",
             Self::InsufficientVram => "insufficient_vram",
+            Self::ModelArchived => "model_archived",
             Self::ContextExceedsMemory => "context_exceeds_memory",
             Self::DraftArtifactMismatch => "draft_artifact_mismatch",
             Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
@@ -260,6 +266,10 @@ pub struct ModelRecord {
     pub expert_bytes_max: Option<u64>,
     pub tokenizer: Option<TokenizerIdentity>,
     pub tokenizer_warnings: Vec<TokenizerWarning>,
+    /// Archived on this machine: out of the lists, refused at load with
+    /// `model_archived`, the file untouched. Set by a person, never
+    /// automatically.
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +677,7 @@ impl ModelStore {
             connection: Mutex::new(connection),
         };
         store.migrate_unknown_cancel_reasons()?;
+        store.migrate_archive_flags()?;
         store.reconcile_dead_runs()?;
         store.check_vocabulary()?;
         Ok(store)
@@ -705,6 +716,44 @@ impl ModelStore {
             [],
         )?;
         Ok(ids.len())
+    }
+
+    /// The 2026-12-13 migration: `models.archived` and `profiles.active`.
+    /// Archiving is a DB flag, never a file deletion; profiles of an
+    /// archived model flip to inactive in the same transaction and come
+    /// back on unarchive. Idempotent: a database that already has the
+    /// columns (fresh schema) skips the ALTERs and records the version.
+    fn migrate_archive_flags(&self) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        let has_column = |table: &str, column: &str| -> Result<bool, ModelError> {
+            let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names.iter().any(|name| name == column))
+        };
+        if !has_column("models", "archived")? {
+            connection.execute(
+                "ALTER TABLE models ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            connection.execute(
+                "ALTER TABLE models ADD COLUMN archive_reason TEXT",
+                [],
+            )?;
+        }
+        if !has_column("profiles", "active")? {
+            connection.execute(
+                "ALTER TABLE profiles ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        connection.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at)
+             VALUES (20261213, '2026-12-13')",
+            [],
+        )?;
+        Ok(())
     }
 
     /// A dead engine leaves `running` rows behind: a window close, a
@@ -772,6 +821,83 @@ impl ModelStore {
         let rows = statement.query_map([], row_to_model)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(ModelError::from)
+    }
+
+    /// Archive a model: out of the OpenAI list and the default table, refused
+    /// at load with `model_archived`, profiles inactive, the file untouched.
+    /// The reason is the fit verdict the person saw when they clicked.
+    pub fn archive_model(&self, id: i64, reason: &str) -> Result<usize, ModelError> {
+        let connection = self.lock()?;
+        let archived = connection
+            .prepare(
+                "UPDATE models SET archived = 1, archive_reason = ?2 WHERE id = ?1",
+            )?
+            .execute(params![id, reason])?;
+        if archived != 1 {
+            return Err(ModelError::RecordNotFound(format!(
+                "model {id} was not found"
+            )));
+        }
+        let profiles = connection
+            .prepare("UPDATE profiles SET active = 0 WHERE model_id = ?1 AND active = 1")?
+            .execute(params![id])?;
+        connection.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at)
+             VALUES (20261213, '2026-12-13')",
+            [],
+        )?;
+        tracing::info!(
+            model_id = id,
+            profiles_deactivated = profiles,
+            reason = %reason,
+            "model archived"
+        );
+        Ok(profiles)
+    }
+
+    /// Undo an archive: the model is listable and loadable again and its
+    /// profiles come back active, so unarchive restores the exact state the
+    /// archive transaction changed.
+    pub fn unarchive_model(&self, id: i64) -> Result<usize, ModelError> {
+        let connection = self.lock()?;
+        let unarchived = connection
+            .prepare(
+                "UPDATE models SET archived = 0, archive_reason = NULL WHERE id = ?1",
+            )?
+            .execute(params![id])?;
+        if unarchived != 1 {
+            return Err(ModelError::RecordNotFound(format!(
+                "model {id} was not found"
+            )));
+        }
+        let profiles = connection
+            .prepare("UPDATE profiles SET active = 1 WHERE model_id = ?1 AND active = 0")?
+            .execute(params![id])?;
+        Ok(profiles)
+    }
+
+    /// The archived reason a model carries, if any is recorded. The reason
+    /// is prose from the person who archived it, shown in the archived
+    /// section next to the fit verdict.
+    pub fn archive_reason(&self, id: i64) -> Result<Option<String>, ModelError> {
+        let connection = self.lock()?;
+        let reason = connection
+            .prepare("SELECT archive_reason FROM models WHERE id = ?1")?
+            .query_row(params![id], |row| row.get::<_, Option<String>>(0))
+            .optional()?;
+        Ok(reason.flatten())
+    }
+
+    /// A profile's active flag, for the panel and the tests.
+    pub fn profile_active(&self, profile_id: &str) -> Result<Option<bool>, ModelError> {
+        let connection = self.lock()?;
+        let active = connection
+            .prepare("SELECT active FROM profiles WHERE id = ?1")?
+            .query_row(params![profile_id], |row| {
+                row.get::<_, Option<i64>>(0).map(|value| value.unwrap_or(1) != 0)
+            })
+            .optional()?;
+        Ok(active)
     }
 
     pub fn get(&self, id: i64) -> Result<ModelRecord, ModelError> {
@@ -2052,7 +2178,9 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
             tokenizer_vocab_size INTEGER,
             tokenizer_hash TEXT,
             special_tokens_hash TEXT,
-            tokenizer_warnings TEXT
+            tokenizer_warnings TEXT,
+            archived INTEGER NOT NULL DEFAULT 0,
+            archive_reason TEXT
         );
         CREATE TABLE IF NOT EXISTS artifacts (
             id TEXT PRIMARY KEY,
@@ -2073,7 +2201,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
             tokenizer_vocab_size INTEGER,
             tokenizer_hash TEXT,
             special_tokens_hash TEXT,
-            tokenizer_warnings TEXT
+            tokenizer_warnings TEXT,
+            archived INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS variants (
             id TEXT PRIMARY KEY,
@@ -2099,7 +2228,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
             metadata_json TEXT NOT NULL,
             tool_permissions_json TEXT NOT NULL,
             created_at INTEGER NOT NULL,
-            variant_id TEXT
+            variant_id TEXT,
+            active INTEGER NOT NULL DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS virtual_models (
             id TEXT PRIMARY KEY,
@@ -2295,6 +2425,7 @@ fn ensure_column(
 }
 
 fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
+    let archived = row.get::<_, Option<i64>>(28)?.unwrap_or(0) != 0;
     let tokenizer_warnings = parse_warnings(row.get::<_, Option<String>>(27)?.as_deref());
     Ok(ModelRecord {
         id: row.get(0)?,
@@ -2327,6 +2458,7 @@ fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
             row.get(26)?,
         ),
         tokenizer_warnings,
+            archived,
     })
 }
 
@@ -3635,5 +3767,41 @@ mod tests {
         );
 
         fixture.cleanup();
+    }
+    #[test]
+    fn archiving_a_model_deactivates_its_profiles() {
+        let path = unique_path("newton-store-archive", "gguf");
+        write_gguf(&path, "Archived Model", 8192, 32, 4096, 32);
+        let (store, _db) = open_store();
+        let model = store.import_gguf(&path).unwrap();
+
+        let mut profile =
+            sample_profile("profile-arch", "Archived profile", None, ModelVariant::Native);
+        profile.model_id = model.id;
+        store.upsert_profile(&profile).unwrap();
+        assert_eq!(store.profile_active("profile-arch").unwrap(), Some(true));
+
+        let deactivated = store
+            .archive_model(model.id, "does not fit (18.2 GiB weights > 13.4 GiB usable)")
+            .unwrap();
+        assert_eq!(deactivated, 1, "the profile flips in the same transaction");
+        assert_eq!(store.profile_active("profile-arch").unwrap(), Some(false));
+        assert_eq!(
+            store.archive_reason(model.id).unwrap().as_deref(),
+            Some("does not fit (18.2 GiB weights > 13.4 GiB usable)")
+        );
+
+        // Unarchive restores the exact state the archive transaction changed.
+        let reactivated = store.unarchive_model(model.id).unwrap();
+        assert_eq!(reactivated, 1);
+        assert_eq!(store.profile_active("profile-arch").unwrap(), Some(true));
+        assert_eq!(store.archive_reason(model.id).unwrap(), None);
+    }
+
+    #[test]
+    fn archiving_an_unknown_model_refuses() {
+        let (store, _db) = open_store();
+        let error = store.archive_model(424_242, "no such model").unwrap_err();
+        assert!(matches!(error, ModelError::RecordNotFound(_)), "{error}");
     }
 }

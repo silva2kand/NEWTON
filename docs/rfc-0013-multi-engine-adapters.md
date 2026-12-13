@@ -624,3 +624,41 @@ admission row that names it, and asserts a fresh state loads cleanly.
   stands, and Phase 2's resident-budget control keeps its full value.
 - If a phase's exit test cannot meet the honest band, the verdict is
   `marginal` for this machine, and the RFC records it rather than shipping.
+
+## 12. Addendum: the model surface's honesty (2026-12-13)
+
+The model list carried the same failure class this RFC exists to kill: a
+Context column showing the model's trained context (1,048,576 for the Qwen4
+artifacts) that no card here can serve, OpenAI ids that were row numbers
+(`(#2)`, `(#3)`), a test fixture answering `/v1/models`, and no loaded
+indicator. The pins:
+
+- **Archived models.** `models.archived` plus `archive_reason`, set only by
+  a person (the table shows the fit verdict and an Archive button; the
+  system never archives by itself " auto-archive is the silent-substitution
+  class). An archived model is out of the OpenAI `data` list and answers
+  under `archived` with its verdict; loading it refuses with typed
+  `model_archived` " distinct from `insufficient_vram`, which says "try a
+  smaller context" where `model_archived` says "this was intentionally
+  retired" " and the refusal writes an admission row. Profiles of an
+  archived model flip to `profiles.active = 0` in the same transaction and
+  back on unarchive. The file stays on disk: an archive is a DB flag, not a
+  deletion, because an IQ3_S that cannot fit a 16 GiB card is a
+  future-machine asset. Tests: `archived_model_is_not_listed_in_openai_models`,
+  `archived_model_load_is_refused_with_model_archived`,
+  `archiving_a_model_deactivates_its_profiles`,
+  `unarchive_restores_visibility_and_loadability`,
+  `archived_model_still_appears_in_the_archived_section_with_fit_verdict`.
+- **OpenAI ids name the artifact, never the row.** A unique name stands
+  bare; a name shared by several artifacts takes `name@quant` when the
+  quant distinguishes them and `name@quant#<sha8>` when it does not. A
+  re-import cannot repoint a cached id: the store sha-dedupes identical
+  imports, and a genuinely new artifact gets its own content-addressed id.
+  Test: `quant_bearing_ids_name_the_artifact_not_the_row`.
+- **The panel's Context column distinguishes trained from fits-here.**
+  `trained 1,048,576 · fits here ~5,155`, computed from the same fit-check
+  arithmetic as admission, with `fits here: unknown, reload to measure`
+  when the free-VRAM reading is stale. The trained context is metadata; the
+  fitting context is the fact. (Panel work, lands with the Loaded
+  indicator, the Unload-disable-when-nothing-is-loaded fix, and the
+  archived section.)

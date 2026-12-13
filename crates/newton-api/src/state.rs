@@ -2239,6 +2239,23 @@ impl AppState {
         placement: PlacementRequest,
     ) -> Result<LoadedModel, ApiError> {
         let _guard = self.load_lock.lock().await;
+        if record.archived {
+            // Archived is a person's decision, recorded with its reason. The
+            // refusal is typed and distinct from `insufficient_vram`:
+            // insufficient says "try a smaller context", archived says "this
+            // was intentionally retired". The admission row carries the kind.
+            let admission_free = self.probe_free_memory().await;
+            let mut attempt = LoadAttempt::start(self.models.clone(), &record, admission_free)?;
+            attempt.reject(PlanErrorKind::ModelArchived, OutcomeStage::Admission, None);
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "model_archived",
+                format!(
+                    "model '{}' is archived on this machine and cannot load; unarchive it first",
+                    record.name
+                ),
+            ));
+        }
         let engine = *self.engine.read().await;
         if engine != EngineState::On {
             let admission_free = self.probe_free_memory().await;
