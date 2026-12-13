@@ -11,7 +11,7 @@ inventory is a read instead of an hour of process archaeology. Probed
 | 18081 | PolyStrata | qwen4-35b-a3b-ud-iq2_xs | — | — | — | engine-poly 0.1.66 | down |
 | 18082 | uncensored engine | qwen4-35b-a3b-uncensored | — | — | — | — | down |
 | 18083 | llama.cpp b12977 | minicpm5-15b-a2-5b-uncensored | — | 65,536 | — | — | down (was the silent router fallback — fixed) |
-| 7421 | hermes-engine | ternary-27B + lanes | **64k claimed, model limit TBD** | — | **only when no qwen4 engine holds the card** | — | active; cold 36 s / warm 3.1 s at short prompts; 64k cold unmeasured |
+| 7421 | hermes-engine | ternary-27B + lanes | **64k VERIFIED (trained 262,144)** | — | **only when no qwen4 engine holds the card** | — | 2026-12-13: trained context 262,144 (GGUF qwen35.context_length) — 64k is configuration, not a model limit; served 65,536 ctx q8_0 KV full offload cold in 24.4 s; 55k-token prompt TTFT 176.2 s (~312 tok/s prefill), identical prompt cached TTFT 421 ms; card 13,980/16,384 with the qwen4 engine resident; hermes reports a 61,440 window for a 65,536 request |
 | 8422 | Newton API | 7 registered models; DSH used Nanbeige (2.4 GiB) | 75k if DSH points here | **65,536 (deployed)** | **Nanbeige at 75k q8_0: yes (~9.6 GiB)**; **35B at 75k q8_0: no (15.1 GiB), q4_0: marginal (~14.4 GiB)** | git 424d8d9 build; newtond.exe 3c889d7f…992ced, Newton.exe a51e7897…e50697 | **deployed 2026-12-12; measured: refuses 79,985-token prompt with `context_overflow` at 65,536 (row 424, exact, 0.6 s) — Newton cannot serve 75k at this ceiling; DSH uses strata 18080** |
 | 8423 | llama-server (Newton's engine) | Newton's loaded model | follows Newton | — | — | — | follows Newton |
 | 8491 | OpenDot profile | Meta-Llama-3.1-8B Q4_K_M | unknown | unknown | unknown | — | **unknown — do not re-discover, measure** |
@@ -27,6 +27,22 @@ inventory is a read instead of an hour of process archaeology. Probed
 - **Router autostart bound**: `QWEN4_AUTOSTART_TIMEOUT` (default 240 s) bounds how
   long a request waits for the owning engine to load before the typed 503. Long
   by design for cold 35B loads; tune per environment.
+- **Lane exclusivity is the system-level rule and it is OPEN.** On this 16 GB
+  card one engine owns the card at a time. Hermes's yield (the flip script's
+  `Clear-HermesGpu` POST to `POST /api/local/stop`) is the mechanism, and it
+  failed silently on 2026-12-13 ("could not free GPU … timed out", started
+  Strata anyway, into a spilled card). The mechanism as of vendor 5eb73bd:
+  bounded yield, confirmed before any engine starts, hard-fail with exit 3 →
+  typed `gpu_not_available` (503, holder PIDs from nvidia-smi, the free
+  command, Retry-After 30); `QWEN4_AUTOSTART_ALLOW_SPILL=1` overrides
+  deliberately. Not solved: the yield itself can still time out; the honest
+  state is "refuse, don't spill". The card holder on 2026-12-13 was
+  hermes-engine's ternary-bonsai-2-5-27b-uncensored-ptq1-0 lane.
+- **Newton's VRAM fit check is committed but NOT deployed.** e953ebd adds the
+  admission-time fit check (fresh probe, headroom max(card/10, 1 GiB), typed
+  `insufficient_vram` / `context_exceeds_memory`, post-load `wddm_spill_detected`).
+  The deployed newtond is still 424d8d9; the check goes live at the next
+  deploy, which also needs the smoke gate rerun.
 - **Newton at 75k**: the committed ceiling is 65,536 — below DSH's 75k
   requirement. Nanbeige (DSH's Newton model) fits 75k on q8_0 KV (~9.6 GiB
   total) if the ceiling rises to ~78k; the 35B does not fit 75k on q8_0
