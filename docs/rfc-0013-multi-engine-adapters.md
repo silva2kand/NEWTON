@@ -911,7 +911,68 @@ indicator. The pins:
   warm); the row records both paths' sizes and SHA-256s, so a reader can
   prove the bytes are identical rather than take "copy" on faith; the
   expert split is sampled at the first `T`, not at `DONE` (the running
-  total dilutes an early cold signature); and the row carries
-  `cold_verified`. A run that cannot verify the cold condition reports
-  "ratio measured, cold condition unverified" -- the same honest fallback
-  as the IO-counter amendment.
+  total dilutes an early cold signature); and `cold_verified` is set by
+  code, not by intention: the mechanism is the different-volume check --
+  the copy lives on a volume the engine has never read from, and
+  `cold_verified` is true only when the copy's volume differs from the
+  original's AND the copy's mtime is later than the engine's last load of
+  the original (the engine cannot have cached a file it never opened). No
+  purge utility, no reboot dependency. A run that cannot verify the cold
+  condition reports "ratio measured, cold condition unverified" -- the
+  same honest fallback as the IO-counter amendment.
+
+Pinned before the exit probe (2026-12-13, the review round):
+
+- **The cancel-origin rule is origin-consulting, and both directions are
+  pinned by name.** A dead backend reports `Cancelled` because its token
+  died with it; the resolver reads the pending origin before writing the
+  row. `killed_engine_with_engine_off_origin_writes_interrupted_by_engine_off`
+  pins the off direction (failed/failed/interrupted_by_engine_off, stage
+  generate, no strata-poly.exe survives -- the test formerly named
+  `engine_off_during_an_active_strata_generation_stops_the_tree`, same
+  body). `killed_engine_with_user_origin_writes_cancelled_not_
+  interrupted_by_engine_off` pins the user direction: a `POST /cancel`
+  whose engine is then killed externally (taskkill by PID, not
+  engine/off, not force_stop) writes the clean user cancel --
+  cancelled/cancelled/error_kind null/cancel_reason user/stage generate.
+  The rule this pins: dead backend + origin user -> cancelled; dead
+  backend + origin engine_off -> interrupted_by_engine_off; an unknown
+  origin stays cancel_error. Without the origin consult, a user cancel
+  that outlives its engine came out failed/cancel_error -- a row that
+  blamed the cancel for the kill.
+- **`backend_exited` is still produced, and the case is named.** The
+  interception catches the dead-token kill (Exited/Io with a cancelled
+  token -> Cancelled -> the origin rewrite). A genuine engine death with
+  a live token -- a crash, an IO death, no cancel, no kill -- keeps its
+  own kind: `engine_crash_with_live_token_writes_backend_exited` runs the
+  stubborn helper's own crash (it exits on a GEN whose prompt ids carry
+  the bytes of "crash") and pins the row
+  failed/failed/backend_exited/cancel_reason null/stage generate. The
+  vocabulary invariant stays honest: the kind exists because a code path
+  writes it, not because history did.
+- **The exit probe's model is gated twice, and the second gate has no
+  key yet.** The fit gate: the model must fit the card at the profile's
+  context, or admission refuses it and there is no GEN to measure. The
+  family gate: strata-poly refuses non-Qwen4 architectures (typed
+  `wrong_model_family`), so the fitting registered models -- Nanbeige
+  (2.4 GiB), qwen2.5-3b (2 GiB), both llama-family -- cannot produce the
+  probe's GEN at all, let alone the expert split that is the cause
+  metric. The 35B packs are family-compatible but do not pass the
+  admission fit check as sized today (the backend declares no mmap
+  expert routing, so the plan requires the whole model in VRAM). The
+  options, for the RFC's owner to decide before the run: (a) the probe
+  runs the Qwen4-35B pack directly against strata-poly -- the engine
+  splits experts VRAM/CPU by design and the live probe already loaded it
+  (`READY 4096 stop` in 4.2 s); the measurement is the engine's, not an
+  end-to-end Newton run; (b) the adapter declares mmap expert routing so
+  the fit check sizes the VRAM tier only, and the 35B loads through
+  newtond -- real adapter work, Phase 1-sized; (c) a smaller
+  family-compatible pack is produced -- none exists on disk today. The
+  row names the model and the context either way.
+- **The exit row records `vram_free_at_probe` and `vram_free_at_load`.**
+  The CUDA probe found 724 MiB free -- fine for "does CUDA enumerate",
+  wrong for "what is the cold/warm ratio": other processes' residency
+  pollutes the ratio and the expert split. If `vram_free_at_probe` is
+  under 12 GiB, the row carries the value and the caveat "not comparable
+  to a clean-card run"; the number may be reported but does not close
+  the criterion on its own.

@@ -3769,14 +3769,54 @@ mod tests {
         cleanup(state, &db_path);
     }
 
-    /// The strata_poly lifecycle gate: engine off during an active strata
-    /// generation stops the tree. The helper plays the engine badly on
-    /// purpose -- it streams `T` lines forever and ignores `STOP` and
-    /// `QUIT` -- so only the forced kill ends it. Off must deliver: the
-    /// stream ends, the row is failed/failed/interrupted_by_engine_off at
-    /// stage generate, and no process named strata-poly.exe survives.
-    #[tokio::test]
-    async fn engine_off_during_an_active_strata_generation_stops_the_tree() {
+    // The lifecycle tests spawn, kill, and poll real processes named
+    // strata-poly.exe; a concurrent test's engine would break another
+    // test's by-name poll and any by-name kill. One lock serializes them.
+    static STRATA_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A codec where text bytes are ids and back: the lifecycle tests
+    /// exercise the kill and the crash, not the tokenizer.
+    struct ByteCodec;
+    impl newton_backends::strata_poly::PromptCodec for ByteCodec {
+        fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, String> {
+            Ok(text.bytes().map(|byte| byte as u32).collect())
+        }
+        fn id_bytes(&self, id: u32) -> std::result::Result<Vec<u8>, String> {
+            Ok(vec![id as u8])
+        }
+    }
+
+    /// Every live strata-poly.exe PID, from PowerShell's process list.
+    /// tasklist through `cmd /C` mangles the quoted /FI filter -- the old
+    /// by-name poll errored on every call and passed vacuously on the
+    /// empty answer; this invocation cannot fail that way.
+    #[cfg(test)]
+    fn strata_poly_pids() -> Vec<u32> {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-Process -Name 'strata-poly' -ErrorAction SilentlyContinue).Id",
+            ])
+            .output()
+            .expect("powershell runs");
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .filter_map(|token| token.parse::<u32>().ok())
+            .collect()
+    }
+
+    /// The lifecycle harness: a real strata-poly.exe child (the stubborn
+    /// helper), the fake discovery tree around it, and a state whose
+    /// strata backend loaded the test model through the real path.
+    /// Returns the state, the database path, the tree, and the engine
+    /// child's PID (the one process the helper spawns).
+    async fn strata_lifecycle_harness() -> (
+        Arc<AppState>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        u32,
+    ) {
         let helper = std::path::PathBuf::from(env!("OUT_DIR")).join(format!(
             "newton-stubborn-backend{}",
             std::env::consts::EXE_SUFFIX
@@ -3809,17 +3849,7 @@ mod tests {
         )
         .unwrap();
 
-        // A byte codec: text bytes are ids and back. The lifecycle gate
-        // tests the kill, not the tokenizer.
-        struct ByteCodec;
-        impl newton_backends::strata_poly::PromptCodec for ByteCodec {
-            fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, String> {
-                Ok(text.bytes().map(|byte| byte as u32).collect())
-            }
-            fn id_bytes(&self, id: u32) -> std::result::Result<Vec<u8>, String> {
-                Ok(vec![id as u8])
-            }
-        }
+        let before = strata_poly_pids();
 
         // The state: the strata backend in the registry, on hardware whose
         // GPU matches its capabilities.
@@ -3873,10 +3903,40 @@ mod tests {
         };
         let state = Arc::new(AppState::new(hardware, backends, store, None));
         let loaded = state
-            .load_model(record.clone(), Profile::Balanced, None, false)
+            .load_model(record, Profile::Balanced, None, false)
             .await
             .expect("the strata engine loads through the real path");
         assert_eq!(loaded.backend_name, "strata_poly");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = loop {
+            let fresh: Vec<u32> = strata_poly_pids()
+                .into_iter()
+                .filter(|pid| !before.contains(pid))
+                .collect();
+            if let [pid] = fresh[..] {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine child never appeared in tasklist"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        (state, db_path, tree, pid)
+    }
+
+    /// The lifecycle gate, engine-off origin, pinned by name: a killed
+    /// engine with the off origin writes interrupted_by_engine_off. The
+    /// helper plays the engine badly on purpose -- it streams `T` lines
+    /// forever and ignores `STOP` and `QUIT` -- so only the forced kill
+    /// ends it. Off must deliver: the stream ends, the row is
+    /// failed/failed/interrupted_by_engine_off at stage generate, and no
+    /// process named strata-poly.exe survives.
+    #[tokio::test]
+    async fn killed_engine_with_engine_off_origin_writes_interrupted_by_engine_off() {
+        let _lifecycle = STRATA_LIFECYCLE_LOCK.lock().await;
+        let (state, db_path, tree, _pid) = strata_lifecycle_harness().await;
 
         // A generation in flight: the helper streams T lines forever.
         let chat_state = state.clone();
@@ -3953,20 +4013,198 @@ mod tests {
         // The tree: no process named strata-poly.exe survives the off.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let tasklist = std::process::Command::new("cmd")
-                .args(["/C", "tasklist /FI \"IMAGENAME eq strata-poly.exe\" /NH"])
-                .output()
-                .expect("tasklist runs");
-            let text = String::from_utf8_lossy(&tasklist.stdout);
-            if !text.contains("strata-poly.exe") {
+            let survivors = strata_poly_pids();
+            if survivors.is_empty() {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "a strata-poly.exe survived the engine off: {text}"
+                "a strata-poly.exe survived the engine off: {survivors:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+
+        std::fs::remove_dir_all(&tree).ok();
+        cleanup(state, &db_path);
+    }
+
+    /// The lifecycle gate, user origin, pinned by name: a user
+    /// `POST /cancel` whose engine dies under it writes the clean user
+    /// cancel -- status cancelled, no error_kind, cancel_reason user --
+    /// never the off row, and never a failed cancel_error that blames the
+    /// user's cancel for the kill. The kill here is external (taskkill by
+    /// PID, not engine/off, not force_stop), so the run's only facts are:
+    /// token dead, backend gone. Without the origin-consulting rewrite
+    /// this row comes out failed/cancel_error.
+    #[tokio::test]
+    async fn killed_engine_with_user_origin_writes_cancelled_not_interrupted_by_engine_off() {
+        let _lifecycle = STRATA_LIFECYCLE_LOCK.lock().await;
+        let (state, db_path, tree, pid) = strata_lifecycle_harness().await;
+
+        // A generation in flight: the helper streams T lines forever.
+        let chat_state = state.clone();
+        let chat = tokio::spawn(async move {
+            crate::app(chat_state)
+                .oneshot(chat_request(true))
+                .await
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.active_generation_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The user cancels, mid-stream.
+        let cancel_state = state.clone();
+        let cancel = tokio::spawn(async move {
+            crate::app(cancel_state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/newton/cancel")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        let cancel_response = tokio::time::timeout(std::time::Duration::from_secs(10), cancel)
+            .await
+            .expect("the cancel route must answer while the engine streams")
+            .unwrap();
+        assert_eq!(cancel_response.status(), StatusCode::ACCEPTED);
+
+        // Then the engine dies externally: not engine/off, not force_stop.
+        let killed = std::process::Command::new("cmd")
+            .args(["/C", &format!("taskkill /F /PID {pid}")])
+            .output()
+            .expect("taskkill runs");
+        assert!(
+            killed.status.success(),
+            "taskkill must kill the engine child: {}",
+            String::from_utf8_lossy(&killed.stdout)
+        );
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            to_bytes(chat.await.unwrap().into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("the stream must end in bounded time once the engine is gone")
+        .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("[DONE]"), "the stream must end: {text}");
+
+        // The load's own row is stage load; the gate is about the run.
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let rows: Vec<_> = outcomes
+            .into_iter()
+            .filter(|row| row.stage == "generate")
+            .collect();
+        assert_eq!(rows.len(), 1, "one inference row: {rows:?}");
+        assert_eq!(rows[0].status, "cancelled");
+        assert_eq!(rows[0].outcome, "cancelled");
+        assert_eq!(rows[0].error_kind, None);
+        assert_eq!(rows[0].cancel_reason.as_deref(), Some("user"));
+        assert_eq!(rows[0].stage, "generate");
+
+        // The tree: the killed PID is gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Id"),
+                ])
+                .output()
+                .expect("powershell runs");
+            let text = String::from_utf8_lossy(&output.stdout);
+            if !text.contains(&pid.to_string()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine child survived the kill: {text}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+
+        std::fs::remove_dir_all(&tree).ok();
+        cleanup(state, &db_path);
+    }
+
+    /// The origin question's other half at the engine level: a genuine
+    /// engine death -- the helper crashes on its own GEN, no cancel, no
+    /// kill -- with the run's token still alive writes `backend_exited`.
+    /// Only the dead-token kill is intercepted as Cancelled; a live-token
+    /// crash keeps its own kind.
+    #[tokio::test]
+    async fn engine_crash_with_live_token_writes_backend_exited() {
+        let _lifecycle = STRATA_LIFECYCLE_LOCK.lock().await;
+        let (state, db_path, tree, _pid) = strata_lifecycle_harness().await;
+
+        // The byte codec turns "crash" into the id sequence the helper
+        // crashes on. No cancel, no off: the engine dies on its own.
+        let request = json!({
+            "model": "mock",
+            "messages": [{ "role": "user", "content": "crash" }],
+            "stream": true,
+            "max_tokens": 8,
+        });
+        let chat_state = state.clone();
+        let chat = tokio::spawn(async move {
+            crate::app(chat_state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.active_generation_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            to_bytes(chat.await.unwrap().into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("the stream must end in bounded time once the engine crashes")
+        .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("[DONE]"), "the stream must end: {text}");
+        assert!(
+            text.contains("backend_exited"),
+            "the stream says the engine died: {text}"
+        );
+
+        // The load's own row is stage load; the gate is about the run.
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let rows: Vec<_> = outcomes
+            .into_iter()
+            .filter(|row| row.stage == "generate")
+            .collect();
+        assert_eq!(rows.len(), 1, "one inference row: {rows:?}");
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].error_kind.as_deref(), Some("backend_exited"));
+        assert_eq!(rows[0].cancel_reason, None);
+        assert_eq!(rows[0].stage, "generate");
 
         std::fs::remove_dir_all(&tree).ok();
         cleanup(state, &db_path);
@@ -4429,7 +4667,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backend_cancel_error_without_off_is_cancel_error() {
+    async fn a_backend_cancelled_on_user_cancel_writes_the_clean_cancel() {
         let (state, db_path, record) = test_state();
         let backend = Arc::new(ScriptedBackend::new(ScriptMode::CancelErrorOnCancel));
         let generating = backend.generating.clone();
@@ -4457,9 +4695,10 @@ mod tests {
         let _response = chat.await.unwrap();
 
         let row = inference_row(&state);
-        assert_eq!(row.status, "failed");
-        assert_eq!(row.outcome, "failed");
-        assert_eq!(row.error_kind.as_deref(), Some("cancel_error"));
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(row.outcome, "cancelled");
+        assert_eq!(row.error_kind, None);
+        assert_eq!(row.cancel_reason.as_deref(), Some("user"));
         cleanup(state, &db_path);
     }
 

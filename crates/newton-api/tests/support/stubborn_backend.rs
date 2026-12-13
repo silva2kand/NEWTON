@@ -225,9 +225,17 @@ fn serve_lines() {
     let _ = stdout.flush();
     let _ = writeln!(stdout, "READY 512 stop");
     let _ = stdout.flush();
+    // The one crash the engine owns: a GEN whose prompt ids carry the
+    // bytes of "crash" (99,114,97,115,104) kills the process mid-decode.
+    // This is a genuine engine death -- no cancel, no kill -- the case
+    // `backend_exited` exists for. STOP and QUIT stay ignored.
+    const CRASH_IDS: &str = "99,114,97,115,104";
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.starts_with("GEN ") {
+            if line.contains(CRASH_IDS) {
+                std::process::exit(3);
+            }
             // An endless decode that ignores every cancel: the stalled
             // prefill and the polite STOP both do nothing here.
             loop {
@@ -237,6 +245,6 @@ fn serve_lines() {
             }
         }
         // STOP, QUIT, everything else: ignored. The process only dies by
-        // the kill.
+        // the kill or by its own crash.
     }
 }

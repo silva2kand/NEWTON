@@ -190,15 +190,24 @@ fn row_for(signal: TerminalSignal, pending: Option<CancelOrigin>) -> TerminalRow
             failed(PlanErrorKind::InterruptedByEngineOff, Some(CancelOrigin::EngineOff))
         }
         TerminalSignal::BackendError { kind } => {
-            let kind = match (kind, pending) {
+            match (kind, pending) {
+                // A dead backend reports Cancelled because its token died
+                // with it. The origin decides the row: engine/off is the
+                // off failure; a user cancel that outlives its engine is
+                // the clean user cancel the user asked for -- not a failed
+                // row that blames the cancel for the kill.
                 (Some(PlanErrorKind::Cancelled), Some(CancelOrigin::EngineOff)) => {
-                    PlanErrorKind::InterruptedByEngineOff
+                    failed(PlanErrorKind::InterruptedByEngineOff, pending)
                 }
-                (Some(PlanErrorKind::Cancelled), _) => PlanErrorKind::CancelError,
-                (Some(kind), _) => kind,
-                (None, _) => PlanErrorKind::CancelError,
-            };
-            failed(kind, pending)
+                (Some(PlanErrorKind::Cancelled), Some(CancelOrigin::User)) => {
+                    cancelled(CancelOrigin::User)
+                }
+                (Some(PlanErrorKind::Cancelled), _) => {
+                    failed(PlanErrorKind::CancelError, pending)
+                }
+                (Some(kind), _) => failed(kind, pending),
+                (None, _) => failed(PlanErrorKind::CancelError, pending),
+            }
         }
         TerminalSignal::Disconnect => match pending {
             Some(CancelOrigin::EngineOff) => failed(PlanErrorKind::InterruptedByEngineOff, pending),
@@ -323,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_cancel_error_uses_off_only_when_off_is_pending() {
+    fn backend_cancel_uses_the_origin_off_writes_off_user_writes_cancelled() {
         let off = TerminalResolver::new();
         off.note_cancel(CancelOrigin::EngineOff);
         let row = off
@@ -337,6 +346,9 @@ mod tests {
             Some(PlanErrorKind::InterruptedByEngineOff)
         );
 
+        // A user cancel whose engine died under it is the clean user
+        // cancel: the kill was the cancel's consequence, not a failure
+        // the user must answer for.
         let user = TerminalResolver::new();
         user.note_cancel(CancelOrigin::User);
         let row = user
@@ -344,9 +356,23 @@ mod tests {
                 kind: Some(PlanErrorKind::Cancelled),
             })
             .row;
+        assert_eq!(row.status, OutcomeStatus::Cancelled);
+        assert_eq!(row.outcome, "cancelled");
+        assert_eq!(row.error_kind, None);
+        assert_eq!(row.cancel_reason, Some("user"));
+        assert_eq!(row.stage, OutcomeStage::Generate);
+
+        // An origin the row cannot name cleanly stays a cancel_error.
+        let unknown = TerminalResolver::new();
+        unknown.note_cancel(CancelOrigin::Unknown);
+        let row = unknown
+            .resolve(TerminalSignal::BackendError {
+                kind: Some(PlanErrorKind::Cancelled),
+            })
+            .row;
         assert_eq!(row.status, OutcomeStatus::Failed);
         assert_eq!(row.error_kind, Some(PlanErrorKind::CancelError));
-        assert_eq!(row.cancel_reason, Some("user"));
+        assert_eq!(row.cancel_reason, Some("unknown"));
     }
 
     #[test]
