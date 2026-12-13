@@ -341,6 +341,47 @@ scope forced:
   delta recorded as the near-zero secondary it is — is proposed to the
   RFC's owner and decided before the exit test, not silently.
 
+Landed in the client (commit 675ea72, tested):
+
+- Discovery scans both layouts (the Strata component tree
+  `shapes/*/engine/<version>/` and the PolyStrata install's
+  `terminal/engine-poly`) for `strata-poly.exe`, reads each candidate's own
+  `BUILD.json`, prefers the highest version, and refuses a lower one with
+  `unsupported_engine_version`. Verified against the live tree: the
+  components tree carries only the `strata-q4-lite` pack engines
+  (0.1.76/0.1.79, not the client's binary) and the client's
+  `strata-poly.exe` is `terminal/engine-poly/BUILD.json` version 0.1.66,
+  src da0e075dee237a14 -- exactly the pin's source.
+- `verify_pack_files`: every required file present and hash-identical to
+  the profile, else `strata_poly_pack_incomplete` named by its path.
+- `verify_cuda_runtime`: the pack engine's CUDA DLLs (`cublas64_13`,
+  `cublasLt64_13`) load from the discovered DLL dir after spawn and before
+  the first `VRAM`; a failure is `cuda_runtime_missing` and no `GEN` is
+  ever sent. The DLL dir rides on the child's PATH at spawn.
+- `wait_ready`: `INFO` lines are skipped, `READY <ctx> stop` is the
+  load-complete signal, and a malformed `READY` is a protocol error. `VRAM`
+  is sent exactly once after `READY` with the profile's reserve.
+- The `strata_poly` backend: one engine per loaded model, `engine_busy`
+  (429, Retry-After) on a second concurrent generation, kill-and-respawn
+  at the switch path, graceful `QUIT` then a bounded kill on unload, the
+  streaming decode holding split multi-byte characters, and the client's
+  cancel-to-`STOP` mapping.
+- The DONE row map (`to_row_fields`) and its test
+  `every_done_field_lands_in_its_row_field`: every mapped field asserted
+  against a scripted fifteen-field DONE, `weights_paged_in_bytes` pinned
+  to `None`.
+- The error mapping: `wrong_model_family` for the observed family shape,
+  everything unrecognized `engine_rejected_load` with the engine's message
+  preserved as data.
+- The API-side codec (`newton-api::strata::PackCodec`) over the verified
+  pack BPE; the decode-boundary test pins the split-character hold.
+
+Still open for Phase 1, in order: the live registration (the launcher
+registers the backend when the roots are configured), the exit probe's
+live run (cold/warm ratio from raw TTFTs, cause from the engine's expert
+split), and the state-level lifecycle test with a stubborn child. The
+exit-criterion arithmetic is done when the probe says so, not before.
+
 Error mapping: the engine's `ERR <message>` replies map to typed reasons —
 `wrong_model_family` for the observed "is a 'llama' model, which this engine
 does not run" shape, `strata_poly_pack_incomplete` for missing or
