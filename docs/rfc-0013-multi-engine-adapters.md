@@ -316,19 +316,34 @@ arithmetic is pinned:
 "error_kind": "context_overflow",
 "prompt_tokens": N,        // the exact count
 "context_limit": M,        // the largest context Newton plans
-"tokens_to_cut": N - M,
+"tokens_to_cut": (N + reply_budget) - M,   // requirement minus limit;
+                           // reply_budget is the request's max_tokens or the
+                           // 4,096 default reservation
 "count_method": "exact",
 "outcome_id": ...
 ```
 
 Test: `exact_overflow_body_tokens_to_cut_arithmetic` asserts
-`prompt_tokens - context_limit == tokens_to_cut`. Without that assertion an
-agent eventually cuts by the wrong amount and loops.
+`prompt_tokens + max_tokens - context_limit == tokens_to_cut`. Without that
+assertion an agent eventually cuts by the wrong amount and loops. The
+boundary is pinned because the reply reservation hides it: a prompt of
+exactly `ceiling - max_tokens + 1` (65,536 and 4,096 give 61,441) fits the
+context alone but its requirement is one token over, so the per-model
+ceiling check must fire `context_overflow` with `tokens_to_cut: 1` — not
+the fit gate, and not a silently truncated reply. Test:
+`boundary_prompt_one_over_reply_reservation_refuses_with_one_cut`.
 
-The round trip is gated: an estimate below 80 percent of the loaded context
-skips `/tokenize` (`count_method = estimated`); at or above 80 percent the
-backend counts once. Tests: `short_prompt_does_not_call_tokenize` and
-`near_limit_prompt_calls_tokenize`.
+The 80 percent gate is capability-aware, per format: a backend that declares
+`counts_locally = true` (the Rust BPE in `newton-models`; `strata_poly` with
+`gguf_with_bpe`) counts always, pays no round trip, and every row says
+`count_method = exact` — the gate does not apply to it. A backend without
+local counting keeps the gate: an estimate below 80 percent of the loaded
+context skips `/tokenize` (`count_method = estimated`); at or above 80
+percent the backend counts once. Tests: `short_prompt_does_not_call_tokenize`
+and `near_limit_prompt_calls_tokenize` for the gated branch; one FakeBackend
+test per branch for the capability split (`counts_locally_counts_without_the_gate_always_exact` and
+`no_local_count_keeps_the_eighty_percent_gate`), so `strata_poly` does not
+inherit the HTTP gate.
 
 Model switch: exact count must be obtained without a full weight load when
 possible. Preferred path is a Rust BPE tokenizer in `newton-models`, built
