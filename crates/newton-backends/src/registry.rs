@@ -22,6 +22,10 @@ impl BackendRegistry {
         Self::default()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+
     pub fn register(&mut self, backend: Arc<dyn InferenceBackend>) {
         if let Some(index) = self
             .backends

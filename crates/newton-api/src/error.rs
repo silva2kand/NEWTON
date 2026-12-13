@@ -129,11 +129,14 @@ impl From<BackendError> for ApiError {
         if let Some(failure) = error.failure() {
             details.insert("error_kind".to_string(), json!(failure.as_str()));
         }
+        // RFC 5.3: a 35B prefill on this card is tens of seconds warm and
+        // minutes cold, so the busy retry hint is 30 s -- the value for a
+        // slow engine, not a fast queue.
         let retry_after = matches!(
             error.code.as_str(),
             "engine_busy" | "model_switch_in_progress"
         )
-        .then_some(2u64);
+        .then_some(30u64);
         Self {
             status,
             code: error.code,

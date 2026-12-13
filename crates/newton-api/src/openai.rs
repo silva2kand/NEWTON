@@ -815,7 +815,9 @@ fn peaks_from_delta(
 /// Seconds a deferred chat tells the client to wait before it retries. A load
 /// takes tens of seconds, so the client retries a few times before the switch
 /// or grow finishes.
-const RETRY_AFTER_SECS: u64 = 5;
+// RFC 5.3: the busy retry hint is the slow-engine value (a 35B prefill is
+// tens of seconds warm, minutes cold), not the fast-queue value.
+const RETRY_AFTER_SECS: u64 = 30;
 
 /// The reply cap. The request wins, then the profile default. With neither,
 /// the model gets the rest of its context: an agent that writes a long file
@@ -1389,8 +1391,8 @@ mod tests {
     use crate::state::EngineState;
     use newton_backends::MockBackend;
     use newton_core::{
-        Accelerator, BackendCapabilities, BackendMetrics, GenerationRequest, GenerationStream,
-        KvCacheType,
+        Accelerator, BackendCapabilities, BackendMetrics, CpuInfo, GenerationRequest,
+        GenerationStream, GpuInfo, GpuVendor, KvCacheType, MemoryInfo,
         HardwareInfo, InferenceBackend, Metric, ModelFormat, ModelHandle, ModelLoadConfig,
         PlacementPlan, PlacementRequest, ResourceClaim, Result, SpecSource,
     };
@@ -1924,8 +1926,8 @@ mod tests {
                 .headers()
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok()),
-            Some("5"),
-            "the client needs a retry-after it can honor"
+            Some("30"),
+            "the client needs a retry-after it can honor: the slow-engine value (RFC 5.3), not a fast queue's"
         );
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
@@ -3764,6 +3766,209 @@ mod tests {
         );
         assert!(text.contains("[DONE]"), "the stream must end: {text}");
 
+        cleanup(state, &db_path);
+    }
+
+    /// The strata_poly lifecycle gate: engine off during an active strata
+    /// generation stops the tree. The helper plays the engine badly on
+    /// purpose -- it streams `T` lines forever and ignores `STOP` and
+    /// `QUIT` -- so only the forced kill ends it. Off must deliver: the
+    /// stream ends, the row is failed/failed/interrupted_by_engine_off at
+    /// stage generate, and no process named strata-poly.exe survives.
+    #[tokio::test]
+    async fn engine_off_during_an_active_strata_generation_stops_the_tree() {
+        let helper = std::path::PathBuf::from(env!("OUT_DIR")).join(format!(
+            "newton-stubborn-backend{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert!(
+            helper.exists(),
+            "the stubborn backend helper must be built: {}",
+            helper.display()
+        );
+
+        // The fake discovery tree: the helper, as strata-poly.exe, with the
+        // BUILD.json the pin's version check reads.
+        let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!(
+                "strata-tree-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let engine_dir = tree.join("engine-poly");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let exe = engine_dir.join("strata-poly.exe");
+        std::fs::copy(&helper, &exe).unwrap();
+        std::fs::write(
+            engine_dir.join("BUILD.json"),
+            r#"{"version": "0.1.66", "src": "da0e075dee237a14"}"#,
+        )
+        .unwrap();
+
+        // A byte codec: text bytes are ids and back. The lifecycle gate
+        // tests the kill, not the tokenizer.
+        struct ByteCodec;
+        impl newton_backends::strata_poly::PromptCodec for ByteCodec {
+            fn encode(&self, text: &str) -> std::result::Result<Vec<u32>, String> {
+                Ok(text.bytes().map(|byte| byte as u32).collect())
+            }
+            fn id_bytes(&self, id: u32) -> std::result::Result<Vec<u8>, String> {
+                Ok(vec![id as u8])
+            }
+        }
+
+        // The state: the strata backend in the registry, on hardware whose
+        // GPU matches its capabilities.
+        let dir = newton_test_support::test_tempdir("strata-lifecycle");
+        let db_path = dir.join(format!(
+            "strata-lifecycle-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
+        let record = store.import_gguf(&fixture).unwrap();
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(Arc::new(newton_backends::strata_poly::StrataPolyBackend::new(
+            vec![tree.clone()],
+            newton_backends::strata_poly::PackSpec {
+                verify_runtime: false,
+                ..Default::default()
+            },
+            Arc::new(
+                |_gguf: &std::path::Path| {
+                    Ok(Arc::new(ByteCodec)
+                        as Arc<dyn newton_backends::strata_poly::PromptCodec>)
+                },
+            ),
+        )));
+        let hardware = HardwareInfo {
+            cpu: CpuInfo {
+                brand: "test".into(),
+                logical_cores: 8,
+                physical_cores: 4,
+                arch: "x86_64".into(),
+            },
+            memory: MemoryInfo {
+                total_bytes: 8 * 1024 * 1024 * 1024,
+                available_bytes: 6 * 1024 * 1024 * 1024,
+            },
+            gpus: vec![GpuInfo {
+                vendor: GpuVendor::Nvidia,
+                name: "test gpu".into(),
+                vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
+                vram_free_bytes: Some(8 * 1024 * 1024 * 1024),
+                driver: None,
+                accelerators: vec![Accelerator::Cuda],
+            }],
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+        let loaded = state
+            .load_model(record.clone(), Profile::Balanced, None, false)
+            .await
+            .expect("the strata engine loads through the real path");
+        assert_eq!(loaded.backend_name, "strata_poly");
+
+        // A generation in flight: the helper streams T lines forever.
+        let chat_state = state.clone();
+        let chat = tokio::spawn(async move {
+            crate::app(chat_state)
+                .oneshot(chat_request(true))
+                .await
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.active_generation_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Engine off, mid-stream. The helper ignores STOP: only the forced
+        // kill ends it.
+        let off_state = state.clone();
+        let off = tokio::spawn(async move {
+            crate::app(off_state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/newton/engine/off")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            to_bytes(chat.await.unwrap().into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("the stream must end in bounded time once off force-stops the engine")
+        .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("[DONE]"), "the stream must end: {text}");
+        assert!(
+            text.contains("interrupted_by_engine_off"),
+            "the stream says the off did it: {text}"
+        );
+        let off_response = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            off,
+        )
+        .await
+        .expect("engine off must not hang behind a stubborn engine")
+        .unwrap();
+        assert_eq!(off_response.status(), StatusCode::OK);
+        assert_eq!(state.engine_state().await, EngineState::Off);
+        assert!(state.loaded.read().await.is_none());
+
+        // The load's own row is stage load; the gate is about the run.
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let rows: Vec<_> = outcomes
+            .into_iter()
+            .filter(|row| row.stage == "generate")
+            .collect();
+        assert_eq!(rows.len(), 1, "one inference row: {rows:?}");
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(
+            rows[0].error_kind.as_deref(),
+            Some("interrupted_by_engine_off")
+        );
+        assert_eq!(rows[0].stage, "generate");
+
+        // The tree: no process named strata-poly.exe survives the off.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let tasklist = std::process::Command::new("cmd")
+                .args(["/C", "tasklist /FI \"IMAGENAME eq strata-poly.exe\" /NH"])
+                .output()
+                .expect("tasklist runs");
+            let text = String::from_utf8_lossy(&tasklist.stdout);
+            if !text.contains("strata-poly.exe") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a strata-poly.exe survived the engine off: {text}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+
+        std::fs::remove_dir_all(&tree).ok();
         cleanup(state, &db_path);
     }
 

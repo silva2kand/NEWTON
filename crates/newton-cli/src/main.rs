@@ -32,6 +32,8 @@ struct Args {
     model: Option<PathBuf>,
     profile: Profile,
     variant_id: Option<String>,
+    strata_engine_root: Option<PathBuf>,
+    strata_pack_root: Option<PathBuf>,
 }
 
 impl Default for Args {
@@ -55,6 +57,8 @@ impl Default for Args {
             model: None,
             profile: Profile::Balanced,
             variant_id: None,
+            strata_engine_root: None,
+            strata_pack_root: None,
         }
     }
 }
@@ -127,13 +131,51 @@ async fn main() -> Result<()> {
             "llama.cpp backend configured"
         );
         backends.register(Arc::new(backend));
-    } else if args.mock {
+    }
+
+    // The strata_poly backend registers only when both roots resolve; one
+    // root without the other is a typed startup failure, never an adapter
+    // bug at first load.
+    let strata_codec_pack = match (
+        args.strata_engine_root.as_deref(),
+        args.strata_pack_root.as_deref(),
+    ) {
+        (None, None) => None,
+        (engine_root, pack_root) => {
+            match newton_api::strata::strata_registration(engine_root, pack_root) {
+                newton_api::strata::StrataRegistration::Registered { pack_root, .. } => {
+                    tracing::info!(
+                        engine_root = %engine_root.unwrap_or(std::path::Path::new("")).display(),
+                        pack_root = %pack_root.display(),
+                        "strata_poly backend configured"
+                    );
+                    Some(pack_root)
+                }
+                newton_api::strata::StrataRegistration::InstallIncomplete { detail } => {
+                    bail!("strata_poly_install_incomplete: {detail}")
+                }
+                newton_api::strata::StrataRegistration::NotConfigured => None,
+            }
+        }
+    };
+    if let Some(pack_root) = strata_codec_pack {
+        let factory = newton_api::strata::pack_codec_factory(pack_root);
+        let pack = newton_backends::strata_poly::PackSpec::default();
+        backends.register(Arc::new(newton_backends::strata_poly::StrataPolyBackend::new(
+            vec![args.strata_engine_root.clone().expect("checked")],
+            pack,
+            Arc::new(factory),
+        )));
+    }
+    if args.mock && backends.is_empty() {
         backends.register(Arc::new(MockBackend::new()));
         tracing::warn!("using the mock backend; generated text is not from a real model");
-    } else {
+    }
+    if backends.is_empty() {
         bail!(
-            "no inference backend configured; use --mock for a test backend or \
-             --sidecar <program> for a real engine"
+            "no inference backend configured; use --mock for a test backend, \
+             --sidecar <program> for a real engine, or --strata-engine-root + \
+             --strata-pack-root for strata_poly"
         );
     }
 
@@ -217,6 +259,16 @@ fn parse_args() -> Result<Args> {
                 } else {
                     eprintln!("warning: --api-token is no longer supported; set NEWTON_API_TOKEN instead");
                 }
+            }
+            "--strata-engine-root" => {
+                args.strata_engine_root = Some(
+                    iterator.next().context("--strata-engine-root needs a directory")?.into(),
+                );
+            }
+            "--strata-pack-root" => {
+                args.strata_pack_root = Some(
+                    iterator.next().context("--strata-pack-root needs a directory")?.into(),
+                );
             }
             "--port" => {
                 let value = iterator.next().context("--port needs a value")?;

@@ -376,11 +376,45 @@ Landed in the client (commit 675ea72, tested):
 - The API-side codec (`newton-api::strata::PackCodec`) over the verified
   pack BPE; the decode-boundary test pins the split-character hold.
 
-Still open for Phase 1, in order: the live registration (the launcher
-registers the backend when the roots are configured), the exit probe's
-live run (cold/warm ratio from raw TTFTs, cause from the engine's expert
-split), and the state-level lifecycle test with a stubborn child. The
-exit-criterion arithmetic is done when the probe says so, not before.
+Landed after that (commits after 4b509a9, tested):
+
+- **Registration.** `newton-api::strata::strata_registration(engine_root,
+  pack_root)`: both roots resolve -> Registered; one missing -> typed
+  `strata_poly_install_incomplete` at startup (newtond bails with that
+  reason on `--strata-engine-root`/`--strata-pack-root`), never an adapter
+  bug at first load; neither -> NotConfigured, no error. Test:
+  `strata_poly_registration_requires_both_roots`.
+- **The lifecycle gate.** `engine_off_during_an_active_strata_generation_
+  stops_the_tree`: a real strata-poly.exe child (the stubborn helper in a
+  line-protocol mode) streams a generation forever and ignores `STOP` and
+  `QUIT`; engine off force-stops it -- the locks are split so the kill
+  never waits behind the generation it is ending -- the stream ends, the
+  row is failed/failed/interrupted_by_engine_off at stage generate, and
+  no process named strata-poly.exe survives. The row it wrote on the run:
+  ttft 18 ms, 19.97 tok/s, moe_cap_reason backend_unsupported (advisory).
+  The kill-to-cancellation rule that makes the row honest: a run whose
+  token is dead reports the cancellation code, whoever cancelled -- the
+  resolver knows the origin (user or engine/off) and does the rewrite.
+- **The CUDA 13 / SM 8.6 pre-check ran live (2026-12-13), no GEN.**
+  strata-poly 0.1.66 with the pack engine's CUDA 13 DLLs on PATH: the
+  engine enumerates the card and answers VRAM -- INFO at spawn (engine
+  0.1.66, expert_slots 482, vram_free_mib 724), `READY 4096 stop` after
+  4.2 s, and the one `VRAM 512` command resized the expert cache (482 ->
+  701 slots, vram_free_mib 724 -> 510). "strata-poly 0.1.66 with CUDA 13
+  DLLs: enumerates the A5000 = YES." The exit criterion's environment
+  stands; the fallback stays named but unused.
+- **`engine_busy` Retry-After is 30, not 2** (the backend-error map and
+  the chat path's `RETRY_AFTER_SECS` together): a 35B prefill on this
+  card is tens of seconds warm and minutes cold, so the busy hint is the
+  slow-engine value. The grow-429 test now pins the header.
+
+Still open for Phase 1, in order: the live registration end to end
+through newtond (the launcher-side registration and its gate are tested;
+a real load of the Qwen4 pack through newtond has not run yet) and the
+exit probe's live run (cold/warm ratio from raw TTFTs, cause from the
+engine's expert split, the cold condition from a byte-identical copy at
+an untouched path per the cold-copy spec). The exit-criterion arithmetic
+is done when the probe says so, not before.
 
 Error mapping: the engine's `ERR <message>` replies map to typed reasons —
 `wrong_model_family` for the observed "is a 'llama' model, which this engine
@@ -870,3 +904,14 @@ indicator. The pins:
   unload is disabled when `loaded_model` is null, and the switch is
   disabled while the state is starting or stopping. The desktop shell
   serves the module and the ordering test requires it before `app.js`.
+
+- **The cold-copy spec, pinned before the exit probe runs.** The copy is
+  made before the engine ever touches the original, on a different volume
+  (the page cache of the original would make a same-volume byte-copy
+  warm); the row records both paths' sizes and SHA-256s, so a reader can
+  prove the bytes are identical rather than take "copy" on faith; the
+  expert split is sampled at the first `T`, not at `DONE` (the running
+  total dilutes an early cold signature); and the row carries
+  `cold_verified`. A run that cannot verify the cold condition reports
+  "ratio measured, cold condition unverified" -- the same honest fallback
+  as the IO-counter amendment.

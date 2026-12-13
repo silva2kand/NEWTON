@@ -19,6 +19,16 @@ use std::time::{Duration, Instant};
 fn main() {
     ensure_sigterm_ignored();
     let args: Vec<String> = std::env::args().collect();
+    // The strata_poly lifecycle mode: the engine's serve-loop shape on
+    // stdio. Prints the load's INFO + READY lines, then streams `T` tokens
+    // forever on a `GEN` and ignores `STOP` and `QUIT` -- the stubborn
+    // engine whose only end is the Job Object kill. It also spawns a real
+    // child (a second copy of itself holding nothing), so the tree kill has
+    // a tree to kill.
+    if args.iter().any(|argument| argument == "--serve") {
+        serve_lines();
+        return;
+    }
     if args.iter().any(|argument| argument == "--child") {
         let port = arg_value(&args, "--port")
             .and_then(|value| value.parse::<u16>().ok())
@@ -200,5 +210,33 @@ fn handle(mut stream: TcpStream, alias: &str) {
         let _ = stream.write_all(
             b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
         );
+    }
+}
+
+/// The strata_poly lifecycle mode: the engine's line protocol, badly. A
+/// `GEN` streams `T` lines forever and never answers `STOP` or `QUIT`, so
+/// only the Job Object's kill ends it. A grandchild holds a second port so
+/// the kill has a tree to catch.
+fn serve_lines() {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "INFO context=512 the stubborn engine loads");
+    let _ = stdout.flush();
+    let _ = writeln!(stdout, "READY 512 stop");
+    let _ = stdout.flush();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.starts_with("GEN ") {
+            // An endless decode that ignores every cancel: the stalled
+            // prefill and the polite STOP both do nothing here.
+            loop {
+                let _ = writeln!(stdout, "T 9");
+                let _ = stdout.flush();
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // STOP, QUIT, everything else: ignored. The process only dies by
+        // the kill.
     }
 }

@@ -696,7 +696,9 @@ pub async fn verify_pack_files(files: &[PackFile]) -> Result<(), ClientError> {
             }
         })?;
         let actual = format!("{:x}", Sha256::digest(&bytes));
-        if actual != file.expected_sha256 {
+        // An empty expectation means the profile declares no hash for this
+        // file; the existence check above is then the whole contract.
+        if !file.expected_sha256.is_empty() && actual != file.expected_sha256 {
             return Err(ClientError::PackIncomplete {
                 detail: format!(
                     "{} hashes {} but the profile expects {}",
@@ -946,6 +948,11 @@ pub trait PromptCodec: Send + Sync {
     fn id_bytes(&self, id: u32) -> Result<Vec<u8>, String>;
 }
 
+/// Builds the codec for the model being loaded: each pack carries its own
+/// tokenizer, verified at load against the GGUF's metadata.
+pub type CodecFactory =
+    Arc<dyn Fn(&std::path::Path) -> Result<Arc<dyn PromptCodec>, String> + Send + Sync>;
+
 /// The streaming decode buffer: raw bytes plus how many are emitted.
 /// `push_bytes` returns the text that is now unambiguously decodable -- a
 /// multi-byte character split across two ids holds back its partial bytes
@@ -1000,6 +1007,9 @@ pub struct PackSpec {
     pub dll_dir: Option<std::path::PathBuf>,
     /// The reserve the one `VRAM` command carries, from the profile.
     pub expert_reserve_mib: Option<u32>,
+    /// Run the CUDA runtime check at load. The lifecycle tests skip it:
+    /// their fake tree has no GPU stack, and the check has its own test.
+    pub verify_runtime: bool,
 }
 
 /// The CUDA DLLs the runtime check loads, per pack, after spawn and before
@@ -1014,23 +1024,35 @@ pub const REQUIRED_CUDA_DLLS: &[&str] = &["cublas64_13.dll", "cublasLt64_13.dll"
 pub struct StrataPolyBackend {
     roots: Vec<std::path::PathBuf>,
     pack: PackSpec,
-    codec: Arc<dyn PromptCodec>,
-    slot: Arc<tokio::sync::Mutex<Option<SpawnedEngine>>>,
+    codec_factory: CodecFactory,
+    slot: Arc<tokio::sync::Mutex<Option<LoadedStrata>>>,
     in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// The discovery evidence the row records: which engine served this run.
     discovered: tokio::sync::Mutex<Option<DiscoveredEngine>>,
 }
 
+/// The loaded engine and its codec, together in the slot. The locks are
+/// split on purpose: a generation holds the connection for its whole run,
+/// and the kill path must never wait for it -- a stubborn engine that
+/// ignores `STOP` would otherwise deadlock engine/off behind the very
+/// generation it is killing. The child lock stays free while a generation
+/// runs, so `force_stop` kills immediately and the generation's reader
+/// errors out on its own.
+struct LoadedStrata {
+    connection: Arc<tokio::sync::Mutex<Connection<tokio::process::ChildStdout>>>,
+    child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
+    child_pid: u32,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    codec: Arc<dyn PromptCodec>,
+    model_path: std::path::PathBuf,
+}
+
 impl StrataPolyBackend {
-    pub fn new(
-        roots: Vec<std::path::PathBuf>,
-        pack: PackSpec,
-        codec: Arc<dyn PromptCodec>,
-    ) -> Self {
+    pub fn new(roots: Vec<std::path::PathBuf>, pack: PackSpec, codec_factory: CodecFactory) -> Self {
         Self {
             roots,
             pack,
-            codec,
+            codec_factory,
             slot: Arc::new(tokio::sync::Mutex::new(None)),
             in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             discovered: tokio::sync::Mutex::new(None),
@@ -1169,7 +1191,9 @@ impl InferenceBackend for StrataPolyBackend {
             .dll_dir
             .clone()
             .unwrap_or_else(|| engine.engine_dir.clone());
-        verify_cuda_runtime(&dll_dir, REQUIRED_CUDA_DLLS).map_err(map_client_error)?;
+        if self.pack.verify_runtime {
+            verify_cuda_runtime(&dll_dir, REQUIRED_CUDA_DLLS).map_err(map_client_error)?;
+        }
 
         // Spawn with the pack engine's DLL dir on the child's PATH; the Job
         // Object is bound before the first command.
@@ -1193,6 +1217,10 @@ impl InferenceBackend for StrataPolyBackend {
         };
         let context = ready.map_err(map_client_error)?;
 
+        // The codec: the load's verified tokenizer. A disagreement between
+        // the GGUF's metadata and the pack's files already refused above.
+        let codec = (self.codec_factory)(&artifact).map_err(|error| BackendError::new("bad_request", error))?;
+
         // VRAM exactly once, with the profile's reserve: it resizes the
         // expert cache, so it is a configuration command, never a probe.
         if self.pack.expert_reserve_mib.is_some() {
@@ -1211,7 +1239,22 @@ impl InferenceBackend for StrataPolyBackend {
             "strata-poly engine ready"
         );
         let sha8: String = spawned.binary_sha256.chars().take(8).collect();
-        *self.slot.lock().await = Some(spawned);
+        let child_pid = spawned.child.id().unwrap_or(0);
+        let SpawnedEngine {
+            child,
+            connection,
+            stderr_tail: _,
+            binary_sha256: _,
+        } = spawned;
+        let child = Arc::new(tokio::sync::Mutex::new(child));
+        *self.slot.lock().await = Some(LoadedStrata {
+            connection: Arc::new(tokio::sync::Mutex::new(connection)),
+            child,
+            child_pid,
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            codec,
+            model_path: artifact,
+        });
         self.discovered.lock().await.replace(engine);
         Ok(ModelHandle {
             id: format!("strata-poly-{sha8}"),
@@ -1234,28 +1277,27 @@ impl InferenceBackend for StrataPolyBackend {
                 "a generation is already in flight on this engine; retry after it finishes",
             ));
         }
-
-        // The prompt is encoded here, before the slot: a codec failure is
-        // the request's fault, not the engine's.
-        let prompt = prompt_text(&request.messages);
-        let ids = match self.codec.encode(&prompt) {
-            Ok(ids) if !ids.is_empty() => ids,
-            Ok(_) => {
-                self.in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+        // The task needs only the connection and the codec, not the whole
+        // slot: the Arcs clone and the locks stay split.
+        let (connection, codec) = {
+            let slot = self.slot.lock().await;
+            let Some(loaded) = slot.as_ref() else {
+                self.in_flight
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 return Err(BackendError::new(
-                    "bad_request",
-                    "the prompt encoded to zero tokens",
+                    "backend_unavailable",
+                    "no strata-poly engine is loaded; load a model first",
                 ));
-            }
-            Err(error) => {
-                self.in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(BackendError::new("bad_request", error));
-            }
+            };
+            (loaded.connection.clone(), loaded.codec.clone())
         };
 
-        let slot = self.slot.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<GenerationEvent>(64);
+        let request_id = "strata-poly-gen".to_string();
+        let cancel_for_task = cancel.clone();
+        let request_id_for_task = request_id.clone();
+        let request_messages = request.messages.clone();
         let in_flight = self.in_flight.clone();
-        let codec = self.codec.clone();
         let sampling = Sampling {
             temperature: Some(request.temperature),
             top_p: Some(request.top_p),
@@ -1264,112 +1306,173 @@ impl InferenceBackend for StrataPolyBackend {
         };
         let max_new = request.max_tokens;
 
-        let (sender, receiver) = tokio::sync::mpsc::channel::<GenerationEvent>(64);
-        let request_id = "strata-poly-gen".to_string();
-        let cancel_for_task = cancel.clone();
-        let request_id_for_task = request_id.clone();
-
-        // The generation holds the slot for its whole run; the stream's
-        // consumer gets tokens as the engine emits them. Dropping the
-        // stream cancels the token, which turns into one STOP line.
+        // The generation holds the CONNECTION for its whole run; the child
+        // lock stays free, so a forced stop never waits for this task. The
+        // stream's consumer gets tokens as the engine emits them, and
+        // dropping the stream cancels the token, which turns into one STOP
+        // line for an engine that answers it.
         tokio::spawn(async move {
             let _in_flight_guard = InFlightGuard(in_flight.clone());
-            let mut slot = slot.lock().await;
-            let event = loop {
-                let Some(engine) = slot.as_mut() else {
-                    break GenerationEvent::Error {
-                        request_id: request_id_for_task.clone(),
-                        error: BackendError::new(
-                            "backend_unavailable",
-                            "no strata-poly engine is loaded",
-                        ),
-                    };
-                };
+            let mut connection = connection.lock().await;
 
-                let _ = sender
-                    .send(GenerationEvent::Started {
-                        request_id: request_id_for_task.clone(),
-                    })
-                    .await;
-                let mut decode = DecodeBuffer::default();
-                let mut token_index: u32 = 0;
-                let done = match engine
-                    .connection
-                    .gen_with(max_new, &sampling, &ids, &cancel_for_task, |event| match event {
-                        GenEvent::Token(id) => {
-                            // TTFT is the first T's arrival; the API's row
-                            // writer measures it at the stream's first
-                            // token event, not here.
-                            let bytes = match codec.id_bytes(id) {
-                                Ok(bytes) => bytes,
-                                Err(error) => {
-                                    let _ = sender.try_send(GenerationEvent::Error {
-                                        request_id: request_id_for_task.clone(),
-                                        error: BackendError::new("bad_request", error),
-                                    });
-                                    return;
-                                }
-                            };
-                            let text = decode.push_bytes(&bytes);
-                            if !text.is_empty() {
-                                let _ = sender.try_send(GenerationEvent::Token {
-                                    request_id: request_id_for_task.clone(),
-                                    text,
-                                    index: token_index,
-                                });
-                            }
-                            token_index += 1;
-                        }
-                        GenEvent::Prefill { .. } | GenEvent::Resumed(_) => {}
-                        GenEvent::Done(_) => {}
-                    })
-                    .await
-                {
-                    Ok(done) => done,
-                    Err(error) => {
-                        let (code, message) = classify_client_error(&error);
-                        break GenerationEvent::Error {
+            let _ = sender
+                .send(GenerationEvent::Started {
+                    request_id: request_id_for_task.clone(),
+                })
+                .await;
+            let mut decode = DecodeBuffer::default();
+            let mut token_index: u32 = 0;
+            let ids = match codec.encode(&prompt_text(&request_messages)) {
+                Ok(ids) if !ids.is_empty() => ids,
+                Ok(_) => {
+                    let _ = sender
+                        .send(GenerationEvent::Error {
                             request_id: request_id_for_task.clone(),
-                            error: BackendError::new(code, message),
+                            error: BackendError::new(
+                                "bad_request",
+                                "the prompt encoded to zero tokens",
+                            ),
+                        })
+                        .await;
+                    return;
+                }
+                Err(error) => {
+                    let _ = sender
+                        .send(GenerationEvent::Error {
+                            request_id: request_id_for_task.clone(),
+                            error: BackendError::new("bad_request", error),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let done = match connection
+                .gen_with(max_new, &sampling, &ids, &cancel_for_task, |event| match event {
+                    GenEvent::Token(id) => {
+                        // TTFT is the first T's arrival; the API's row
+                        // writer measures it at the stream's first token
+                        // event, not here.
+                        let bytes = match codec.id_bytes(id) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                let _ = sender.try_send(GenerationEvent::Error {
+                                    request_id: request_id_for_task.clone(),
+                                    error: BackendError::new("bad_request", error),
+                                });
+                                return;
+                            }
                         };
+                        let text = decode.push_bytes(&bytes);
+                        if !text.is_empty() {
+                            let _ = sender.try_send(GenerationEvent::Token {
+                                request_id: request_id_for_task.clone(),
+                                text,
+                                index: token_index,
+                            });
+                        }
+                        token_index += 1;
                     }
-                };
+                    GenEvent::Prefill { .. } | GenEvent::Resumed(_) => {}
+                    GenEvent::Done(_) => {}
+                })
+                .await
+            {
+                Ok(done) => done,
+                Err(error) => {
+                    // A run that ends because its token was cancelled
+                    // reports the cancellation, whoever cancelled: a forced
+                    // stop reads as Exited here, and the origin (a user or
+                    // engine/off) is the resolver's business -- the
+                    // rewrite to interrupted_by_engine_off happens there.
+                    let error = if cancel_for_task.is_cancelled()
+                        && matches!(
+                            error,
+                            ClientError::Exited { .. } | ClientError::Io(_)
+                        )
+                    {
+                        BackendError::cancelled()
+                    } else {
+                        map_client_error(error)
+                    };
+                    let _ = sender
+                        .send(GenerationEvent::Error {
+                            request_id: request_id_for_task.clone(),
+                            error,
+                        })
+                        .await;
+                    return;
+                }
+            };
 
-                let finish_reason = match done.finish.as_str() {
-                    "length" => FinishReason::Length,
-                    "cancel" => FinishReason::Cancelled,
-                    _ => FinishReason::Stop,
-                };
-                break GenerationEvent::Finished {
+            let finish_reason = match done.finish.as_str() {
+                "length" => FinishReason::Length,
+                "cancel" => FinishReason::Cancelled,
+                _ => FinishReason::Stop,
+            };
+            let _ = sender
+                .send(GenerationEvent::Finished {
                     request_id: request_id_for_task.clone(),
                     finish_reason,
                     prompt_tokens: u32::try_from(done.prompt).ok(),
                     completion_tokens: u32::try_from(done.generated).unwrap_or(0),
                     prompt_tokens_cached: u32::try_from(done.reused).ok(),
-                };
-            };
-            let _ = sender.send(event).await;
+                })
+                .await;
         });
 
         Ok(GenerationStream::new(request_id, receiver, cancel))
     }
 
     async fn unload_model(&self, _handle: ModelHandle) -> newton_core::Result<()> {
-        let mut slot = self.slot.lock().await;
-        if let Some(mut engine) = slot.take() {
-            // Graceful first: QUIT, then a bounded wait, then the kill. A
-            // stubborn child dies here in bounded time, and the Job Object
-            // catches anything the child left behind.
-            let _ = engine.connection.quit().await;
-            if tokio::time::timeout(std::time::Duration::from_secs(5), engine.child.wait())
-                .await
-                .is_err()
-            {
-                let _ = engine.child.kill().await;
-                let _ = engine.child.wait().await;
-            }
+        let Some(loaded) = self.slot.lock().await.take() else {
+            return Ok(());
+        };
+        loaded.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Graceful first: QUIT, then a bounded wait, then the kill. A
+        // stubborn child dies here in bounded time, and the Job Object
+        // catches anything the child left behind.
+        {
+            let mut connection = loaded.connection.lock().await;
+            let _ = connection.quit().await;
+        }
+        let mut child = loaded.child.lock().await;
+        if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
         Ok(())
+    }
+
+    /// The engine/off path: the kill without waiting for anything. A
+    /// stubborn engine that ignores `STOP` and `QUIT` dies here
+    /// immediately; the generation's reader errors out on its own and the
+    /// Job Object catches the tree.
+    async fn force_stop(&self) -> newton_core::Result<()> {
+        let Some(loaded) = self.slot.lock().await.take() else {
+            return Ok(());
+        };
+        loaded.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut child = loaded.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        Ok(())
+    }
+
+    fn process_alive(&self) -> bool {
+        let slot = self.slot.try_lock();
+        match slot {
+            Ok(slot) => slot
+                .as_ref()
+                .map(|loaded| loaded.alive.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(false),
+            // The connection lock held by a generation says the engine is
+            // alive; the child lock may also be held by a concurrent
+            // unload. A backend mid-operation is alive.
+            Err(_) => true,
+        }
     }
 }
 
