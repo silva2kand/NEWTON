@@ -976,3 +976,50 @@ Pinned before the exit probe (2026-12-13, the review round):
   under 12 GiB, the row carries the value and the caveat "not comparable
   to a clean-card run"; the number may be reported but does not close
   the criterion on its own.
+
+The exit probe ran (2026-12-13, Option A: the 35B at UD-IQ2_XS directly
+against strata-poly 0.1.66, cold copy SHA-256-proven on a different
+volume; full record in `docs/ops/exit-probe-2026-12-13.json`). What it
+measured, and what it refuses to claim:
+
+- **The cold/warm ratio is NOT measured, and the criterion stays open.**
+  The observed pair was 4024 ms "cold" / 4713 ms "warm" -- a ratio of
+  0.854, physically impossible for a real cold penalty. The machine has
+  127 GiB RAM: the byte-identical copy sits in the Windows standby cache,
+  so the "cold" run reads from RAM, and run-to-run variance swamps any
+  cache effect. `cold_verified` passes by the pinned mechanism (different
+  volume, copy mtime after the last load) but the mechanism cannot
+  produce an SSD-cold read on this machine today. The honest row is the
+  fallback: the exit criterion's arithmetic waits for a machine state
+  that can establish the cold condition.
+- **`expert_residency_share` at first `T` is a lower bound, recorded.**
+  0.47-0.69 across runs (9,545-14,143 of 20,480-22,504 expert lookups
+  from VRAM) with only 482 of 10,496 routed experts VRAM-resident at
+  4.2 GiB free. One GEN per fresh engine process, so DONE's cumulative
+  split is the first-`T` sample. Prefill ran ~425-510 tok/s for the
+  2048-token prompt on the held card.
+- **The engine's MTP decision is recorded, and it chose to draft.**
+  Every run shows nonzero draft counters (26/26, 35/35, ...) -- MTP is
+  "auto" and active on this card. And `--no-draft` is accepted but
+  silently ignored on 0.1.66, so the MTP on/off axis is not measurable
+  on this engine version. The adapter's spawn mapping must account for
+  the flag being inert here (and `--mtp off` exits code 2).
+- **`lossless_verified = false` for embedded MTP on 0.1.66, measured.**
+  Three identical greedy runs (temperature=0 top_k=1, 256-token prompt)
+  produced three different token streams; a seeded pair differed too.
+  With drafting unstoppable on this version the cause cannot be isolated
+  (batched-verify fp flips vs something else), but the advertised
+  losslessness does not reproduce. The open PR report's phenomenon is
+  real on this engine. A future `SpeculativePlan` carries
+  `lossless_claimed` and `lossless_verified` separately, never
+  `lossless: true` unmeasured.
+- **The context rule is a typed ERR, now pinned.** `prompt (4096 tokens)
+  + max_new (8) exceeds the context (4096)`: the engine requires
+  `prompt + max_new <= context` and answers a violating `GEN` with a
+  typed `ERR` immediately. The adapter's `gen_with` must respect the
+  rule (or map the ERR), and the probe's prompt is 2048 tokens at
+  --max-context 4096 for exactly this reason.
+- **DFlash2 is not on 0.1.66** (`unknown option --drafter`); the
+  secondary axis is not measurable on this engine binary. The DFlash2
+  `SpeculativePlan` work targets the llama.cpp path and later engine
+  versions.
