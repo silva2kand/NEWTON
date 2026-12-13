@@ -1,5 +1,6 @@
 //! Model inspection, registry, persistence and configuration recommendations.
 
+pub mod bpe;
 pub mod gguf;
 pub mod recommend;
 pub mod store;

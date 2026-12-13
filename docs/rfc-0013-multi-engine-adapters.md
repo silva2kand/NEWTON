@@ -340,10 +340,12 @@ The 80 percent gate is capability-aware, per format: a backend that declares
 local counting keeps the gate: an estimate below 80 percent of the loaded
 context skips `/tokenize` (`count_method = estimated`); at or above 80
 percent the backend counts once. Tests: `short_prompt_does_not_call_tokenize`
-and `near_limit_prompt_calls_tokenize` for the gated branch; one FakeBackend
-test per branch for the capability split (`counts_locally_counts_without_the_gate_always_exact` and
-`no_local_count_keeps_the_eighty_percent_gate`), so `strata_poly` does not
-inherit the HTTP gate.
+and `near_limit_prompt_calls_tokenize` for the gated branch. The capability
+split is already covered one test per branch:
+`a_local_counter_counts_always_without_the_gate` (local counting counts a
+short prompt and the row says exact) and `short_prompt_does_not_call_tokenize`
+(no local counting keeps the gate). So `strata_poly` does not inherit the
+HTTP gate.
 
 Model switch: exact count must be obtained without a full weight load when
 possible. Preferred path is a Rust BPE tokenizer in `newton-models`, built

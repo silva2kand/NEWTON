@@ -43,6 +43,10 @@ pub struct GgufInfo {
     /// Typed tokenizer metadata warnings found at import. They do not block
     /// the import; they stop speculative decoding from a guessed identity.
     pub tokenizer_warnings: Vec<TokenizerWarning>,
+    /// Raw tokenizer metadata, enough to build a local BPE counter
+    /// (`crate::bpe`) and to verify a pack's tokenizer field by field.
+    /// `None` when the file has no token list.
+    pub tokenizer_parts: Option<crate::bpe::TokenizerParts>,
     /// Number of routed experts in each MoE layer.
     pub expert_count: Option<u32>,
     /// Number of experts active for one token.
@@ -62,6 +66,7 @@ pub struct GgufInfo {
 #[derive(Debug, Default)]
 struct TokenizerRaw {
     model: Option<String>,
+    pre: Option<String>,
     tokens: Option<Vec<String>>,
     token_types: Option<Vec<i32>>,
     merges: Option<Vec<String>>,
@@ -341,6 +346,13 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         tokenizer_model: tokenizer.model.clone(),
         tokenizer: tokenizer.identity(),
         tokenizer_warnings: tokenizer.warnings(),
+        tokenizer_parts: tokenizer.tokens.as_ref().map(|_| crate::bpe::TokenizerParts {
+            model: tokenizer.model.clone(),
+            pre: tokenizer.pre.clone(),
+            tokens: tokenizer.tokens.clone().unwrap_or_default(),
+            merges: tokenizer.merges.clone().unwrap_or_default(),
+            added_tokens: tokenizer.added_tokens.clone().unwrap_or_default(),
+        }),
         expert_count,
         expert_used_count,
         moe_layer_count,
@@ -361,6 +373,13 @@ fn read_tokenizer_field<R: Read>(
         "tokenizer.ggml.model" => {
             if value_type == 8 {
                 raw.model = Some(read_string(reader, MAX_STRING_BYTES)?);
+            } else {
+                skip_value(reader, value_type, 0)?;
+            }
+        }
+        "tokenizer.ggml.pre" => {
+            if value_type == 8 {
+                raw.pre = Some(read_string(reader, MAX_STRING_BYTES)?);
             } else {
                 skip_value(reader, value_type, 0)?;
             }
