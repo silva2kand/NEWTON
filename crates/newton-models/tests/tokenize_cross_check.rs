@@ -111,3 +111,65 @@ fn bpe_count_time_on_a_75k_prompt_is_measured() {
     );
     assert!(ids.len() > 70_000, "the prompt must be in the 75k class: {}", ids.len());
 }
+
+/// The Qwen4 pack measurement: the adapter's `counts_locally = true`
+/// declaration for the Qwen4 path is a blocker until this number exists.
+/// The Qwen4 pack's regex (`\p{M}`, single-digit grouping) is structurally
+/// different from qwen2's, so the qwen2.5 number does not transfer.
+/// `NEWTON_QWEN4_GGUF` and `NEWTON_QWEN4_PACK_JSON` override the defaults.
+#[test]
+#[ignore]
+fn qwen4_pack_counts_a_75k_prompt_and_round_trips_combining_marks() {
+    let gguf = std::env::var_os("NEWTON_QWEN4_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(r"D:\AI\PolyStrata-data\models\qwen4-UD-IQ2_XS\Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf")
+        });
+    let pack = std::env::var_os("NEWTON_QWEN4_PACK_JSON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(r"D:\AI\strata-models\packs\qwen4-35b-a3b-balanced\tokenizer-hf\tokenizer.json")
+        });
+    let info = read_gguf_info(&gguf).expect("read the qwen4 gguf");
+    let parts = info.tokenizer_parts.expect("qwen4 gguf tokenizer metadata");
+    let pack_json = std::fs::read_to_string(&pack).expect("read the pack tokenizer.json");
+    let value: serde_json::Value =
+        serde_json::from_str(&pack_json).expect("the pack tokenizer.json parses");
+    // The pack wins: its regex is what the ids were trained against.
+    let pattern = newton_models::bpe::pattern_from_tokenizer_json(&value)
+        .expect("the pack pre-tokenizer is readable")
+        .expect("the pack declares a pre-tokenizer");
+    let bpe = Bpe::from_pattern(&parts, &pattern).expect("the qwen4 pack builds a BPE");
+
+    // Round-trip on real text with combining marks: the \p{M} class exists
+    // for exactly these, and qwen2's regex would never surface them.
+    let marked = [
+        "cafe\u{0301} na\u{00ef}ve d\u{00e9}j\u{00e0}",          // Latin combining acute
+        "\u{0939}\u{093f}\u{0928}\u{094d}\u{0926}\u{0940}",       // Devanagari with virama
+        "\u{0645}\u{064f}\u{062d}\u{064e}\u{0645}\u{064e}\u{0651}\u{062f}\u{064c}", // Arabic harakat
+        "\u{01b0}\u{0323}\u{0316}a\u{0301}",                      // stacked marks
+        "NFD: a\u{0308}o\u{0308}u\u{0308}",
+    ];
+    for text in marked {
+        let ids = bpe.encode(text).expect("qwen4 encodes combining marks");
+        assert_eq!(
+            bpe.decode(&ids).unwrap(),
+            text,
+            "qwen4 round trip failed for {text:?}"
+        );
+    }
+
+    let unit = "The scheduler derives what memory actually holds, and the admission gate refuses a load the card cannot hold; the agent loop carries tens of thousands of tokens of system prompt. ";
+    let text = unit.repeat(2_300);
+    let start = std::time::Instant::now();
+    let ids = bpe.encode(&text).expect("encode");
+    let elapsed = start.elapsed();
+    println!(
+        "qwen4 pack: counted {} tokens from {} chars in {:.1} ms ({:.0} tok/ms)",
+        ids.len(),
+        text.len(),
+        elapsed.as_secs_f64() * 1000.0,
+        ids.len() as f64 / (elapsed.as_secs_f64() * 1000.0)
+    );
+    assert!(ids.len() > 70_000, "the prompt must be in the 75k class: {}", ids.len());
+}

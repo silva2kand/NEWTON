@@ -130,6 +130,13 @@ pub fn pattern_from_tokenizer_json(value: &serde_json::Value) -> Result<Option<S
     let Some(pre) = value.get("pre_tokenizer") else {
         return Ok(None);
     };
+    pattern_from_pre_tokenizer(pre)
+}
+
+/// Read one pre-tokenizer definition (a step of a sequence, or the whole
+/// field): the regex of a Split, the GPT-2 pattern for a splitting
+/// ByteLevel, or the first of those inside a Sequence.
+fn pattern_from_pre_tokenizer(pre: &serde_json::Value) -> Result<Option<String>, BpeError> {
     match pre {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Object(map) => {
@@ -161,17 +168,8 @@ pub fn pattern_from_tokenizer_json(value: &serde_json::Value) -> Result<Option<S
                             reason: "the pack's Sequence pre-tokenizer has no steps".to_string(),
                         })?;
                     for step in steps {
-                        if let Ok(Some(regex)) = pattern_from_tokenizer_json(step) {
+                        if let Some(regex) = pattern_from_pre_tokenizer(step)? {
                             return Ok(Some(regex));
-                        }
-                        if matches!(step, serde_json::Value::Object(_)) {
-                            let kind = step.get("type").and_then(serde_json::Value::as_str);
-                            if kind.is_none() {
-                                return Err(BpeError::Unsupported {
-                                    reason: "an unreadable step in the pack's pre-tokenizer sequence"
-                                        .to_string(),
-                                });
-                            }
                         }
                     }
                     Ok(None)

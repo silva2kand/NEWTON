@@ -215,9 +215,13 @@ over, so four pins:
   in prose. When the GGUF name pins a pattern (`qwen2`, `gpt2`) and the
   pack's regex differs, the two metadata sources disagree, and that is a
   typed `tokenizer_identity_mismatch` — not a silent choice of either. When
-  the GGUF name is absent, or unknown to the pinned table (the real
-  Qwen4 GGUF declares `pre = "qwen4"`), the pack's regex is authoritative
-  and the absent or unpinned GGUF field is recorded in the row; a pack
+  the GGUF name is absent, or unknown to the pinned table — and Qwen4 is
+  the case that motivated the rule: its GGUF declares `pre = "qwen4"`,
+  a name the pinned table does not carry, so GGUF metadata alone cannot
+  count it and any adapter loading Qwen4 without a pack must declare
+  `counts_locally = false` and fall back to the gate plus `/tokenize`.
+  With the pack present the pack's regex is authoritative and the
+  absent or unpinned GGUF field is recorded in the row; a pack
   with no GGUF `pre` at all must not fail. A GGUF without a pack keeps
   the pinned-name path and refuses with `tokenizer_unsupported` when the
   name is unknown — it cannot claim `gguf_with_bpe` on a name the table
@@ -225,12 +229,20 @@ over, so four pins:
   `pack_regex_disagreeing_with_a_pinned_gguf_pre_is_a_mismatch`,
   `pack_regex_matching_the_pinned_gguf_pre_passes`,
   `bpe_builds_with_the_pack_regex`.
-- Counting cost, measured: the lookahead pre-tokenizer needs
-  `fancy-regex` (the `regex` crate refuses `(?!)`), and the count of a
-  75,901-token prompt took **277 ms** (274 tok/ms) on the target GGUF,
-  single-threaded, release build. Under the 500 ms bar named for this
-  measurement; recorded so the cost per `strata_poly` prompt is a number,
-  not an assumption. Test: `bpe_count_time_on_a_75k_prompt_is_measured`.
+- Counting cost, measured on both tokenizers the adapter will serve:
+  the lookahead pre-tokenizer needs `fancy-regex` (the `regex` crate
+  refuses `(?!)`). The same 75,901-token prompt counted in **277 ms**
+  (274 tok/ms) with qwen2.5's pinned pattern, and in **295 ms** (257
+  tok/ms) with the Qwen4 pack's own regex (`\p{M}` plus single-digit
+  grouping) — the combining-mark class costs nothing measurable at
+  this scale. Both under the 500 ms bar named for this measurement, so
+  the Qwen4 path keeps `counts_locally = true` with the pack present:
+  the per-prompt cost is a number, not an assumption. Round-trip on the
+  Qwen4 pack covers the failure class qwen2 cannot surface: Latin
+  combining acute, Devanagari virama, Arabic harakat, stacked marks,
+  and NFD forms all encode and decode identically. Tests:
+  `bpe_count_time_on_a_75k_prompt_is_measured` and
+  `qwen4_pack_counts_a_75k_prompt_and_round_trips_combining_marks`.
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
 Edge0 owns its own expert cache: `--expert-cache auto` with a
@@ -374,6 +386,11 @@ HTTP gate. The bridge from per-backend to per-format is written as the
   the pinned table does not know is not countable on GGUF metadata alone
   (`pre = "qwen4"` today); with the pack present — and a `strata_poly`
   load always carries the pack — the pack's own regex counts.
+  Qwen4 GGUF is not countable from GGUF metadata alone (`pre = "qwen4"`
+  is not in the pinned table). `strata_poly` is always pack-backed, so
+  this is not a limitation for `strata_poly`. Any adapter that loads
+  Qwen4 GGUF without a pack must declare `counts_locally = false` and
+  fall back to the 80 percent gate plus `/tokenize`.
 HTTP gate.
 
 Model switch: exact count must be obtained without a full weight load when
