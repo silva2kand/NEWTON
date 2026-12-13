@@ -7,15 +7,32 @@ use newton_core::{
 
 const MIB: u64 = 1024 * 1024;
 
-/// The reserve the scheduler keeps free on top of a GPU plan. The driver, the
-/// desktop and other GPU apps need room, and the claim is an estimate, so the
-/// last few GiB are never promised. The reserve does not grow with the card;
-/// a quarter of free VRAM is the cap so a small card still has a budget.
-const VRAM_RESERVE: u64 = 4 * 1024 * MIB;
+/// Headroom the scheduler keeps free on top of a plan. On WDDM this is the
+/// only thing between "fits on paper" and "silently spills into shared
+/// system memory", so it is real, never zero: ten percent of the card or
+/// one GiB, whichever is larger. `NEWTON_VRAM_HEADROOM_BYTES` overrides it.
+pub fn vram_headroom(hardware: &HardwareSnapshot) -> u64 {
+    let override_bytes = std::env::var("NEWTON_VRAM_HEADROOM_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    vram_headroom_with_override(hardware, override_bytes)
+}
+
+pub fn vram_headroom_with_override(
+    hardware: &HardwareSnapshot,
+    override_bytes: Option<u64>,
+) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    const GIB: u64 = 1024 * MIB;
+    (hardware.vram_total / 10).max(GIB)
+}
 
 pub fn vram_budget(hardware: &HardwareSnapshot) -> u64 {
-    let free = hardware.vram_free;
-    free.saturating_sub(VRAM_RESERVE.min(free / 4))
+    hardware
+        .vram_free
+        .saturating_sub(vram_headroom(hardware))
 }
 
 /// How much of available RAM the scheduler will promise. The rest is left for
@@ -226,16 +243,33 @@ mod tests {
             vram_free: 10 * 1024 * MIB,
             ..Default::default()
         };
-        // On a small card the quarter cap binds.
-        assert_eq!(vram_budget(&hardware), 10 * 1024 * MIB * 3 / 4);
-        assert_eq!(ram_budget(&hardware), 32 * 1024 * MIB * 85 / 100);
-
-        // On a large card the reserve stays at 4 GiB instead of a quarter.
-        let large = HardwareSnapshot {
-            vram_free: 24 * 1024 * MIB,
+        // Headroom is ten percent of the card or one GiB, whichever is
+        // larger: 1.6 GiB on a 16 GiB card, never zero.
+        let card = HardwareSnapshot {
+            vram_total: 16 * 1024 * MIB,
+            vram_free: 10 * 1024 * MIB,
             ..Default::default()
         };
-        assert_eq!(vram_budget(&large), 20 * 1024 * MIB);
+        assert_eq!(vram_headroom(&card), 16 * 1024 * MIB / 10);
+        assert_eq!(vram_budget(&card), 10 * 1024 * MIB - 16 * 1024 * MIB / 10);
+
+        // A tiny card still keeps at least one GiB.
+        let tiny = HardwareSnapshot {
+            vram_total: 2 * 1024 * MIB,
+            vram_free: 2 * 1024 * MIB,
+            ..Default::default()
+        };
+        assert_eq!(vram_headroom(&tiny), 1024 * MIB);
+
+        // The override wins over the rule, and zero is honored: the caller
+        // owns the spill risk then.
+        assert_eq!(
+            vram_headroom_with_override(&card, Some(512 * MIB)),
+            512 * MIB
+        );
+        assert_eq!(vram_headroom_with_override(&card, Some(0)), 0);
+
+        assert_eq!(ram_budget(&hardware), 32 * 1024 * MIB * 85 / 100);
     }
 
     #[test]

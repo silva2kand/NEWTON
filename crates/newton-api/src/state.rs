@@ -8,10 +8,9 @@ use newton_backends::BackendRegistry;
 use newton_core::{
     ArtifactId, BackendCandidate, BackendError, BackendFailure, ClaimInput,
     DraftIncompatibilityReason, HardwareInfo, HardwareSnapshot, InferenceBackend, KvCacheType,
-    KvOffload, ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance,
+    ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance,
     PlacementPlan, PlacementRequest, RegisteredModel, ResourceScheduler, RuntimeResourceDelta,
-    ScheduleRequest,
-    SpeculativeClaimInput, SpeculativePlan, TargetClaimInput, TokenizerWarning,
+    ScheduleRequest, SpeculativeClaimInput, SpeculativePlan, TargetClaimInput, TokenizerWarning,
 };
 use newton_models::{
     draft_kv_per_token_bytes_from_info, read_gguf_info, requirements, ArtifactRecord, FreeMemory,
@@ -90,6 +89,11 @@ pub struct LoadedModel {
     pub draft_artifact_id: Option<String>,
     /// The admitted speculative request. None when speculative is off.
     pub draft_plan: Option<SpeculativePlan>,
+    /// The largest context this load's placement could hold under the
+    /// headroom rule, computed from the admission probe and the model's KV
+    /// geometry. It is the honest per-model ceiling the chat gate refuses
+    /// beyond; a later load recomputes it against the card of that moment.
+    pub max_context_fit_tokens: u32,
 }
 
 /// A load attempt owns one outcome row from before verification until the
@@ -449,8 +453,18 @@ impl AppState {
         api_token: Option<String>,
     ) -> Self {
         let snapshot = HardwareSnapshot::from_hardware(&hardware);
-        let hardware_probe: HardwareProbe =
-            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        // Production probes the machine fresh on every admission. Unit tests
+        // plan against the hardware they constructed the state with, never
+        // against the machine running the test.
+        let hardware_probe: HardwareProbe = if cfg!(test) {
+            let owned = hardware.clone();
+            Arc::new(move || {
+                let owned = owned.clone();
+                Box::pin(async move { Ok(owned) })
+            })
+        } else {
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }))
+        };
         let catalog_hub: Arc<dyn newton_model_catalog::CatalogHub> =
             match newton_model_catalog::HubHttpClient::hugging_face() {
                 Ok(client) => Arc::new(client),
@@ -1559,6 +1573,7 @@ impl AppState {
             // Agent-sized contexts may use a q8_0 KV cache when the f16 plan
             // would have to reduce; the plan and its warnings always say so.
             kv_quant_allowed: true,
+            required_context_tokens: None,
         };
         self.scheduler
             .plan(&request, &self.snapshot)
@@ -2163,6 +2178,33 @@ impl AppState {
         .await
     }
 
+    /// Load for a chat request whose prompt needs `required_context_tokens`
+    /// tokens of context. The fit check treats that as a floor: memory
+    /// either holds a plan that can carry the prompt, or the load is
+    /// rejected with `context_exceeds_memory` naming the largest context
+    /// that fits — never a silent reduction below the prompt.
+    pub async fn load_model_for_prompt(
+        &self,
+        record: ModelRecord,
+        profile: Profile,
+        requested_variant_id: Option<String>,
+        strict_verify: bool,
+        required_context_tokens: u32,
+    ) -> Result<LoadedModel, ApiError> {
+        self.load_model_with_placement(
+            record,
+            profile,
+            requested_variant_id,
+            strict_verify,
+            None,
+            PlacementRequest {
+                required_context_tokens: Some(required_context_tokens),
+                ..PlacementRequest::default()
+            },
+        )
+        .await
+    }
+
     /// Load with one speculative request. The request is not persisted. The
     /// draft is resolved, verified and admitted before the old model is
     /// unloaded.
@@ -2367,7 +2409,17 @@ impl AppState {
         placement: PlacementRequest,
         startup: &CancellationToken,
     ) -> Result<LoadedModel, ApiError> {
-        let admission_free = self.probe_free_memory().await;
+        // One fresh probe feeds both the row and the decision: the same
+        // free-VRAM reading the fit check used is the one the row records.
+        // A stale startup snapshot budgeted against a card that other
+        // engines had since filled, which is how a 13.4 GiB plan was
+        // admitted into 5.06 GiB of real VRAM (row 420/421, 2026-12-12).
+        let hardware = (self.hardware_probe)().await.ok();
+        let snapshot = hardware.as_ref().map(HardwareSnapshot::from_hardware);
+        let admission_free = snapshot.as_ref().map(|snap| FreeMemory {
+            ram_bytes: snap.ram_available,
+            vram_bytes: snap.vram_free,
+        });
         let mut attempt = LoadAttempt::start(self.models.clone(), &record, admission_free)?;
         if startup.is_cancelled() {
             attempt.reject(PlanErrorKind::EngineStopping, OutcomeStage::Admission, None);
@@ -2624,10 +2676,12 @@ impl AppState {
             // Agent-sized contexts may use a q8_0 KV cache when the f16 plan
             // would have to reduce; the plan and its warnings always say so.
             kv_quant_allowed: true,
+            required_context_tokens: placement.required_context_tokens,
         };
+        let planning = snapshot.as_ref().unwrap_or(&self.snapshot);
         let mut plan = match self.scheduler.plan_replacing(
             &request,
-            &self.snapshot,
+            planning,
             replacing.as_deref(),
         ) {
             Ok(plan) => plan,
@@ -2676,8 +2730,8 @@ impl AppState {
                 streaming: None,
             };
             let available = match replacing.as_deref() {
-                Some(id) => self.scheduler.available_excluding(&self.snapshot, id),
-                None => self.scheduler.available(&self.snapshot),
+                Some(id) => self.scheduler.available_excluding(planning, id),
+                None => self.scheduler.available(planning),
             };
             match claim_for(&claim_input, &available) {
                 Ok(decision) => {
@@ -2693,19 +2747,18 @@ impl AppState {
                 }
             }
         }
-        attempt.set_warnings(
-            warnings
-                .iter()
-                .map(|warning| warning.as_str().to_string())
-                .chain(mtp_replaced_request.then(|| {
-                    "the backend speculates inside the target (mtp); the draft request was not loaded"
-                        .to_string()
-                }))
-                .collect(),
-        );
+        let mut row_warnings: Vec<String> = warnings
+            .iter()
+            .map(|warning| warning.as_str().to_string())
+            .chain(mtp_replaced_request.then(|| {
+                "the backend speculates inside the target (mtp); the draft request was not loaded"
+                    .to_string()
+            }))
+            .collect();
+        attempt.set_warnings(row_warnings.clone());
         let reservation = match self
             .scheduler
-            .admit_replacing(plan.clone(), replacing.as_deref(), &self.snapshot)
+            .admit_replacing(plan.clone(), replacing.as_deref(), planning)
         {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -2974,13 +3027,42 @@ impl AppState {
         );
         // The backend reported the model loaded. This is the second free
         // reading: it shows what the load itself took.
-        attempt.set_load_free(self.probe_free_memory().await);
+        let loaded_hardware = (self.hardware_probe)().await.ok();
+        let loaded_snapshot = loaded_hardware.as_ref().map(HardwareSnapshot::from_hardware);
+        attempt.set_load_free(loaded_snapshot.as_ref().map(|snap| FreeMemory {
+            ram_bytes: snap.ram_available,
+            vram_bytes: snap.vram_free,
+        }));
+        // WDDM shares VRAM with system RAM when a card is oversubscribed: an
+        // allocation "succeeds" while the card holds far less than the plan
+        // claimed, and prefill runs at PCIe rates. The plan is already
+        // admitted, so this is telemetry, not a gate — and it is the one
+        // field that would have made the 600 s prefill diagnosable at a
+        // glance (row 421).
+        if let Some(snap) = &loaded_snapshot {
+            let used = snap.vram_total.saturating_sub(snap.vram_free);
+            let claim = plan.claim.vram_bytes;
+            if claim > 0 && used.saturating_mul(100) < claim.saturating_mul(85) {
+                tracing::warn!(
+                    claimed_mib = claim / (1024 * 1024),
+                    held_mib = used / (1024 * 1024),
+                    "wddm_spill_detected: the card holds less VRAM than the plan claimed"
+                );
+                row_warnings.push(format!(
+                    "wddm_spill_detected: the plan claimed {} MiB of VRAM but the card holds {} MiB",
+                    claim / (1024 * 1024),
+                    used / (1024 * 1024)
+                ));
+                attempt.set_warnings(row_warnings);
+            }
+        }
         attempt.complete();
         let draft_backend = draft_handle.as_ref().map(|draft| DraftBackend {
             backend: backend.clone(),
             handle: draft.clone(),
         });
         let loaded = LoadedModel {
+            max_context_fit_tokens: max_context_fit_tokens(&plan, planning),
             record,
             plan,
             backend_name: backend.name().to_string(),
@@ -3197,12 +3279,31 @@ fn backend_failure_kind(error: &BackendError) -> PlanErrorKind {
 /// The stage keeps the two OOM classes separate in autotune.
 fn scheduler_failure_kind(error: &ApiError) -> PlanErrorKind {
     match error.code.as_str() {
-        "insufficient_vram" | "insufficient_ram" | "insufficient_resources" => {
-            PlanErrorKind::ClaimOutOfMemory
-        }
+        "insufficient_vram" => PlanErrorKind::InsufficientVram,
+        "context_exceeds_memory" => PlanErrorKind::ContextExceedsMemory,
+        "insufficient_ram" | "insufficient_resources" => PlanErrorKind::ClaimOutOfMemory,
         "invalid_request" => PlanErrorKind::ClaimInvalidRequest,
         _ => PlanErrorKind::ClaimUnsupported,
     }
+}
+
+/// The largest context this plan's placement could hold under the headroom
+/// rule, from the admission probe and the plan's own KV geometry. A
+/// placement that keeps its KV out of VRAM reports no VRAM-driven ceiling.
+fn max_context_fit_tokens(plan: &PlacementPlan, snapshot: &HardwareSnapshot) -> u32 {
+    let kv_per_token = plan.kv_cache_bytes / u64::from(plan.context_tokens.max(1));
+    if kv_per_token == 0 {
+        return u32::MAX;
+    }
+    let fixed = plan.claim.vram_bytes.saturating_sub(plan.kv_cache_bytes);
+    let budget = snapshot
+        .vram_free
+        .saturating_sub(newton_scheduler::memory::vram_headroom(snapshot));
+    let largest = budget
+        .saturating_sub(fixed)
+        .checked_div(kv_per_token)
+        .unwrap_or(0);
+    largest.min(u64::from(u32::MAX)) as u32
 }
 
 fn moe_metadata(record: &ModelRecord) -> Option<MoeMetadata> {
@@ -3357,7 +3458,7 @@ mod tests {
     use newton_core::{
         Accelerator, AcceptancePolicy, BackendCapabilities, BackendError, BackendMetrics, CpuInfo,
         FinishReason, GenerationEvent, GenerationRequest, GenerationStream, GpuInfo, GpuVendor,
-        HardwareInfo, MemoryInfo, MemoryPlacement, ModelFormat,
+        HardwareInfo, KvOffload, MemoryInfo, MemoryPlacement, ModelFormat,
     };
     use newton_moe::{ExpertCacheBudgetCap, ExpertCacheMode};
     use tokio_util::sync::CancellationToken;
@@ -4128,7 +4229,202 @@ mod tests {
         env.cleanup();
     }
 
+    /// FlakyBackend with its weights pinned to VRAM: the shape that makes
+    /// the VRAM fit gate binding, the way the CUDA llama.cpp backend is.
+    struct GpuOnlyBackend(Arc<FlakyBackend>);
+
+    #[async_trait]
+    impl InferenceBackend for GpuOnlyBackend {
+        fn name(&self) -> &str {
+            "gpu-only"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                gpu_layer_offload: true,
+                cpu_offload: false,
+                ..self.0.capabilities()
+            }
+        }
+
+        fn metrics(&self) -> BackendMetrics {
+            self.0.metrics()
+        }
+
+        async fn detect_hardware(&self) -> newton_core::Result<HardwareInfo> {
+            self.0.detect_hardware().await
+        }
+
+        async fn load_model(&self, config: ModelLoadConfig) -> newton_core::Result<ModelHandle> {
+            self.0.load_model(config).await
+        }
+
+        async fn generate(
+            &self,
+            handle: &ModelHandle,
+            request: GenerationRequest,
+            cancel: CancellationToken,
+        ) -> newton_core::Result<GenerationStream> {
+            self.0.generate(handle, request, cancel).await
+        }
+
+        async fn unload_model(&self, handle: ModelHandle) -> newton_core::Result<()> {
+            self.0.unload_model(handle).await
+        }
+    }
+
+    fn gpu_env_with_probe(
+        probe: HardwareProbe,
+    ) -> (Arc<AppState>, ModelRecord, PathBuf, PathBuf) {
+        let db_path = test_dir().join(format!(
+            "newton-api-fit-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let model_path = temp_gguf();
+        let record = store.import_gguf(&model_path).unwrap();
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(GpuOnlyBackend(Arc::new(FlakyBackend::new())));
+        let mut backends = BackendRegistry::new();
+        backends.register(backend);
+        let state = AppState::new(test_hardware(), backends, store, None)
+            .with_hardware_probe(probe);
+        (Arc::new(state), record, model_path, db_path)
+    }
+
+    fn fit_cleanup(state: Arc<AppState>, model_path: &PathBuf, db_path: &PathBuf) {
+        drop(state);
+        let _ = std::fs::remove_file(model_path);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
     #[tokio::test]
+    async fn a_plan_whose_weights_and_kv_exceed_free_vram_rejects_at_admission() {
+        let started = std::time::Instant::now();
+        let probe: HardwareProbe = Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.gpus[0].vram_free_bytes = Some(512 * 1024 * 1024);
+            Box::pin(async move { Ok(hardware) })
+        });
+        let (state, record, model_path, db_path) = gpu_env_with_probe(probe);
+        let error = match state
+            .load_model(record, Profile::Balanced, None, false)
+            .await
+        {
+            Ok(loaded) => panic!("the load must be refused: {:?}", loaded.plan.signature()),
+            Err(error) => error,
+        };
+
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "the refusal must be immediate, not a load attempt"
+        );
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "insufficient_vram");
+        assert_eq!(
+            error.details.get("error_kind").and_then(|value| value.as_str()),
+            Some("insufficient_vram")
+        );
+        assert!(error.details.contains_key("required_bytes"));
+        assert!(error.details.contains_key("available_bytes"));
+        assert!(error.details.contains_key("free_vram_at_admission"));
+        assert!(error.details.contains_key("weights_bytes"));
+        assert!(error.details.contains_key("kv_bytes"));
+        assert!(error.details.contains_key("headroom_bytes"));
+        assert!(error.details.contains_key("context_tokens"));
+
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let row = outcomes.first().expect("one admission row");
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.stage, "admission");
+        assert_eq!(row.error_kind.as_deref(), Some("insufficient_vram"));
+        assert!(
+            state.scheduler.reservations().is_empty(),
+            "a rejected plan takes no reservation"
+        );
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_that_needs_more_context_than_memory_holds_rejects_with_context_exceeds_memory() {
+        let probe: HardwareProbe = Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.gpus[0].vram_free_bytes = Some(2 * GIB + 256 * 1024 * 1024);
+            Box::pin(async move { Ok(hardware) })
+        });
+        let (state, record, model_path, db_path) = gpu_env_with_probe(probe);
+        let error = match state
+            .load_model_for_prompt(record, Profile::Balanced, None, false, 8_192)
+            .await
+        {
+            Ok(loaded) => panic!("the load must be refused: {:?}", loaded.plan.signature()),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "context_exceeds_memory");
+        let largest = error
+            .details
+            .get("largest_fitting_context")
+            .and_then(|value| value.as_u64())
+            .expect("the largest fitting context is named");
+        assert!(largest >= 512, "a smaller context would fit: {largest}");
+        assert!(largest < 8_192);
+        let cut = error
+            .details
+            .get("tokens_to_cut")
+            .and_then(|value| value.as_u64())
+            .expect("the cut is named");
+        assert_eq!(cut, 8_192 - largest);
+
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let row = outcomes.first().expect("one admission row");
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.stage, "admission");
+        assert_eq!(row.error_kind.as_deref(), Some("context_exceeds_memory"));
+        assert!(state.scheduler.reservations().is_empty());
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_load_holding_less_vram_than_claimed_records_wddm_spill() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        let probe: HardwareProbe = Arc::new(move || {
+            let step = counter.fetch_add(1, Ordering::SeqCst);
+            let mut hardware = test_hardware();
+            // Admission sees a free card; after the load the card holds far
+            // less than the plan claimed: the WDDM shared-memory shape.
+            hardware.gpus[0].vram_free_bytes = Some(if step == 0 { 8 * GIB } else { 5 * GIB });
+            Box::pin(async move { Ok(hardware) })
+        });
+        let (state, record, model_path, db_path) = gpu_env_with_probe(probe);
+        let loaded = match state
+            .load_model(record, Profile::Balanced, None, false)
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) => panic!("the load must succeed: {error}"),
+        };
+        assert!(loaded.plan.claim.vram_bytes > 0, "the plan claims VRAM");
+
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let row = outcomes.first().expect("one load row");
+        assert!(
+            row.warnings
+                .iter()
+                .any(|warning| warning.contains("wddm_spill_detected")),
+            "the spill must be on the row: {:?}",
+            row.warnings
+        );
+        drop(loaded);
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    #[tokio::test]
     async fn claim_rejection_records_an_admission_outcome() {
         let env = TestEnv::new();
         let id = env
@@ -7118,14 +7414,18 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_oom_is_classified_at_admission() {
-        let mut env = TestEnv::new();
-        // No fit exists after headroom. The failure is an admission rejection,
-        // not a backend allocation failure.
-        let state = Arc::get_mut(&mut env.state).expect("the test owns the state");
-        state.snapshot.ram_available = 0;
-        state.snapshot.ram_total = 0;
-        state.snapshot.vram_free = 0;
-        state.snapshot.vram_total = 0;
+        // No fit exists after headroom, and the probe reports it fresh: the
+        // decision reads the probe, never the startup snapshot. The failure
+        // is an admission rejection, not a backend allocation failure.
+        let probe: HardwareProbe = Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.memory.available_bytes = 0;
+            hardware.memory.total_bytes = 0;
+            hardware.gpus[0].vram_free_bytes = Some(0);
+            hardware.gpus[0].vram_total_bytes = Some(0);
+            Box::pin(async move { Ok(hardware) })
+        });
+        let env = TestEnv::with_probe(probe);
 
         let error = env.load_fails().await;
         assert!(

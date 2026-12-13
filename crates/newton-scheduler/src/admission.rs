@@ -6,10 +6,10 @@ use newton_core::{
     draft_compatible, tokenizer_identity_drift, ClaimInput, CombinedClaim, DraftClaim,
     DraftIncompatibilityReason, ExpertRoutingPolicy, HardwareSnapshot, KvCacheType, PlacementPlan,
     Reservation, ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError,
-    ScheduleRequest, TokenizerWarning,
+    ScheduleRequest, TokenizerWarning, VramFit,
 };
 
-use crate::memory::MemoryLedger;
+use crate::memory::{vram_headroom, MemoryLedger};
 
 const MIB: u64 = 1024 * 1024;
 const SAFETY_BYTES: u64 = 512 * MIB;
@@ -203,11 +203,63 @@ impl AdmissionScheduler {
         }
     }
 
+    /// The smallest context this request can accept. A chat-driven load
+    /// names the prompt's own size: a plan below it cannot hold the prompt,
+    /// so the fit never plans below it and the rejection says so.
+    fn context_floor(&self, request: &ScheduleRequest) -> u32 {
+        request
+            .required_context_tokens
+            .map(|context| context.max(MIN_CONTEXT))
+            .unwrap_or(MIN_CONTEXT)
+    }
+
+    /// Classify a claim that does not fit even at the context floor. When
+    /// not even the smallest usable context fits, the model cannot be held
+    /// at all and the rejection is `insufficient_vram`. When a smaller
+    /// context would fit but the caller's required context would not, it is
+    /// `context_exceeds_memory` with the largest context the same placement
+    /// could hold, so the client can cut the prompt to it.
+    fn fit_rejection(
+        &self,
+        request: &ScheduleRequest,
+        kv_per_token: u64,
+        available: &ResourceClaim,
+        hardware: &HardwareSnapshot,
+        context: u32,
+        claim_vram_bytes: u64,
+    ) -> ScheduleError {
+        let requirements = &request.requirements;
+        let kv_bytes = kv_per_token.saturating_mul(u64::from(context));
+        let fixed = claim_vram_bytes.saturating_sub(kv_bytes);
+        let largest = available
+            .vram_bytes
+            .saturating_sub(fixed)
+            .checked_div(kv_per_token.max(1))
+            .unwrap_or(0);
+        let detail = VramFit {
+            required_bytes: claim_vram_bytes,
+            available_bytes: available.vram_bytes,
+            free_vram_bytes: hardware.vram_free,
+            weights_bytes: requirements.weights_bytes,
+            kv_bytes,
+            headroom_bytes: vram_headroom(hardware),
+            context_tokens: context,
+            largest_fitting_tokens: largest.min(u64::from(u32::MAX)) as u32,
+        };
+        if largest < u64::from(MIN_CONTEXT) {
+            ScheduleError::VramFitExceeded(detail)
+        } else {
+            ScheduleError::ContextExceedsMemory(detail)
+        }
+    }
+
     /// The fit loop for one KV format: walk the context down until the claim
     /// fits, or report the real gap at the floor. `kv_per_token` is the
     /// format's per-token cost, so the quantized retry is the same loop at
     /// half the bytes. Returns the plan and whether the context had to be
-    /// reduced below what the model asked for.
+    /// reduced below what the model asked for. The walk never plans below
+    /// the request's required context; a chat-driven load that cannot hold
+    /// its own prompt is a typed rejection, not a silent reduction.
     fn fit_context(
         &self,
         request: &ScheduleRequest,
@@ -219,7 +271,8 @@ impl AdmissionScheduler {
         let capabilities = &request.backend.capabilities;
         let requirements = &request.requirements;
         let total_layers = requirements.total_layers.max(1);
-        let base_context = requirements.context_tokens.max(MIN_CONTEXT);
+        let floor = self.context_floor(request);
+        let base_context = requirements.context_tokens.max(MIN_CONTEXT).max(floor);
         let overhead = target_overhead(requirements.weights_bytes);
         let mut context = base_context;
         let mut reduced = false;
@@ -246,8 +299,8 @@ impl AdmissionScheduler {
             if gpu_layers == 0 && !capabilities.cpu_offload {
                 // A GPU-only backend can only fit the whole model. Try a
                 // smaller context; at the floor, report the real gap.
-                if context > MIN_CONTEXT {
-                    context = (context / 2).max(MIN_CONTEXT);
+                if context > floor {
+                    context = (context / 2).max(floor);
                     reduced = true;
                     continue;
                 }
@@ -256,10 +309,14 @@ impl AdmissionScheduler {
                     .saturating_add(kv_cache_bytes)
                     .saturating_add(overhead)
                     .saturating_add(SAFETY_BYTES);
-                return Err(ScheduleError::InsufficientVram {
+                return Err(self.fit_rejection(
+                    request,
+                    kv_per_token,
+                    available,
+                    hardware,
+                    context,
                     required,
-                    available: available.vram_bytes,
-                });
+                ));
             }
 
             let claim = target_claim(
@@ -306,8 +363,8 @@ impl AdmissionScheduler {
                 return Ok((plan, reduced));
             }
 
-            if context > MIN_CONTEXT {
-                context = (context / 2).max(MIN_CONTEXT);
+            if context > floor {
+                context = (context / 2).max(floor);
                 reduced = true;
                 continue;
             }
@@ -348,10 +405,14 @@ impl AdmissionScheduler {
                     available: available.ram_bytes,
                 });
             }
-            return Err(ScheduleError::InsufficientVram {
-                required: claim.vram_bytes,
-                available: available.vram_bytes,
-            });
+            return Err(self.fit_rejection(
+                request,
+                kv_per_token,
+                available,
+                hardware,
+                context,
+                claim.vram_bytes,
+            ));
         }
     }
 }
@@ -398,21 +459,81 @@ impl ResourceScheduler for AdmissionScheduler {
         let mut warnings = Vec::new();
         if request.kv_offload.is_some() {
             warnings.push(
-                "kv_offload auto: the backend moves cold KV tiers itself and reports the split; \
-                 the reservation stays conservative until then"
+                "kv_offload auto: the backend moves cold KV tiers itself and reports the split;                  the reservation stays conservative until then"
                     .into(),
             );
         }
 
+        // The fit gate for a load that named a required context: the full
+        // requirement - every layer's weights and the whole KV cache at the
+        // required context - must fit the fresh free VRAM minus headroom
+        // before any placement is attempted. A plan that "fits" only by
+        // splitting layers across PCIe is the 600 s prefill pathology
+        // (row 421, 2026-12-12): the claim is arithmetically honest and the
+        // prefill still runs at CPU rates. A load without a required context
+        // keeps the fit loop's own reduction floor.
+        let mut kv_per_token_used = kv_per_token;
+        let mut quantized_by_gate = false;
+        if let Some(required) = request.required_context_tokens {
+            // A backend that cannot place anything on GPU has no VRAM
+            // claim to gate; the RAM budget governs it.
+            let gated = capabilities.gpu_layer_offload;
+            let floor = required.max(MIN_CONTEXT).min(base_context);
+            let total_layers = requirements.total_layers.max(1);
+            let overhead = target_overhead(requirements.weights_bytes);
+            let full = target_claim(
+                requirements.weights_bytes,
+                kv_per_token.saturating_mul(u64::from(floor)),
+                total_layers,
+                total_layers,
+                overhead,
+            )
+            .vram_bytes;
+            if gated && full > available.vram_bytes {
+                let quantized_per_token = kv_per_token / 2;
+                let quantized_fits = request.kv_quant_allowed
+                    && capabilities.kv_quant_q8_0
+                    && quantized_per_token > 0
+                    && target_claim(
+                        requirements.weights_bytes,
+                        quantized_per_token.saturating_mul(u64::from(floor)),
+                        total_layers,
+                        total_layers,
+                        overhead,
+                    )
+                    .vram_bytes
+                        <= available.vram_bytes;
+                if !quantized_fits {
+                    return Err(self.fit_rejection(
+                        request,
+                        kv_per_token,
+                        &available,
+                        hardware,
+                        floor,
+                        full,
+                    ));
+                }
+                kv_per_token_used = quantized_per_token;
+                quantized_by_gate = true;
+            }
+        }
+
         let (mut plan, reduced) =
-            self.fit_context(request, hardware, kv_per_token, &available, warnings)?;
+            self.fit_context(request, hardware, kv_per_token_used, &available, warnings)?;
+        if quantized_by_gate {
+            plan.kv_cache_type = KvCacheType::Q8_0;
+            plan.warnings.push(
+                "KV q8_0: the required context only fits quantized; answers may differ slightly"
+                    .into(),
+            );
+        }
 
         // The context only fit by being cut. When the load accepts the trade
         // and the backend declares the capability, the same fit at q8_0's
         // half-bytes may hold the full context; the larger context wins and
         // the plan says the cache is quantized. A fit at f16 is never
         // quantized, and a quantized plan is always recorded as one.
-        if reduced && request.kv_quant_allowed && capabilities.kv_quant_q8_0 {
+        if reduced && !quantized_by_gate && request.kv_quant_allowed && capabilities.kv_quant_q8_0 {
             let quantized_per_token = kv_per_token / 2;
             if quantized_per_token > 0 {
                 if let Ok((quantized, _)) =
@@ -699,6 +820,7 @@ mod tests {
             expert_routing: None,
             kv_offload: None,
             kv_quant_allowed: false,
+            required_context_tokens: None,
             requirements: ModelRequirements {
                 weights_bytes: weights,
                 kv_cache_bytes: kv,
@@ -819,6 +941,80 @@ mod tests {
     }
 
     #[test]
+    fn a_required_context_memory_cannot_hold_rejects_with_context_exceeds_memory() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.required_context_tokens = Some(65_536);
+        let error = scheduler
+            .plan(&request, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .unwrap_err();
+        match error {
+            ScheduleError::ContextExceedsMemory(fit) => {
+                assert_eq!(fit.context_tokens, 65_536);
+                assert!(fit.largest_fitting_tokens < 65_536);
+                assert!(fit.largest_fitting_tokens >= 512);
+                assert_eq!(fit.free_vram_bytes, 6 * 1024 * MIB);
+                assert_eq!(fit.kv_bytes, 12 * 1024 * MIB);
+                assert!(fit.headroom_bytes > 0);
+                assert!(fit.required_bytes > fit.kv_bytes);
+            }
+            other => panic!("expected ContextExceedsMemory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_held_at_all_rejects_with_insufficient_vram() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.required_context_tokens = Some(65_536);
+        let error = scheduler
+            .plan(&request, &hardware(1024 * MIB, 32 * 1024 * MIB))
+            .unwrap_err();
+        match error {
+            ScheduleError::VramFitExceeded(fit) => {
+                assert_eq!(fit.largest_fitting_tokens, 0);
+                assert_eq!(fit.available_bytes, 0);
+                assert_eq!(fit.free_vram_bytes, 1024 * MIB);
+            }
+            other => panic!("expected VramFitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_required_context_that_only_fits_quantized_is_planned_with_q8_0() {
+        let scheduler = AdmissionScheduler::new();
+        let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
+        request.required_context_tokens = Some(65_536);
+        request.kv_quant_allowed = true;
+        request.backend.capabilities.kv_quant_q8_0 = true;
+        // f16's full requirement misses the 11.7 MiB budget; q8_0's half
+        // bytes hold the required context whole.
+        let plan = scheduler
+            .plan(&request, &hardware(13 * 1024 * MIB, 32 * 1024 * MIB))
+            .unwrap();
+        assert_eq!(plan.context_tokens, 65_536);
+        assert_eq!(plan.kv_cache_type, KvCacheType::Q8_0);
+        assert!(plan.warnings.iter().any(|warning| warning.contains("q8_0")));
+    }
+
+    #[test]
+    fn a_required_context_rejects_even_when_a_layer_split_would_fit() {
+        let scheduler = AdmissionScheduler::new();
+        // The 8-of-32 split claims less VRAM than the budget, but the full
+        // requirement does not fit: this is the shape that served row 421's
+        // 600 s prefill, and it must refuse, not load.
+        let mut request = request(4 * 1024 * MIB, 12 * 1024 * MIB, 65_536);
+        request.required_context_tokens = Some(65_536);
+        let error = scheduler
+            .plan(&request, &hardware(6 * 1024 * MIB, 6 * 1024 * MIB))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ScheduleError::ContextExceedsMemory(_) | ScheduleError::VramFitExceeded(_)
+        ));
+    }
+
+    #[test]
     fn kv_quant_without_the_capability_reduces_instead() {
         let scheduler = AdmissionScheduler::new();
         let mut request = request(4 * MIB, 12 * 1024 * MIB, 65_536);
@@ -927,6 +1123,7 @@ mod tests {
             expert_routing: None,
             kv_offload: None,
             kv_quant_allowed: false,
+            required_context_tokens: None,
             requirements: ModelRequirements {
                 weights_bytes: 1024 * MIB,
                 kv_cache_bytes: 256 * MIB,
@@ -1113,9 +1310,10 @@ mod tests {
     #[test]
     fn draft_out_of_memory_is_rejected_without_a_reservation() {
         let scheduler = AdmissionScheduler::new();
-        // The target claim is 773 MiB and this pool gives a 960 MiB budget,
-        // so the target fits and the 512 MiB draft does not.
-        let hardware = hardware(1280 * MIB, 32 * 1024 * MIB);
+        // The target claim is 773 MiB and this pool gives a 960 MiB budget
+        // after the one-GiB headroom floor, so the target fits and the
+        // 512 MiB draft does not.
+        let hardware = hardware(1984 * MIB, 32 * 1024 * MIB);
         let available = scheduler.available(&hardware);
         let identity = tokenizer_identity("tokens", Some("special"));
         let mut input = claim_input(&identity);

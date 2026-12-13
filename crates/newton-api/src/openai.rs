@@ -202,7 +202,8 @@ async fn ensure_context_for_prompt(
     if needed <= loaded.plan.context_tokens {
         return Ok(method);
     }
-    let performance = newton_models::target_context(&loaded.record, Profile::Performance);
+    let performance = newton_models::target_context(&loaded.record, Profile::Performance)
+        .min(loaded.max_context_fit_tokens);
     if needed > performance {
         if method == CountMethod::Exact {
             // The tokenizer counted, and the count still overshoots the
@@ -342,7 +343,9 @@ async fn load_requested_model(
         "loading the model named by the chat request"
     );
     let target_id = target.id;
-    state.load_model(target, profile, None, false).await?;
+    state
+        .load_model_for_prompt(target, profile, None, false, wanted)
+        .await?;
     Ok(Some(target_id))
 }
 
@@ -748,7 +751,8 @@ pub async fn chat_completions(
             loaded.record.id,
             loaded.plan.context_tokens,
             needed,
-            newton_models::target_context(&loaded.record, Profile::Performance),
+            newton_models::target_context(&loaded.record, Profile::Performance)
+                .min(loaded.max_context_fit_tokens),
         ) {
             break (engine, loaded);
         }
@@ -1580,6 +1584,7 @@ mod tests {
             draft_backend: None,
             draft_artifact_id: None,
             draft_plan: None,
+            max_context_fit_tokens: u32::MAX,
         }
     }
 

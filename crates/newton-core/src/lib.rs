@@ -45,9 +45,9 @@ pub use registry::{
     VerificationPolicy,
 };
 pub use scheduler::{
-    available_with_released, BackendCandidate, ExpertRoutingPolicy, HardwareSnapshot,
-    KvOffload, ModelRequirements, PlacementPlan, PlacementRequest, Reservation,
-    ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest,
+    available_with_released, BackendCandidate, ExpertRoutingPolicy, HardwareSnapshot, KvOffload,
+    ModelRequirements, PlacementPlan, PlacementRequest, Reservation, ReservationSummary,
+    ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest, VramFit,
 };
 pub use speculative::{AcceptancePolicy, SpeculativePlan, SpecSource, SpeculativeTelemetry};
 pub use tokenizer::{

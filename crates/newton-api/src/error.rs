@@ -4,7 +4,7 @@ use std::fmt;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use newton_core::{BackendError, ResolveError, ScheduleError};
+use newton_core::{BackendError, ResolveError, ScheduleError, VramFit};
 use newton_models::ModelError;
 use serde_json::json;
 
@@ -175,6 +175,20 @@ impl From<ModelError> for ApiError {
     }
 }
 
+/// The admission arithmetic every memory-driven rejection carries, so a
+/// client can act without re-deriving it and the row can be audited.
+fn fit_details(fit: &VramFit, error_kind: &str) -> Vec<(String, serde_json::Value)> {
+    vec![
+        ("error_kind".to_string(), json!(error_kind)),
+        ("required_bytes".to_string(), json!(fit.required_bytes)),
+        ("available_bytes".to_string(), json!(fit.available_bytes)),
+        ("free_vram_at_admission".to_string(), json!(fit.free_vram_bytes)),
+        ("weights_bytes".to_string(), json!(fit.weights_bytes)),
+        ("kv_bytes".to_string(), json!(fit.kv_bytes)),
+        ("headroom_bytes".to_string(), json!(fit.headroom_bytes)),
+        ("context_tokens".to_string(), json!(fit.context_tokens)),
+    ]
+}
 impl From<ScheduleError> for ApiError {
     fn from(error: ScheduleError) -> Self {
         match error {
@@ -199,6 +213,46 @@ impl From<ScheduleError> for ApiError {
                 ),
             )
             .with_details([("error_kind".into(), json!("out_of_memory"))]),
+            ScheduleError::VramFitExceeded(fit) => Self::new(
+                StatusCode::CONFLICT,
+                "insufficient_vram",
+                format!(
+                    "not enough free VRAM at admission: the model needs {} MiB for weights and a {}-token KV cache, {} MiB is available after {} MiB of headroom",
+                    fit.required_bytes / (1024 * 1024),
+                    fit.context_tokens,
+                    fit.available_bytes / (1024 * 1024),
+                    fit.headroom_bytes / (1024 * 1024)
+                ),
+            )
+            .with_details(fit_details(&fit, "insufficient_vram")),
+            ScheduleError::ContextExceedsMemory(fit) => {
+                let cut = fit
+                    .context_tokens
+                    .saturating_sub(fit.largest_fitting_tokens);
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "context_exceeds_memory",
+                    format!(
+                        "the required {}-token context does not fit the {} MiB available at admission; the largest context memory holds is {} tokens, so shorten the prompt by at least {} tokens",
+                        fit.context_tokens,
+                        fit.available_bytes / (1024 * 1024),
+                        fit.largest_fitting_tokens,
+                        cut
+                    ),
+                )
+                .with_details(
+                    fit_details(&fit, "context_exceeds_memory")
+                        .into_iter()
+                        .chain([
+                            (
+                                "largest_fitting_context".to_string(),
+                                json!(fit.largest_fitting_tokens),
+                            ),
+                            ("tokens_to_cut".to_string(), json!(cut)),
+                        ])
+                        .collect::<Vec<(String, serde_json::Value)>>(),
+                )
+            }
             ScheduleError::InsufficientRam {
                 required,
                 available,

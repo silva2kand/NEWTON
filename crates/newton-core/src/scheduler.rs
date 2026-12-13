@@ -102,6 +102,12 @@ pub enum KvOffload {
 pub struct PlacementRequest {
     pub expert_routing: Option<ExpertRoutingPolicy>,
     pub kv_offload: Option<KvOffload>,
+    /// The smallest context the caller can use. A chat-driven load names the
+    /// prompt's own size, so the fit check rejects with
+    /// `context_exceeds_memory` instead of planning a context that cannot
+    /// hold the prompt. `None` leaves the reduction floor at the scheduler's
+    /// minimum.
+    pub required_context_tokens: Option<u32>,
 }
 
 /// The decision the scheduler produces. The backend still has to validate and
@@ -287,6 +293,37 @@ pub struct ScheduleRequest {
     /// to declare `kv_quant_q8_0`, and the plan and its warnings record the
     /// choice; answers may differ slightly and that is never silent.
     pub kv_quant_allowed: bool,
+    /// The smallest context the caller can actually use. A chat-driven load
+    /// names the prompt's own size: a plan below it cannot hold the prompt,
+    /// so the fit check rejects with `context_exceeds_memory` instead of
+    /// silently planning a context that would overflow on the first turn.
+    /// `None` leaves the reduction floor at the scheduler's own minimum.
+    pub required_context_tokens: Option<u32>,
+}
+
+/// The arithmetic behind a memory-driven admission rejection. Every field
+/// is what the decision saw, so a client can act without re-deriving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramFit {
+    /// Weights + KV at the context the rejection is about, plus overhead.
+    pub required_bytes: u64,
+    /// What the ledger would have spent: free VRAM at admission, minus
+    /// headroom, minus what Newton already reserved.
+    pub available_bytes: u64,
+    /// The raw free-VRAM reading the admission probe took.
+    pub free_vram_bytes: u64,
+    pub weights_bytes: u64,
+    /// KV bytes at `context_tokens`.
+    pub kv_bytes: u64,
+    pub headroom_bytes: u64,
+    /// The context the rejection is about: the requested context for
+    /// `insufficient_vram`, the required (prompt-driven) context for
+    /// `context_exceeds_memory`.
+    pub context_tokens: u32,
+    /// The largest context the same placement could hold. Below
+    /// `context_tokens` for `context_exceeds_memory`; equal to it for
+    /// `insufficient_vram`.
+    pub largest_fitting_tokens: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +331,12 @@ pub enum ScheduleError {
     UnsupportedCapability(String),
     InvalidPlacement(String),
     InsufficientVram { required: u64, available: u64 },
+    /// Weights and KV cannot be held even at the smallest usable context.
+    /// Admission-only: nothing was reserved and nothing was loaded.
+    VramFitExceeded(VramFit),
+    /// The context is the driver: a smaller context would fit, but the
+    /// caller's required context would not. Admission-only.
+    ContextExceedsMemory(VramFit),
     InsufficientRam { required: u64, available: u64 },
     InsufficientResources {
         required: ResourceClaim,
@@ -317,6 +360,20 @@ impl fmt::Display for ScheduleError {
                 "not enough free VRAM: need {} MiB, have {} MiB",
                 required / MIB,
                 available / MIB
+            ),
+            Self::VramFitExceeded(fit) => write!(
+                f,
+                "not enough free VRAM at admission: the model needs {} MiB for weights and a {}-token KV cache, {} MiB is available",
+                fit.required_bytes / MIB,
+                fit.context_tokens,
+                fit.available_bytes / MIB
+            ),
+            Self::ContextExceedsMemory(fit) => write!(
+                f,
+                "the required {}-token context does not fit the {} MiB available; the largest context memory holds is {} tokens",
+                fit.context_tokens,
+                fit.available_bytes / MIB,
+                fit.largest_fitting_tokens
             ),
             Self::InsufficientRam {
                 required,

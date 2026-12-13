@@ -147,6 +147,14 @@ pub enum PlanErrorKind {
     /// model. Written from an exact tokenizer count or from the backend's own
     /// overflow report, never from the characters-over-three estimate.
     ContextOverflow,
+    /// Weights and KV cannot be held in free VRAM even at the smallest
+    /// usable context. Decided at admission from a fresh probe, before any
+    /// load, so the row is a 0.6 s refusal instead of a 600 s spill.
+    InsufficientVram,
+    /// The required context does not fit memory while a smaller context
+    /// would: the prompt is the driver. Admission-only, with the largest
+    /// fitting context in the error details.
+    ContextExceedsMemory,
     DraftArtifactMismatch,
     DraftKvMetadataMissing,
     DraftOutOfMemory,
@@ -195,6 +203,8 @@ impl PlanErrorKind {
             Self::ContextGrowRequired => "context_grow_required",
             Self::ModelSwitchInProgress => "model_switch_in_progress",
             Self::ContextOverflow => "context_overflow",
+            Self::InsufficientVram => "insufficient_vram",
+            Self::ContextExceedsMemory => "context_exceeds_memory",
             Self::DraftArtifactMismatch => "draft_artifact_mismatch",
             Self::DraftKvMetadataMissing => "draft_kv_metadata_missing",
             Self::DraftOutOfMemory => "draft_out_of_memory",
@@ -435,6 +445,8 @@ pub struct PlanOutcomeFinish {
 /// Kinds that can only be produced by an admission decision. A row at any
 /// other stage must not borrow them.
 pub const ADMISSION_ONLY_ERROR_KINDS: &[PlanErrorKind] = &[
+    PlanErrorKind::ContextExceedsMemory,
+    PlanErrorKind::InsufficientVram,
     PlanErrorKind::EngineStopping,
     PlanErrorKind::ClaimInvalidRequest,
     PlanErrorKind::ClaimOutOfMemory,

@@ -1559,6 +1559,7 @@ async fn load_model(
             PlacementRequest {
                 expert_routing: body.expert_routing,
                 kv_offload: body.kv_offload,
+                required_context_tokens: None,
             },
         )
         .await?;
