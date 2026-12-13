@@ -421,13 +421,10 @@ async fn load_requested_model(
     {
         Some(model) => {
             if model.archived {
-                return Err(ApiError::new(
-                    axum::http::StatusCode::CONFLICT,
-                    "model_archived",
-                    format!(
-                        "model '{requested}' is archived on this machine and cannot load; unarchive it first"
-                    ),
-                ));
+                // The refusal owns an admission row like every other
+                // refusal: retirement is a fact about this machine, and the
+                // row is where telemetry reads it.
+                return Err(state.reject_chat_for_archived(model));
             }
             model.clone()
         }

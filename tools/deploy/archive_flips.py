@@ -27,10 +27,11 @@ FLIP_MEASURED_AT = 1_797_172_320
 
 FLIPS = [
     {
-        # Model 3: the IQ3_S quant of Qwen4-35B-A3B-Uncensored. 18.2 GiB of
-        # weights on a card whose usable VRAM is ~13.4 GiB (16 total minus
-        # the scheduler's headroom rule). The server replaces both numbers
-        # with the check's own arithmetic at write time.
+        # Model 3: the IQ3_S quant of Qwen4-35B-A3B-Uncensored (id 3,
+        # 19,568,091,840 bytes on disk = 18.22 GiB). The card's usable VRAM
+        # is ~14.4 GiB (16 total minus the scheduler's 1.6 GiB headroom
+        # rule). The server replaces both numbers with the check's own
+        # arithmetic at write time.
         "match": {"name_contains": "Qwen4-35B-A3B-Uncensored", "quantization": "IQ3_S"},
         "label": "model 3 (IQ3_S, 18.2 GiB)",
         "reason": {
@@ -41,13 +42,24 @@ FLIPS = [
         },
     },
     {
-        # Model 1: the Hf test fixture. It fits trivially; it must not
-        # answer a production model list.
-        "match": {"quantization": "Hf"},
+        # Model 1: the Hf test fixture (the model's name is "Hf"; its
+        # quantization field is F16). It fits trivially; it must not answer
+        # a production model list.
+        "match": {"name_contains": "Hf"},
         "label": "model 1 (Hf fixture)",
         "reason": {"kind": "internal_fixture"},
     },
 ]
+
+
+def matches(model, match):
+    for key, value in match.items():
+        if key == "name_contains":
+            if value not in model.get("name", ""):
+                return False
+        elif model.get(key) != value:
+            return False
+    return True
 
 
 def get_json(base, path):
@@ -72,32 +84,24 @@ def main():
     args = parser.parse_args()
 
     models = get_json(args.base, "/v1/newton/models")
-    print(f"[flips] {len(models)} models registered")
+    print(f"[flips] {len(models)} models registered", flush=True)
 
     for flip in FLIPS:
-        match = flip["match"]
-        candidates = [
-            model
-            for model in models
-            if all(
-                (model.get(key) or "").find(value) >= 0
-                if key == "name_contains"
-                else model.get(key) == value
-                for key, value in match.items()
-            )
-        ]
+        candidates = [model for model in models if matches(model, flip["match"])]
         if len(candidates) != 1:
             print(
                 f"[flips] FAIL: {flip['label']} matched "
-                f"{len(candidates)} models with {match}: "
-                f"{[m['name'] for m in candidates]}"
+                f"{len(candidates)} models with {flip['match']}: "
+                f"{[m['name'] for m in candidates]}",
+                flush=True,
             )
             return 1
         model = candidates[0]
         if model.get("archived"):
             print(
                 f"[flips] {flip['label']} (id {model['id']}) is already "
-                "archived; the first reason stands"
+                "archived; the first reason stands",
+                flush=True,
             )
             continue
         result = post_json(
@@ -112,26 +116,17 @@ def main():
             f"weights_bytes={stored.get('weights_bytes')} "
             f"usable_vram_bytes={stored.get('usable_vram_bytes')} "
             f"measured_at={stored.get('measured_at')} "
-            f"profiles_deactivated={result.get('profiles_deactivated')}"
+            f"profiles_deactivated={result.get('profiles_deactivated')}",
+            flush=True,
         )
 
     models = get_json(args.base, "/v1/newton/models")
     for flip in FLIPS:
-        match = flip["match"]
-        candidates = [
-            model
-            for model in models
-            if all(
-                (model.get(key) or "").find(value) >= 0
-                if key == "name_contains"
-                else model.get(key) == value
-                for key, value in match.items()
-            )
-        ]
+        candidates = [model for model in models if matches(model, flip["match"])]
         if len(candidates) != 1 or not candidates[0].get("archived"):
-            print(f"[flips] FAIL: {flip['label']} is not archived after the flip")
+            print(f"[flips] FAIL: {flip['label']} is not archived after the flip", flush=True)
             return 1
-    print("[flips] both verdicts are in place")
+    print("[flips] both verdicts are in place", flush=True)
     return 0
 
 
