@@ -89,11 +89,20 @@ if errorlevel 1 (
     goto smoke_failed
 )
 set "SMOKE_NOTE=engine up, model loads and chats, row says estimated, engine clean."
-if exist "%SMOKE_SKIP%" (
-    del "%SMOKE_SKIP%"
-    echo [deploy] smoke: 4/5 passed, 1 SKIPPED - card held, chat proof deferred. Rerun the smoke with the card free.
+REM The chat test records its outcome in the marker. A MISSING marker is
+REM chat-proof-indeterminate: assume skipped, never passed.
+if not exist "%SMOKE_SKIP%" (
+    echo [deploy] smoke: 4/5 passed, 1 SKIPPED - chat proof indeterminate (no marker). Rerun the smoke with the card free.
 ) else (
-    echo [deploy] smoke passed: 5/5 - !SMOKE_NOTE!
+    %FIND% /C:"skipped" "%SMOKE_SKIP%" >nul
+    if not errorlevel 1 (
+        del "%SMOKE_SKIP%"
+        echo [deploy] smoke: 4/5 passed, 1 SKIPPED - card held, chat proof deferred. Rerun the smoke with the card free.
+    ) else (
+        del "%SMOKE_SKIP%"
+        echo [deploy] smoke passed: 5/5 - !SMOKE_NOTE!
+    )
+)
 )
 echo [deploy] DEPLOYED git=%SHA% newtond.exe=%ND_HASH% Newton.exe=%APP_HASH% - %SUBJECT%
 echo [deploy] rollback if ever needed: stop the API, then

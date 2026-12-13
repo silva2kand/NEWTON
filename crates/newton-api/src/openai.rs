@@ -1345,6 +1345,10 @@ mod tests {
         /// When set, the backend declares `counts_locally`: the estimate
         /// gate does not apply and every prompt is counted.
         counts_locally: bool,
+        /// When set, the count is derived from the content length (chars
+        /// divided by this), so a client that cuts by a reported
+        /// `tokens_to_cut` changes the count on the retry.
+        count_from_content: Option<u32>,
         /// The slot-cache count the Finished event reports. `None` keeps the
         /// event's `None`.
         reported_prompt_cache: Option<u32>,
@@ -1366,6 +1370,7 @@ mod tests {
                 spec_source_mtp: false,
                 reports_prompt_cache: false,
                 counts_locally: false,
+                count_from_content: None,
                 reported_prompt_cache: None,
                 generating: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
@@ -1388,7 +1393,8 @@ mod tests {
                 .prompt_token_count
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_some();
+                .is_some()
+                || self.count_from_content.is_some();
             if self.spec_source_mtp {
                 capabilities.spec_source = Some(SpecSource::BackendMtp);
             }
@@ -1401,8 +1407,15 @@ mod tests {
             self.inner.metrics()
         }
 
-        async fn count_prompt_tokens(&self, _messages: &[ChatMessage]) -> Option<u32> {
+        async fn count_prompt_tokens(&self, messages: &[ChatMessage]) -> Option<u32> {
             self.token_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(divisor) = self.count_from_content {
+                let chars: usize = messages
+                    .iter()
+                    .map(|message| message.content.chars().count())
+                    .sum();
+                return Some(((chars / divisor as usize).max(1)) as u32);
+            }
             *self
                 .prompt_token_count
                 .lock()
@@ -2014,6 +2027,131 @@ mod tests {
         assert_eq!(error["context_limit"], 65_536);
         assert_eq!(error["tokens_to_cut"], 1);
         assert!(error["message"].as_str().unwrap().contains("max_tokens"));
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn tokens_to_cut_uses_the_requirement_at_the_seventy_k_magnitude() {
+        // The live 70,666 case, under the requirement arithmetic: the old
+        // prompt-only body said 5,130 (70,666 - 65,536); the requirement
+        // body says 9,226 (70,666 + 4,096 - 65,536), and only the
+        // requirement number lets a retry with the same max_tokens pass.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Ck", 65_536))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(70_666);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let request = json!({
+            "messages": [{ "role": "user", "content": "x".repeat(220_000) }],
+            "stream": false,
+            "max_tokens": 4_096,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let error = &value["error"];
+        assert_eq!(error["code"], "context_overflow");
+        assert_eq!(error["prompt_tokens"], 70_666);
+        assert_eq!(error["context_limit"], 65_536);
+        assert_eq!(error["tokens_to_cut"], 9_226);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn tokens_to_cut_retry_succeeds() {
+        // The exact analog of largest_fitting_context_retries_successfully,
+        // at the API level: read tokens_to_cut, cut exactly that many
+        // tokens, retry with the same max_tokens, get 200. A mixed
+        // arithmetic (prompt-only in one path, requirement in another)
+        // would send an agent into a refusal loop; this test is the guard.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Cl", 8_192))
+            .unwrap();
+        let mut scripted = ScriptedBackend::new(ScriptMode::Answer);
+        // One char per token, so cutting chars cuts tokens one for one.
+        scripted.count_from_content = Some(1);
+        scripted.counts_locally = true;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        // The grow on the retry loads through the registry, so the registry
+        // must hold the counting backend, and the hardware must admit an
+        // 8,192-token KV cache.
+        let db_file = db_path.clone();
+        drop(state);
+        let store = ModelStore::open(&db_file).unwrap();
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend.clone());
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let send = |state: &Arc<AppState>, content_len: usize| {
+            let state = state.clone();
+            async move {
+                let request = json!({
+                    "messages": [{ "role": "user", "content": "x".repeat(content_len) }],
+                    "stream": false,
+                    "max_tokens": 512,
+                });
+                crate::app(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(request.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 10,000 chars count as 10,000 tokens; the requirement 10,512
+        // overshoots the 8,192 ceiling by 2,320.
+        let first = send(&state, 10_000).await;
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(first.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let error = &value["error"];
+        assert_eq!(error["code"], "context_overflow");
+        let cut = error["tokens_to_cut"].as_u64().unwrap();
+        assert_eq!(cut, 2_320, "the requirement arithmetic: 10,000 + 512 - 8,192");
+
+        // Cut exactly tokens_to_cut tokens and retry with the same
+        // max_tokens: 7,680 + 512 = 8,192, which admits.
+        let retry = send(&state, 10_000 - cut as usize).await;
+        assert_eq!(retry.status(), StatusCode::OK, "one cut must be enough");
 
         cleanup(state, &db_path);
     }

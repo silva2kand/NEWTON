@@ -127,16 +127,10 @@ async fn chat_loads_by_name_and_finishes() {
                  to the admission gate; rerun the smoke with the card free for \
                  the full chat proof. Body: {chat}"
             );
-            if let Some(marker) = std::env::var_os("NEWTON_SMOKE_SKIP_MARKER") {
-                if let Err(e) = std::fs::write(&marker, b"chat skipped: insufficient_vram") {
-                    // The test binary runs at the workspace's LOW integrity label and
-                    // cannot write outside it; a lost marker would make the deploy
-                    // line overstate the smoke, so the failure must be loud.
-                    eprintln!(
-                        "WARNING: could not record the chat-skip marker ({e}); 
-                         the deploy line will overstate this smoke run"
-                    );
-                }
+            if let Err(e) = record_marker("chat skipped: insufficient_vram") {
+                eprintln!(
+                    "WARNING: could not record the chat-skip marker ({e});                      the deploy line will say SKIPPED, which is the safe direction"
+                );
             }
             return;
         }
@@ -161,6 +155,27 @@ async fn chat_loads_by_name_and_finishes() {
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .expect("chat choice has no message content");
+    if let Err(e) = record_marker("chat ok") {
+        eprintln!(
+            "WARNING: could not record the chat-ok marker ({e});              the deploy line will say SKIPPED even though the chat ran"
+        );
+    }
+}
+
+/// Record the chat outcome for deploy.cmd. The contract: deploy.cmd deletes
+/// the marker before the run, and a MISSING marker maps to the SKIPPED line
+/// (chat proof indeterminate). So a write that fails must stay a failure:
+/// an absent marker can never read as a proven chat, whichever way the chat
+/// itself went.
+fn record_marker(content: &str) -> Result<(), std::io::Error> {
+    match std::env::var_os("NEWTON_SMOKE_SKIP_MARKER") {
+        Some(marker) => write_marker(std::path::Path::new(&marker), content),
+        None => Ok(()),
+    }
+}
+
+fn write_marker(marker: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
+    std::fs::write(marker, content)
 }
 
 /// The short-prompt row must say count_method estimated: the count gate
@@ -197,6 +212,19 @@ async fn newest_row_says_estimated() {
     }
     let outcomes = get_json(&client, "/v1/newton/plan-outcomes").await;
     panic!("the newest outcome row never said count_method estimated: {outcomes:?}");
+}
+
+/// The pin: a marker write that fails cannot read as a proven chat. The
+/// write fails, no file is left, and deploy.cmd maps the missing marker to
+/// the SKIPPED line (chat proof indeterminate), never to 5/5.
+#[test]
+fn smoke_line_says_skipped_when_marker_write_fails() {
+    let marker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-tmp/no-such-dir/marker.tag");
+    let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+    let result = write_marker(&marker, "chat ok");
+    assert!(result.is_err(), "an unwritable marker path must fail");
+    assert!(!marker.exists(), "a failed write must leave no marker");
 }
 
 /// The outcome row closes a beat after the HTTP answer: poll, never race.
