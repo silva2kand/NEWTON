@@ -187,9 +187,15 @@ over, so four pins:
   candidate's `BUILD.json`, partitions by version and prefers the highest.
   A version below the pinned protocol ABI (0.1.66, the build this RFC was
   written against) is refused with `unsupported_engine_version` rather
-  than misbehaving against changed protocol semantics. The chosen path and
+  than misbehaving against changed protocol semantics. The pin is sourced
+  from the `strata-poly` component's own `BUILD.json` (version 0.1.66,
+  src da0e075dee237a14) — the component the client speaks to — never from
+  the outer pack engine's component version (`strata-q4-lite` 0.1.76/79
+  is a different binary with its own line). The chosen path and
   version are recorded in the outcome row — "which engine binary served
-  this run" is the same lesson as `is_cuda_build`.
+  this run" is the same lesson as `is_cuda_build`. One engine process
+  serves one loaded model (`--model FILE.gguf` is a process argument),
+  so the switch path is kill-and-respawn, and the adapter states so.
 - Environment, checked before the adapter is written: the engine's
   `BUILD.json` declares CUDA 13.0 with `sm_86` in its arch list, the A5000
   Laptop's compute capability is 8.6 with driver 621.47, and this machine
@@ -235,14 +241,115 @@ over, so four pins:
   (274 tok/ms) with qwen2.5's pinned pattern, and in **295 ms** (257
   tok/ms) with the Qwen4 pack's own regex (`\p{M}` plus single-digit
   grouping) — the combining-mark class costs nothing measurable at
-  this scale. Both under the 500 ms bar named for this measurement, so
-  the Qwen4 path keeps `counts_locally = true` with the pack present:
-  the per-prompt cost is a number, not an assumption. Round-trip on the
+  this scale: Qwen4's `\p{M}`/single-digit regex costs ~6.6% more than
+  qwen2's per token on the same 75k prompt (295 ms vs 277 ms), well
+  under the 500 ms bar; the `counts_locally = true` decision is anchored
+  to a measured cost, not a claim of zero, and the next person
+  optimizing the tokenizer knows there is something to optimize.
+  The combining-mark round-trip proves reversibility, not that the
+  pre-tokenizer groups marks the way the pack intends — for
+  `strata_poly` the pack is the input, so that is enough there; for a
+  Qwen4 GGUF served by llama.cpp the `/tokenize` cross-check on a
+  combining-mark string is the full proof, and it is **untested** — the
+  adapter gates the Qwen4-via-llama.cpp path on it before declaring
+  exact counting. Round-trip on the
   Qwen4 pack covers the failure class qwen2 cannot surface: Latin
   combining acute, Devanagari virama, Arabic harakat, stacked marks,
   and NFD forms all encode and decode identically. Tests:
   `bpe_count_time_on_a_75k_prompt_is_measured` and
   `qwen4_pack_counts_a_75k_prompt_and_round_trips_combining_marks`.
+### 5.3 The adapter's concurrency, runtime check, and row fields
+
+Four pins, decided before adapter code, each answering a question the solo
+scope forced:
+
+- **Concurrency: one engine process per loaded model, and `strata_poly`
+  Phase 1 is single-model.** A `strata-poly --serve` process serves the one
+  `--model` it was spawned with, and its solo `GEN` loop holds the engine
+  while a generation runs. A second request for a *different* model goes
+  through the existing switch path: a `strata_poly` switch is
+  kill-and-respawn, so while a generation is in flight the switch is refused
+  with the existing `model_switch_in_progress` 429 and `Retry-After`. A
+  second request for the *same* model while a `GEN` is in flight is refused
+  with typed `engine_busy`, 429 and `Retry-After` — visible backpressure,
+  not an invisible queue; an agent that fires two requests sees the busy
+  state the way it sees every other engine state. Queuing at the adapter is
+  explicitly rejected: a queue hides a long prefill behind a silent API and
+  recreates the 600 s class at the client boundary.
+- **The CUDA runtime is verified per pack after spawn and before the first
+  `VRAM`.** The engine's DLLs (cublas64_13, cudart, the strata runtime) do
+  not live beside `strata-poly.exe`; they live in the pack engine's
+  directory and must be put on the child's PATH at spawn — discovered per
+  pack by the same versioned scan as the binary, never hardcoded, because a
+  wrong DLL dir is the CPU-vs-CUDA class again: the engine starts, says
+  nothing, and every failure downstream looks like a stall. The adapter's
+  `verify_cuda_runtime` step loads the named DLLs from the discovered
+  directory after spawn; a runtime that does not load is typed
+  `cuda_runtime_missing`, the child is killed, and no `GEN` is ever sent.
+  The row records the DLL directory and the CUDA version next to the binary
+  SHA, so the next “strata is slow” report does not need `tasklist`.
+  Live probe facts the client must honor: the engine prints an `INFO`
+  line and then `READY <ctx> stop` on stdout when the load completes
+  (10.7 s with all 10,496 experts in VRAM; 29.4 s with 5.8 GiB of the
+  card held by others) — the client waits for `READY` before its first
+  command. And `VRAM` is not a passive query: it resizes the expert
+  cache to the reserve (observed 6,127 —> 10,496 slots, 12.7 s,
+  `vram_free_mib` 0 after), so the adapter sends it once after `READY`
+  with the profile's reserve and never as a casual liveness probe — a
+  probe that reallocates the engine is not a probe.
+- **The `DONE` line's fifteen fields are load-bearing for the row writer.**
+  The map, from the engine's printf: `generated` — generated_tokens;
+  `prompt` — prompt_tokens; `prompt_ms` — prefill_ms; `decode_ms` —
+  decode_ms and ttft comes from the first `T`'s arrival, not from `DONE`;
+  `finish` — finish_reason (`stop` / `length` / `cancel`); `drafts right`
+  and `drafts` — the speculative pair; `reused` — cached prompt tokens
+  (the RESUME value's final word); `experts from VRAM` and `experts` —
+  the residency evidence; field 13 (`read`) — fresh prompt tokens read;
+  fields 10—12 and 14 are the engine's reserved zeros. What `DONE` does not
+  carry is `Option::None` in the row, never zero: `weights_paged_in_bytes`
+  comes from the strata process tree's IO counters, not from `DONE`. Test:
+  `every_done_field_lands_in_its_row_field` drives a scripted `DONE` through
+  the row writer and asserts each mapped field, so a renamed engine field
+  cannot silently write `None` for a month.
+- **The cold condition must actually be cold, and the probe comes first.**
+  Two failure modes make a "cold" run warm: the OS page cache holds the
+  weights across an engine restart, and an engine that preloads at startup
+  makes the first `GEN` already warm. Before the exit test runs, the probe:
+  start the engine, wait idle, sample the process tree's IO read bytes and
+  VRAM, send a small `GEN`, sample again — a read jump at startup means
+  preload, a jump at `GEN` means lazy expert reads (which is what the
+  expert-cache design implies, but the exit test measures, not assumes).
+  The defensible cold run: a byte-identical copy of the weights at a
+  different path, never touched before the cold run — a different file, no
+  If neither is achievable for a run, the row says "ratio
+  measured, cold condition unverified" instead of claiming measured cold.
+  A green ratio over a warm-cold pair is the same failure as the
+  94%-CPU baseline: green and proves nothing.
+  Probed live (2026-12-13, the Qwen4 GGUF): the engine preloads the VRAM
+  tier at load ("loaded in 10.7 s; 10,496 of 10,496 routed experts in
+  VRAM (9.9 GiB)") and keeps the CPU-side experts in mapped files (its
+  own words: "the experts outside VRAM stay in the mapped files"), so
+  the residency question is exactly the CPU-side expert page-ins during
+  generation. And the probe broke the mechanism as pinned: the process
+  tree's `ReadTransferCount` read **4.1 MiB total** through load, VRAM
+  and a first `GEN` — Windows IO counters do not see mmap page-ins,
+  so "weights_paged_in_bytes from the subtree's IO counters" measures
+  nothing on this engine. The cause evidence the engine itself emits is
+  `DONE`'s `experts from VRAM` of `experts` lookups (2,230 of 3,256 on
+  the probe's first generation) plus its per-request stderr line; the
+  —9.4 amendment — cause from the engine's own expert split, IO-counter
+  delta recorded as the near-zero secondary it is — is proposed to the
+  RFC's owner and decided before the exit test, not silently.
+
+Error mapping: the engine's `ERR <message>` replies map to typed reasons —
+`wrong_model_family` for the observed "is a 'llama' model, which this engine
+does not run" shape, `strata_poly_pack_incomplete` for missing or
+hash-mismatched pack files, `unsupported_engine_version` for an ABI below
+the pin " and anything unrecognized is `engine_rejected_load` with the
+engine's message preserved in the row. A prose string in a row reason is
+how an agent fails to branch; the message travels as data, not as the
+reason.
+
 ## 6. Phase 2 — `edge0_pack` (self-managed MoE)
 
 Edge0 owns its own expert cache: `--expert-cache auto` with a
