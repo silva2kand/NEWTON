@@ -280,6 +280,14 @@ Phase 0 does not start until all four gates close. The state below is as of
   this docs commit starts a new run. Gate evidence is `48902475341`.
 - If any run fails, reopen at once with the captured trace, even if the failure
   does not reproduce.
+- Currency note (2026-12-13, when the gate was cited for the adapter work):
+  the gate is closed by this record on `0322574`, and `main` has since
+  advanced 61 commits (the adapter client, the model-surface honesty work,
+  the archive surface, the panel). The soak certified `0322574`; its
+  currency is stale by the advance. The gate stays closed because the
+  reopen rule is the protection: any run that fails, on any commit,
+  reopens the gate at once with the captured trace. Phase 0 starts from
+  this state, not from a fresh 20/20 on today's SHA.
 - No root cause is required to close under Option A. A failure artifact with a
   timestamp, runner, leg number and trace is required to reopen.
 
