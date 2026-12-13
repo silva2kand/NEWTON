@@ -99,8 +99,9 @@ if errorlevel 1 (
     type "%TEMP%\deploy-chat.json"
     goto smoke_failed
 )
-curl -s --max-time 5 "http://127.0.0.1:8422/v1/newton/plan-outcomes" >"%TEMP%\deploy-rows.json"
-%FIND% /C:"count_method":"estimated" "%TEMP%\deploy-rows.json" >nul
+REM The outcomes response is one long JSON line; findstr silently misses
+REM matches on lines over ~8 KB. Ask the newest row directly instead.
+powershell -NoProfile -Command "$r = Invoke-RestMethod 'http://127.0.0.1:8422/v1/newton/plan-outcomes'; if ($r[0].count_method -eq 'estimated') { exit 0 } else { exit 1 }"
 if errorlevel 1 (
     echo [deploy] smoke failed: the short-prompt row must say count_method estimated.
     goto smoke_failed
