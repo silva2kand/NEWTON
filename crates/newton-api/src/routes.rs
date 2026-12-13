@@ -37,6 +37,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/", get(crate::desktop::index))
         .route("/app.js", get(crate::desktop::script))
         .route("/catalog-panel.js", get(crate::desktop::catalog_panel))
+        .route("/engine-buttons.js", get(crate::desktop::engine_buttons))
         .route("/styles.css", get(crate::desktop::styles))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
@@ -72,6 +73,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/v1/newton/models/:id/recommendation",
             get(model_recommendation),
         )
+        .route("/v1/newton/models/fits-here", get(batch_fits_here))
+        .route("/v1/newton/models/:id/fits-here", get(model_fits_here))
         .route(
             "/v1/newton/models/:id/archive",
             post(archive_model).delete(unarchive_model),
@@ -1534,6 +1537,71 @@ async fn discover_catalog(State(state): State<Arc<AppState>>) -> Result<Json<Val
     Ok(Json(json!({ "report": report, "entries": entries })))
 }
 
+/// The panel's fit verdicts: every model, one probe. Seven rows probed one
+/// by one see seven different free-VRAM readings and are not comparable with
+/// each other; this is the same one-probe-one-plan rule admission already
+/// follows, applied to the list.
+async fn batch_fits_here(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = state.fresh_snapshot().await.ok_or_else(|| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "probe_unavailable",
+            "no hardware reading is available; fits-here reports unknown rather than a stale number",
+        )
+    })?;
+    let models = state.models.list()?;
+    let rows: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "name": model.name,
+                "archived": model.archived,
+                "verdict": state.fits_here_with_snapshot(model, &snapshot),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "measured_at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or(0),
+        "free_bytes": snapshot.vram_free,
+        "ram_available_bytes": snapshot.ram_available,
+        "models": rows,
+    })))
+}
+
+/// One model's verdict against a fresh probe. Kept for API callers; the
+/// panel uses the batch route so its rows stay comparable.
+async fn model_fits_here(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = state.fresh_snapshot().await.ok_or_else(|| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "probe_unavailable",
+            "no hardware reading is available; fits-here reports unknown rather than a stale number",
+        )
+    })?;
+    let model = state.models.get(id)?;
+    let verdict = state.fits_here_with_snapshot(&model, &snapshot);
+    Ok(Json(json!({
+        "id": model.id,
+        "name": model.name,
+        "archived": model.archived,
+        "measured_at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or(0),
+        "free_bytes": snapshot.vram_free,
+        "verdict": verdict,
+    })))
+}
+
 /// Archive a model: out of the OpenAI list and the default table, refused at
 /// load with `model_archived`, profiles inactive, the file untouched. The
 /// reason is the verdict the person saw when they clicked; archiving is
@@ -1546,6 +1614,7 @@ async fn archive_model(
     let Json(body) = body.ok_or_else(|| {
         ApiError::bad_request("an archive needs a typed reason: {\"reason\": {\"kind\": \"...\", ...}}")
     })?;
+    state.validate_archive_reason(&state.models.get(id)?, &body.reason).await?;
     let profiles_deactivated = state.models.archive_model(id, &body.reason)?;
     Ok(Json(json!({
         "archived": true,

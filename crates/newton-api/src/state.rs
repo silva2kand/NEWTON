@@ -13,8 +13,8 @@ use newton_core::{
     ScheduleRequest, SpeculativeClaimInput, SpeculativePlan, TargetClaimInput, TokenizerWarning,
 };
 use newton_models::{
-    draft_kv_per_token_bytes_from_info, read_gguf_info, requirements, ArtifactRecord, FreeMemory,
-    ModelError, ModelRecord, ModelStore, MoePlanInput, OutcomeStage, OutcomeStatus,
+    draft_kv_per_token_bytes_from_info, read_gguf_info, requirements, ArchiveReason, ArtifactRecord,
+    FreeMemory, ModelError, ModelRecord, ModelStore, MoePlanInput, OutcomeStage, OutcomeStatus,
     PeakMeasurementSource, PlanErrorKind, PlanOutcomeFinish, PlanOutcomeStart, Profile,
     RestoreEventInput, RunRecordInput,
 };
@@ -916,6 +916,65 @@ impl AppState {
         error
     }
 
+    /// A chat admission against a model the person archived while it was
+    /// loaded. The in-flight run keeps going (archive is retirement, not
+    /// termination), but the store's flag, not the caller's cached record,
+    /// decides whether a new run may start.
+    pub fn reject_chat_for_archived(&self, record: &ModelRecord) -> ApiError {
+        let mut error = ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "model_archived",
+            format!(
+                "model '{}' is archived on this machine; in-flight runs continue, but new runs need it unarchived",
+                record.name
+            ),
+        );
+        let outcome = self.models.start_plan_outcome(&PlanOutcomeStart {
+            plan_signature: "chat:rejected".to_string(),
+            model_id: Some(record.id),
+            variant_id: None,
+            stage: OutcomeStage::Admission,
+            artifact_id: None,
+            expected_sha256: Some(record.sha256.clone()),
+            moe_plan_id: None,
+            moe_cap_reason: None,
+            started_at: now_secs() as i64,
+        });
+        let Ok(outcome_id) = outcome else {
+            if let Err(row_error) = outcome {
+                tracing::warn!(error = %row_error, "could not record the archived chat refusal");
+            }
+            return error;
+        };
+        let finish = PlanOutcomeFinish {
+            status: OutcomeStatus::Rejected,
+            stage: OutcomeStage::Admission,
+            outcome: "rejected".to_string(),
+            error_kind: Some(PlanErrorKind::ModelArchived),
+            cancel_reason: None,
+            finish_reason: None,
+            ttft_ms: None,
+            tok_per_s: None,
+            prefill_tok_per_s: None,
+            peak_vram: None,
+            peak_ram: None,
+            peak_measurement_source: PeakMeasurementSource::None,
+            prompt_tokens: None,
+            prompt_tokens_cached: None,
+            completion_tokens: None,
+            actual_sha256: None,
+            finished_at: now_secs() as i64,
+        };
+        if let Err(finish_error) = self.models.finish_plan_outcome(outcome_id, &finish) {
+            tracing::warn!(error = %finish_error, "could not finish the archived chat refusal");
+            return error;
+        }
+        error
+            .details
+            .insert("outcome_id".to_string(), json!(outcome_id));
+        error
+    }
+
     /// A chat request deferred because a generation holds the engine while a
     /// model switch or a context grow must run. The client sees a 429 with
     /// `Retry-After`, and the row keeps the typed kind for telemetry.
@@ -1581,6 +1640,17 @@ impl AppState {
         record: &ModelRecord,
         profile: Profile,
     ) -> Result<PlacementPlan, ApiError> {
+        self.plan_model_against(record, profile, &self.snapshot)
+    }
+
+    /// The same plan against an explicit snapshot, so a batch of verdicts
+    /// all come from one probe and stay comparable with each other.
+    fn plan_model_against(
+        &self,
+        record: &ModelRecord,
+        profile: Profile,
+        snapshot: &HardwareSnapshot,
+    ) -> Result<PlacementPlan, ApiError> {
         let backend = self.select_backend(record)?;
         let request = ScheduleRequest {
             model_id: record.id,
@@ -1599,8 +1669,16 @@ impl AppState {
             required_context_tokens: None,
         };
         self.scheduler
-            .plan(&request, &self.snapshot)
+            .plan(&request, snapshot)
             .map_err(ApiError::from)
+    }
+
+    /// A fresh probe, for callers that need one reading shared across many
+    /// verdicts. `None` when the probe fails; the caller reports unknown
+    /// rather than falling back to the startup snapshot.
+    pub async fn fresh_snapshot(&self) -> Option<HardwareSnapshot> {
+        let hardware = (self.hardware_probe)().await.ok()?;
+        Some(HardwareSnapshot::from_hardware(&hardware))
     }
 
     /// What this card can serve for the model right now. Reuses the
@@ -1608,7 +1686,18 @@ impl AppState {
     /// so the panel's number and a rejection's `largest_fitting_context`
     /// cannot disagree.
     pub fn fits_here_context(&self, record: &ModelRecord) -> FitHereContext {
-        match self.plan_model(record, Profile::Performance) {
+        self.fits_here_with_snapshot(record, &self.snapshot)
+    }
+
+    /// The verdict against an explicit snapshot. Every verdict a panel shows
+    /// side by side must come from the same snapshot, or the rows are not
+    /// comparable with each other.
+    pub fn fits_here_with_snapshot(
+        &self,
+        record: &ModelRecord,
+        snapshot: &HardwareSnapshot,
+    ) -> FitHereContext {
+        match self.plan_model_against(record, Profile::Performance, snapshot) {
             Ok(plan) => FitHereContext::Fits {
                 ctx: plan.context_tokens,
                 kv_kind: plan.kv_cache_type,
@@ -1634,6 +1723,48 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// The write-time check on a typed archive reason. `DoesNotFitHardware`
+    /// is permanent, so it must be true at the moment it is written: the
+    /// model's weights must not fit on this card when the card is empty. The
+    /// comparison uses the card's total minus the scheduler's headroom rule,
+    /// never the current free reading " a busy card (the chat or the shared
+    /// desktop app holding VRAM) is not evidence that a model does not fit.
+    pub async fn validate_archive_reason(
+        &self,
+        record: &ModelRecord,
+        reason: &ArchiveReason,
+    ) -> Result<(), ApiError> {
+        let ArchiveReason::DoesNotFitHardware { .. } = reason else {
+            return Ok(());
+        };
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let snapshot = self
+            .fresh_snapshot()
+            .await
+            .unwrap_or_else(|| HardwareSnapshot::from_hardware(&self.hardware));
+        if snapshot.vram_total == 0 {
+            // No card to compare against; the reason stands unverifiable.
+            return Ok(());
+        }
+        let usable = snapshot
+            .vram_total
+            .saturating_sub(newton_scheduler::memory::vram_headroom(&snapshot));
+        let weights = requirements(record, Profile::Performance).weights_bytes;
+        if weights <= usable {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "archive_reason_invalid",
+                format!(
+                    "does_not_fit_hardware is a permanent verdict and this model fits on an empty card: weights {:.2} GiB <= usable {:.2} GiB (card total {:.2} GiB minus headroom). A card that is busy right now is temporarily_unavailable, not a hardware verdict",
+                    weights as f64 / GIB as f64,
+                    usable as f64 / GIB as f64,
+                    snapshot.vram_total as f64 / GIB as f64,
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn scheduler_summary(&self) -> Value {
@@ -4044,6 +4175,62 @@ mod tests {
             }
         }
         drop(tight_state);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[tokio::test]
+    async fn does_not_fit_hardware_rejects_archive_of_a_model_that_fits_on_an_empty_card() {
+        // The operator reads the panel's free-VRAM number while the card is
+        // held by something else, and would retire a model that fits on an
+        // empty card. The write-time check compares the model's weights
+        // against the card's total minus the headroom rule, never the
+        // current free reading.
+        let db_path = test_dir().join(format!(
+            "newton-api-archive-check-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
+        let record = store.import_gguf(&fixture).unwrap();
+        let state = AppState::new(
+            test_hardware(),
+            BackendRegistry::new(),
+            store,
+            None,
+        );
+
+        // The card is 8 GiB: total minus headroom leaves about 7 GiB usable.
+        // The claimed free-at-measurement reading (5.06 GiB) must not decide.
+        let reason = ArchiveReason::DoesNotFitHardware {
+            weights_bytes: 6 * GIB,
+            usable_vram_bytes: 5_063_548_928,
+            measured_at: 1_765_603_200,
+        };
+        let error = state
+            .validate_archive_reason(&record, &reason)
+            .await
+            .expect_err("a model that fits cannot be retired as does_not_fit_hardware");
+        assert_eq!(error.code, "archive_reason_invalid");
+        assert!(
+            error.message.contains("empty card"),
+            "the refusal says why: {}",
+            error.message
+        );
+        assert_eq!(
+            state.models.get(record.id).unwrap().archived,
+            false,
+            "the refusal happens before the archive is written"
+        );
+
+        // A model that genuinely does not fit passes the check.
+        let mut oversized = record.clone();
+        oversized.size_bytes = 20 * GIB;
+        state
+            .validate_archive_reason(&oversized, &reason)
+            .await
+            .expect("a model that cannot fit on the empty card is honestly retired");
         std::fs::remove_file(&db_path).ok();
     }
 

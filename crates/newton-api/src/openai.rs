@@ -880,6 +880,14 @@ pub async fn chat_completions(
             newton_models::target_context(&loaded.record, Profile::Performance)
                 .min(loaded.max_context_fit_tokens),
         ) {
+            // Retirement: a loaded archived model finishes its in-flight runs
+            // but takes no new ones. The store, never the caller's cached
+            // record, decides.
+            if let Ok(fresh) = state.models.get(loaded.record.id) {
+                if fresh.archived {
+                    return Err(state.reject_chat_for_archived(&fresh));
+                }
+            }
             break (engine, loaded);
         }
         // Another request changed the loaded model, or reloaded it with a
@@ -3709,6 +3717,160 @@ mod tests {
         );
         assert!(text.contains("[DONE]"), "the stream must end: {text}");
 
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn archiving_during_an_in_flight_run_does_not_cancel_it() {
+        let (state, db_path, record) = test_state();
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(ScriptedBackend::new(ScriptMode::SlowFirstToken));
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        // Start a generation and let it register before archiving.
+        let chat_state = state.clone();
+        let chat = tokio::spawn(async move {
+            crate::app(chat_state)
+                .oneshot(chat_request(true))
+                .await
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.active_generation_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never registered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Archive mid-stream. Retirement, not termination: the run keeps
+        // going, and the archive handler must not touch the backend.
+        let archive = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/newton/models/{}/archive", record.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"reason": {"kind": "temporarily_unavailable"}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(archive.status(), StatusCode::OK);
+
+        let response = chat.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("It is "), "the run must complete: {text}");
+        assert!(
+            text.contains("\"finish_reason\":\"stop\""),
+            "the completed run stops, not cancels: {text}"
+        );
+        assert!(text.contains("[DONE]"), "the stream must end: {text}");
+        assert_eq!(
+            inference_row(&state).status,
+            "ok",
+            "the run's row records a completed run"
+        );
+
+        // The loaded archived model keeps its id visible until it unloads.
+        let body = models_body(&state).await;
+        let row = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == record.name)
+            .expect("the loaded archived model stays visible");
+        assert_eq!(row["archived"], true);
+
+        // A new request is refused at admission, with the admission row.
+        let second = crate::app(state.clone())
+            .oneshot(chat_request(false))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let body = to_bytes(second.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "model_archived");
+        let admission = state
+            .models
+            .list_plan_outcomes(10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.stage == "admission" && row.status == "rejected")
+            .expect("the refusal owns an admission row");
+        assert_eq!(admission.error_kind.as_deref(), Some("model_archived"));
+        assert_eq!(admission.model_id, Some(record.id));
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn batch_fits_here_uses_one_snapshot_for_all_models() {
+        let (state, db_path, _record) = test_state();
+        let second = state
+            .models
+            .import_gguf(&model_with_context(db_path.parent().unwrap(), "Bq", 8_192))
+            .unwrap();
+
+        // A probe that counts itself: the batch must call it exactly once.
+        let counter = Arc::new(AtomicU32::new(0));
+        let probe_counter = counter.clone();
+        let owned = HardwareInfo::default();
+        let mut state = Arc::into_inner(state).expect("the test owns the state");
+        state.hardware_probe = Arc::new(move || {
+            probe_counter.fetch_add(1, Ordering::SeqCst);
+            let owned = owned.clone();
+            Box::pin(async move { Ok(owned) })
+        });
+        let state = Arc::new(state);
+
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/newton/models/fits-here")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["measured_at"].is_u64(), "one shared reading: {body}");
+        assert!(body["free_bytes"].is_u64());
+        let rows = body["models"].as_array().unwrap();
+        assert!(rows.len() >= 2, "every model gets a row: {body}");
+        for row in rows {
+            assert!(row["verdict"].is_object(), "each row carries its verdict: {row}");
+            assert!(
+                row.get("measured_at").is_none() && row.get("free_bytes").is_none(),
+                "the reading is shared at the top level, never per row: {row}"
+            );
+        }
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "one probe served every row"
+        );
+
+        // A second call probes again: the reading is fresh per call, never
+        // cached across calls.
+        crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/newton/models/fits-here")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
         cleanup(state, &db_path);
     }
 

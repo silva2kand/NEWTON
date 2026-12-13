@@ -8,6 +8,9 @@ let profiles = [];
 let virtuals = [];
 let loadedModelName = "";
 let loadedModelId = null;
+// The engine endpoint the switch currently offers, decided by the pure
+// module in refreshEngine and posted by the click.
+let switchEndpoint = "/v1/newton/engine/on";
 
 const CAPABILITIES = [
   "chat.general", "reasoning", "coding", "vision", "ocr", "asr", "tts", "memory",
@@ -308,28 +311,28 @@ async function refreshEngine() {
     refreshChatMeta();
 
     const button = $("switch");
-    const transition = status.state === "starting" || status.state === "stopping";
-    button.disabled = transition;
-    button.dataset.intent = status.state === "on" ? "off" : "on";
-    button.textContent = status.state === "on" ? "Turn engine off" : "Turn engine on";
-    $("unload").disabled = !status.loaded_model;
+    const switchButton = EngineButtons.engineButton(status);
+    switchEndpoint = switchButton.endpoint;
+    button.disabled = switchButton.disabled;
+    button.dataset.intent = switchButton.intent;
+    button.textContent = switchButton.label;
+    $("unload").disabled = EngineButtons.unloadButton(status).disabled;
   } catch (error) {
     engineState = "unknown";
     const pill = $("engine-state");
     pill.textContent = "unreachable";
     pill.dataset.state = "error";
-    $("switch").disabled = true;
-    $("unload").disabled = true;
+    $("switch").disabled = EngineButtons.engineButton(null).disabled;
+    $("unload").disabled = EngineButtons.unloadButton(null).disabled;
     notice(`Cannot reach newtond: ${error.message}`, "bad");
   }
 }
 
 async function toggleEngine() {
-  const intent = $("switch").dataset.intent || "on";
   const button = $("switch");
   button.disabled = true;
   try {
-    const report = await api(`/v1/newton/engine/${intent}`, { method: "POST" });
+    const report = await api(switchEndpoint, { method: "POST" });
     if (intent === "off") {
       const extra = report.timed_out ? " Runs were force-stopped." : "";
       notice(`Engine off.${extra}`, report.timed_out ? "bad" : "ok");

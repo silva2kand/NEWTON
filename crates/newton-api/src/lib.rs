@@ -276,12 +276,15 @@ mod tests {
         let panel = html
             .find("<script src=\"/catalog-panel.js\"></script>")
             .expect("index.html must load /catalog-panel.js");
+        let buttons = html
+            .find("<script src=\"/engine-buttons.js\"></script>")
+            .expect("index.html must load /engine-buttons.js");
         let app_js = html
             .find("<script src=\"/app.js\"></script>")
             .expect("index.html must load /app.js");
         assert!(
-            panel < app_js,
-            "index.html must load /catalog-panel.js before /app.js"
+            panel < buttons && buttons < app_js,
+            "index.html must load the pure modules before /app.js"
         );
 
         let _ = std::fs::remove_file(&db_path);

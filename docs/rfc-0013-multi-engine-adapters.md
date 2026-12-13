@@ -716,3 +716,50 @@ indicator. The pins:
   admitted plan and the no-detail rejection). Loading now re-reads the
   archive flag from the store before admitting, so a caller holding a
   pre-archive record cannot bypass retirement.
+- **Load-path refusal predicates read the store, never the caller's
+  record.** The stale-record bug that the archive check fixed is one
+  instance of a general rule, now pinned for every future predicate on the
+  load and chat paths (archive, profile-active, variant-valid,
+  artifact-hash): the store row decides on every call, and a caller's
+  in-memory record is advisory. Chat admission re-reads the loaded model's
+  archive flag before serving, with the same one-row rule.
+- **In-flight runs survive an archive; new runs do not start.** Archive
+  during an active generation never touches the backend: the stream
+  completes with `finish_reason: stop` and its row is `ok`, the loaded
+  archived model stays in `data` until it unloads, and the next chat
+  request is refused at admission with `model_archived` and its own
+  admission row. Without this pin an Archive button would duplicate
+  engine/off under a different name and kill agents mid tool-call. Test:
+  `archiving_during_an_in_flight_run_does_not_cancel_it`.
+- **The panel's fit verdicts come from one probe.** `GET
+  /v1/newton/models/fits-here` (batch) returns every model's verdict from a
+  single fresh probe, with `measured_at` and `free_bytes` shared at the top
+  level: seven rows probed one by one would see seven different free-VRAM
+  readings and would not be comparable with each other. Test:
+  `batch_fits_here_uses_one_snapshot_for_all_models` (counts the probe).
+  `GET /v1/newton/models/:id/fits-here` stays for API callers and is
+  marked non-panel. A failed probe reports `probe_unavailable` (503), never
+  a stale number.
+- **`does_not_fit_hardware` is checked at write time, not in prose.** The
+  archive route refuses `DoesNotFitHardware` with typed
+  `archive_reason_invalid` when the model's weights fit on the card empty
+  (card total minus the scheduler's headroom rule), because the operator
+  reads the panel's free-VRAM number while the card is busy and would
+  otherwise retire a future-fitting model by mistake. A busy card is
+  `temporarily_unavailable`, not a hardware verdict. Test:
+  `does_not_fit_hardware_rejects_archive_of_a_model_that_fits_on_an_empty_card`.
+- **`temporarily_unavailable` re-checks on panel open.** The kind exists so
+  a busy card is not mistaken for a hardware verdict, but a reason with no
+  trigger becomes permanent by default, which is the failure the typed
+  reason was meant to prevent. The pin: when the panel opens, the batch
+  fits-here verdict is the fresh reading, and a
+  `temporarily_unavailable` row whose model now fits shows the new verdict
+  next to its Unarchive button. (RFC pin; panel work.)
+- **Unload and engine off are pinned by tests, not by code reading.** The
+  button decisions are extracted into `newton-desktop/engine-buttons.js`
+  (pure, same pattern as `catalog-panel.js`), and `node --test
+  newton-desktop/engine-buttons.test.js` pins the four rules: unload posts
+  to `/v1/newton/unload`, engine-off posts to `/v1/newton/engine/off`,
+  unload is disabled when `loaded_model` is null, and the switch is
+  disabled while the state is starting or stopping. The desktop shell
+  serves the module and the ordering test requires it before `app.js`.

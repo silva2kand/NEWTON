@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 const INDEX: &str = include_str!("../../../newton-desktop/index.html");
 const SCRIPT: &str = include_str!("../../../newton-desktop/app.js");
 const CATALOG_PANEL: &str = include_str!("../../../newton-desktop/catalog-panel.js");
+const ENGINE_BUTTONS: &str = include_str!("../../../newton-desktop/engine-buttons.js");
 const STYLES: &str = include_str!("../../../newton-desktop/styles.css");
 
 pub async fn index() -> Response {
@@ -29,6 +30,10 @@ pub async fn script() -> Response {
 
 pub async fn catalog_panel() -> Response {
     asset(CATALOG_PANEL, "text/javascript; charset=utf-8")
+}
+
+pub async fn engine_buttons() -> Response {
+    asset(ENGINE_BUTTONS, "text/javascript; charset=utf-8")
 }
 
 pub async fn styles() -> Response {
