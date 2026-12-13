@@ -10,6 +10,7 @@ pub mod mock;
 pub mod mock_moe;
 pub mod registry;
 pub mod sidecar;
+pub mod strata_poly;
 
 pub use llama_cpp::{
     check_port_owner, scan_startup_orphans, LlamaCppBackend, LlamaCppConfig, LlamaGpu, PortOwner,
