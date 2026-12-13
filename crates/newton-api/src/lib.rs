@@ -6,6 +6,7 @@ pub mod openai;
 pub mod perception;
 pub mod routes;
 pub mod state;
+pub mod strata;
 mod terminal;
 
 pub use error::ApiError;

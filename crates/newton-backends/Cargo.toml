@@ -16,7 +16,11 @@ sha2 = "0.10"
 thiserror = "1"
 tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt", "net", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+
 tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 newton-autotune.workspace = true

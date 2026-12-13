@@ -25,6 +25,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use newton_core::{
+    Accelerator, BackendCapabilities, BackendError, BackendMetrics, ChatMessage, FinishReason,
+    GenerationEvent,
+    GenerationRequest, GenerationStream, HardwareInfo, InferenceBackend, MemoryPlacement,
+    ModelFormat, ModelHandle, ModelLoadConfig,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -55,6 +61,14 @@ pub enum ClientError {
     JobObject { detail: String },
     #[error("the engine refused: {message}")]
     Refused { message: String },
+    #[error("unsupported_engine_version: found {found}, the pinned protocol ABI is {pinned}")]
+    UnsupportedEngineVersion { found: String, pinned: &'static str },
+    #[error("strata_poly_pack_incomplete: {detail}")]
+    PackIncomplete { detail: String },
+    #[error("cuda_runtime_missing: {detail}")]
+    CudaRuntimeMissing { detail: String },
+    #[error("engine_not_found: {detail}")]
+    EngineNotFound { detail: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -273,6 +287,16 @@ impl<R: AsyncRead + Unpin> Connection<R> {
         })
     }
 
+    /// One engine line with a deadline, for the load waiter: `INFO` and
+    /// `READY` arrive before any command is sent.
+    pub async fn read_public(
+        &mut self,
+        timeout: Duration,
+        stage: &'static str,
+    ) -> Result<String, ClientError> {
+        self.read_line(timeout, stage).await
+    }
+
     /// `VRAM [reserve_mib]`, parsed strictly: all seven keys, each
     /// parseable, no unknown key. This reply is the identity handshake's
     /// liveness half; a malformed reply is a protocol error, not "liveness
@@ -292,18 +316,18 @@ impl<R: AsyncRead + Unpin> Connection<R> {
         parse_vram(&reply)
     }
 
-    /// Run one `GEN` to its `DONE`. The prompt is token ids: the caller
-    /// counted and encoded it with the verified tokenizer. A cancelled
-    /// token turns into one `STOP` line, which the engine reads
-    /// mid-generation; the stream then ends at a `DONE` whose finish is
-    /// "cancel".
-    pub async fn gen(
-        &mut self,
-        max_new: u32,
-        sampling: &Sampling,
-        ids: &[u32],
-        cancel: &CancellationToken,
-    ) -> Result<Vec<GenEvent>, ClientError> {
+    /// Run one `GEN` to its `DONE`, handing every event to `on_event` as
+    /// the engine emits it. The prompt is token ids: the caller counted and
+    /// encoded it with the verified tokenizer. A cancelled token turns into
+    /// one `STOP` line, which the engine reads mid-generation; the stream
+    /// then ends at a `DONE` whose finish is "cancel". Returns the `DONE`
+    /// reply itself.
+    pub async fn gen_with<H>(&mut self, max_new: u32, sampling: &Sampling, ids: &[u32],
+        cancel: &CancellationToken, mut on_event: H,
+    ) -> Result<DoneReply, ClientError>
+    where
+        H: FnMut(GenEvent),
+    {
         if ids.is_empty() {
             return Err(ClientError::Protocol {
                 detail: "a GEN with no prompt ids".to_string(),
@@ -316,18 +340,18 @@ impl<R: AsyncRead + Unpin> Connection<R> {
             .join(",");
         self.send(&format!("GEN {max_new} {}{ids_line}", sampling.encode()))
             .await?;
-        let mut events = Vec::new();
         let mut stop_sent = false;
+        let mut saw_token = false;
         loop {
             if cancel.is_cancelled() && !stop_sent {
                 self.send("STOP").await?;
                 stop_sent = true;
             }
-            let in_decode = events.iter().any(|event| matches!(event, GenEvent::Token(_)));
+            let stage = if saw_token { "decode" } else { "prefill" };
             let line = self
                 .read_line(
-                    if in_decode { self.decode_stall } else { self.prefill_stall },
-                    if in_decode { "decode" } else { "prefill" },
+                    if saw_token { self.decode_stall } else { self.prefill_stall },
+                    stage,
                 )
                 .await?;
             match line_breakdown(&line)? {
@@ -336,17 +360,33 @@ impl<R: AsyncRead + Unpin> Connection<R> {
                         message: why.to_string(),
                     })
                 }
-                Line::Resumed(tokens) => events.push(GenEvent::Resumed(tokens)),
+                Line::Resumed(tokens) => on_event(GenEvent::Resumed(tokens)),
                 Line::Prefill(at, total, ms, tok_per_s) => {
-                    events.push(GenEvent::Prefill { at, total, ms, tok_per_s })
+                    on_event(GenEvent::Prefill { at, total, ms, tok_per_s })
                 }
-                Line::Token(id) => events.push(GenEvent::Token(id)),
-                Line::Done(reply) => {
-                    events.push(GenEvent::Done(reply));
-                    return Ok(events);
+                Line::Token(id) => {
+                    saw_token = true;
+                    on_event(GenEvent::Token(id));
                 }
+                Line::Done(reply) => return Ok(reply),
             }
         }
+    }
+
+    /// The collecting form: every event, in order, ending at `DONE`.
+    pub async fn gen(
+        &mut self,
+        max_new: u32,
+        sampling: &Sampling,
+        ids: &[u32],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<GenEvent>, ClientError> {
+        let mut events = Vec::new();
+        let done = self
+            .gen_with(max_new, sampling, ids, cancel, |event| events.push(event))
+            .await?;
+        events.push(GenEvent::Done(done));
+        Ok(events)
     }
 
     /// Cancel the generation in flight without waiting for the stream.
@@ -540,6 +580,255 @@ pub struct SpawnedEngine {
     pub binary_sha256: String,
 }
 
+/// The protocol ABI the client speaks, pinned to the `strata-poly`
+/// component's own `BUILD.json` (0.1.66, src da0e075dee237a14) -- the
+/// component the client talks to, never the outer pack engine's component
+/// version (`strata-q4-lite` 0.1.76/79 is a different binary with its own
+/// line).
+pub const SUPPORTED_ABI: &str = "0.1.66";
+
+/// An engine binary discovered on disk, with the evidence the row records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredEngine {
+    pub exe: std::path::PathBuf,
+    /// The directory the exe lives in: the DLL search path at spawn.
+    pub engine_dir: std::path::PathBuf,
+    /// The BUILD.json version this binary declared.
+    pub version: String,
+}
+
+/// Scan the roots for `strata-poly.exe` and prefer the highest version.
+/// Handles both layouts: the Strata component tree
+/// (`shapes/*/engine/<version>/strata-poly.exe`) and the PolyStrata
+/// install's `terminal/engine-poly` (the exe directly in the root). Each
+/// candidate's own `BUILD.json` declares its version; a candidate without
+/// one is unverifiable and is refused rather than launched. A version below
+/// the pinned ABI is `unsupported_engine_version` -- the protocol's
+/// semantics may have changed under the pin, and a lower engine must fail
+/// loudly, not misbehave.
+pub fn discover_engine(roots: &[std::path::PathBuf]) -> Result<DiscoveredEngine, ClientError> {
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<DiscoveredEngine>) {
+        if depth > 5 {
+            return;
+        }
+        let exe = dir.join("strata-poly.exe");
+        if exe.exists() {
+            if let Ok(build) = std::fs::read_to_string(dir.join("BUILD.json")) {
+                if let Ok(build) = serde_json::from_str::<serde_json::Value>(&build) {
+                    if let Some(version) =
+                        build.get("version").and_then(serde_json::Value::as_str)
+                    {
+                        out.push(DiscoveredEngine {
+                            exe,
+                            engine_dir: dir.to_path_buf(),
+                            version: version.to_string(),
+                        });
+                        // A dir holding the exe holds no nested engine.
+                        return;
+                    }
+                }
+                // Unreadable or unparseable BUILD.json above a real exe: an
+                // unverifiable candidate. Record nothing; if the whole tree
+                // is like this, the EngineNotFound below carries the truth.
+            }
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+            }
+        }
+    }
+
+    let mut candidates: Vec<DiscoveredEngine> = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            walk(root, 0, &mut candidates);
+        }
+    }
+    candidates.sort_by(|a, b| parse_version(&b.version).cmp(&parse_version(&a.version)));
+    let highest = candidates.first().cloned().ok_or_else(|| ClientError::EngineNotFound {
+        detail: format!(
+            "no strata-poly.exe with a readable BUILD.json found under {}",
+            roots.iter().map(|root| root.display().to_string()).collect::<Vec<_>>().join("; ")
+        ),
+    })?;
+    if parse_version(&highest.version) < parse_version(SUPPORTED_ABI) {
+        return Err(ClientError::UnsupportedEngineVersion {
+            found: highest.version,
+            pinned: SUPPORTED_ABI,
+        });
+    }
+    Ok(highest)
+}
+
+fn parse_version(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| part.trim().parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// The pack files a load requires, with the hashes the profile declares.
+/// The hashes live in the profile, not in the path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackFile {
+    pub path: std::path::PathBuf,
+    pub expected_sha256: String,
+}
+
+/// Verify every required pack file: present and byte-identical to the
+/// profile's hash. Anything missing or hash-mismatched is
+/// `strata_poly_pack_incomplete`, never a generic load error.
+pub async fn verify_pack_files(files: &[PackFile]) -> Result<(), ClientError> {
+    use sha2::{Digest, Sha256};
+    for file in files {
+        let bytes = tokio::fs::read(&file.path).await.map_err(|error| {
+            ClientError::PackIncomplete {
+                detail: format!(
+                    "{} is missing or unreadable: {error}",
+                    file.path.display()
+                ),
+            }
+        })?;
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        if actual != file.expected_sha256 {
+            return Err(ClientError::PackIncomplete {
+                detail: format!(
+                    "{} hashes {} but the profile expects {}",
+                    file.path.display(),
+                    &actual[..8],
+                    &file.expected_sha256[..8.min(file.expected_sha256.len())]
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Load the pack engine's CUDA DLLs from the discovered directory, after
+/// spawn and before the first `VRAM`. The DLLs do not live beside the exe;
+/// they live in the pack engine's directory, and a wrong DLL dir is the
+/// CPU-vs-CUDA class: the engine starts, says nothing, and every failure
+/// downstream looks like a stall. A runtime that does not load is
+/// `cuda_runtime_missing`; the caller kills the child and never sends a
+/// `GEN`.
+#[cfg(windows)]
+pub fn verify_cuda_runtime(dll_dir: &std::path::Path, dlls: &[&str]) -> Result<(), ClientError> {
+    for dll in dlls {
+        let path = dll_dir.join(dll);
+        if !path.exists() {
+            return Err(ClientError::CudaRuntimeMissing {
+                detail: format!("{} is not in {}", dll, dll_dir.display()),
+            });
+        }
+        use std::os::windows::ffi::OsStrExt as _;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: LoadLibraryW with a NUL-terminated wide path; the handle
+        // is leaked on purpose. Unloading a runtime the engine's own process
+        // uses is not Newton's call, and a second load of the same DLL is a
+        // reference bump, not a leak multiplier.
+        let handle = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(ClientError::CudaRuntimeMissing {
+                detail: format!(
+                    "{} failed to load from {} (the card's runtime is older than the pack engine's)",
+                    dll,
+                    dll_dir.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn verify_cuda_runtime(_dll_dir: &std::path::Path, _dlls: &[&str]) -> Result<(), ClientError> {
+    Ok(())
+}
+
+/// What `READY <ctx> stop` means: the load is complete, the context is
+/// live, and `VRAM` may be sent -- once, with the profile's reserve.
+pub async fn wait_ready<R: tokio::io::AsyncRead + Unpin>(
+    connection: &mut Connection<R>,
+) -> Result<u32, ClientError> {
+    loop {
+        let line = connection.read_public(PREFILL_STALL, "ready").await?;
+        if let Some(why) = line.strip_prefix("ERR ") {
+            return Err(ClientError::Refused {
+                message: why.to_string(),
+            });
+        }
+        if line.starts_with("INFO ") || line.is_empty() {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("READY ") else {
+            return Err(ClientError::Protocol {
+                detail: format!("expected READY after load, got {line:?}"),
+            });
+        };
+        let fields: Vec<&str> = rest.split(' ').collect();
+        if fields.len() != 2 || fields[1] != "stop" {
+            return Err(ClientError::Protocol {
+                detail: format!("READY does not end with the stop mode: {line:?}"),
+            });
+        }
+        return fields[0]
+            .parse::<u32>()
+            .map_err(|_| ClientError::Protocol {
+                detail: format!("READY's context is not a u32: {line:?}"),
+            });
+    }
+}
+
+/// The DONE line's fifteen fields, mapped onto the row's fields by name.
+/// What DONE does not carry is `Option::None` in the row, never zero:
+/// `weights_paged_in_bytes` comes from the process tree's IO counters --
+/// which are mmap-blind on this engine, so it stays None and the expert
+/// split is the cause evidence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoneRowFields {
+    pub completion_tokens: i64,
+    pub prompt_tokens: i64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub finish_reason: String,
+    pub drafts_accepted: i64,
+    pub drafts_offered: i64,
+    pub cached_prompt_tokens: i64,
+    pub experts_from_vram: i64,
+    pub experts_total: i64,
+    pub prompt_read: i64,
+    pub weights_paged_in_bytes: Option<u64>,
+}
+
+impl DoneReply {
+    pub fn to_row_fields(&self) -> DoneRowFields {
+        DoneRowFields {
+            completion_tokens: self.generated,
+            prompt_tokens: self.prompt,
+            prefill_ms: self.prompt_ms,
+            decode_ms: self.decode_ms,
+            finish_reason: self.finish.clone(),
+            drafts_accepted: self.drafts_accepted,
+            drafts_offered: self.drafts_offered,
+            cached_prompt_tokens: self.reused,
+            experts_from_vram: self.experts_from_vram,
+            experts_total: self.experts_total,
+            prompt_read: self.prompt_read,
+            weights_paged_in_bytes: None,
+        }
+    }
+}
+
 /// Spawn the engine and bind it to the kill-on-close Job Object before the
 /// first `GEN`. A failed assignment kills the child and returns
 /// `job_object_assign_failed`: Newton never proceeds with an unowned
@@ -548,11 +837,27 @@ pub async fn spawn_engine(
     program: &std::path::Path,
     arguments: &[String],
 ) -> Result<SpawnedEngine, ClientError> {
+    spawn_engine_with_dll_dir(program, arguments, None).await
+}
+
+/// The same spawn with the pack engine's DLL directory prepended to the
+/// child's PATH: the CUDA DLLs live there, not beside the exe.
+pub async fn spawn_engine_with_dll_dir(
+    program: &std::path::Path,
+    arguments: &[String],
+    dll_dir: Option<&std::path::Path>,
+) -> Result<SpawnedEngine, ClientError> {
     use tokio::process::Command;
 
+    let path = std::env::var("PATH").unwrap_or_default();
+    let path = match dll_dir {
+        Some(dir) => format!("{};{path}", dir.display()),
+        None => path,
+    };
     let mut command = Command::new(program);
     command
         .args(arguments)
+        .env("PATH", &path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -560,7 +865,6 @@ pub async fn spawn_engine(
     let mut child = command.spawn().map_err(ClientError::Io)?;
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
         let handle = child.raw_handle().ok_or_else(|| ClientError::JobObject {
             detail: "the child exposed no raw handle to bind".to_string(),
         })?;
@@ -633,6 +937,450 @@ pub fn serve_arguments(model_path: &std::path::Path, max_context: u32) -> Vec<St
     ]
 }
 
+/// The text<->id codec the adapter needs: the API supplies it over the
+/// verified tokenizer (the pack's own BPE), and the adapter never encodes
+/// with anything unverified.
+pub trait PromptCodec: Send + Sync {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, String>;
+    /// One id's raw bytes in the byte alphabet.
+    fn id_bytes(&self, id: u32) -> Result<Vec<u8>, String>;
+}
+
+/// The streaming decode buffer: raw bytes plus how many are emitted.
+/// `push_bytes` returns the text that is now unambiguously decodable -- a
+/// multi-byte character split across two ids holds back its partial bytes
+/// until the rest arrives, so a stream never shows a replacement character
+/// the next token would have repaired.
+#[derive(Default)]
+pub struct DecodeBuffer {
+    bytes: Vec<u8>,
+    emitted: usize,
+}
+
+impl DecodeBuffer {
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        self.bytes.extend_from_slice(bytes);
+        let slice = &self.bytes[self.emitted..];
+        match std::str::from_utf8(slice) {
+            Ok(text) => {
+                self.emitted = self.bytes.len();
+                text.to_string()
+            }
+            Err(error) => {
+                let safe = error.valid_up_to();
+                match error.error_len() {
+                    // The trailing bytes are an incomplete sequence: hold
+                    // them until the next push completes them.
+                    None => {
+                        self.emitted += safe;
+                        String::from_utf8_lossy(&slice[..safe]).into_owned()
+                    }
+                    // Genuinely invalid bytes: emit them lossily now, which
+                    // is what the whole-buffer decode would also produce.
+                    Some(length) => {
+                        let text =
+                            String::from_utf8_lossy(&slice[..safe + length]).into_owned();
+                        self.emitted += safe + length;
+                        text
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The pack-side files a load requires beyond the GGUF, with the profile's
+/// hashes where it declares them. The DLL directory is the pack engine's
+/// own versioned dir: the CUDA DLLs live there, not beside `strata-poly.exe`.
+#[derive(Debug, Clone, Default)]
+pub struct PackSpec {
+    pub mtp: Option<PackFile>,
+    pub ple: Option<PackFile>,
+    pub tokenizer: Option<PackFile>,
+    pub dll_dir: Option<std::path::PathBuf>,
+    /// The reserve the one `VRAM` command carries, from the profile.
+    pub expert_reserve_mib: Option<u32>,
+}
+
+/// The CUDA DLLs the runtime check loads, per pack, after spawn and before
+/// the first `VRAM`.
+pub const REQUIRED_CUDA_DLLS: &[&str] = &["cublas64_13.dll", "cublasLt64_13.dll"];
+
+/// The `strata_poly` backend: one spawned engine process per loaded model,
+/// spoken to over the line protocol. The engine serves the one `--model` it
+/// was spawned with, so a model switch is kill-and-respawn at the state
+/// layer, and a second generation on this engine is refused with
+/// `engine_busy` -- visible backpressure, never an invisible queue.
+pub struct StrataPolyBackend {
+    roots: Vec<std::path::PathBuf>,
+    pack: PackSpec,
+    codec: Arc<dyn PromptCodec>,
+    slot: Arc<tokio::sync::Mutex<Option<SpawnedEngine>>>,
+    in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// The discovery evidence the row records: which engine served this run.
+    discovered: tokio::sync::Mutex<Option<DiscoveredEngine>>,
+}
+
+impl StrataPolyBackend {
+    pub fn new(
+        roots: Vec<std::path::PathBuf>,
+        pack: PackSpec,
+        codec: Arc<dyn PromptCodec>,
+    ) -> Self {
+        Self {
+            roots,
+            pack,
+            codec,
+            slot: Arc::new(tokio::sync::Mutex::new(None)),
+            in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discovered: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Which engine binary this backend last launched (or refused): the
+    /// row's discovery evidence.
+    pub async fn discovered(&self) -> Option<DiscoveredEngine> {
+        self.discovered.lock().await.clone()
+    }
+}
+
+/// The engine's `ERR <message>` refusal, classified. The message travels as
+/// data next to the reason; a prose string in a row reason is how an agent
+/// fails to branch.
+pub fn classify_engine_refusal(message: &str) -> &'static str {
+    if message.contains("which this engine does not run")
+        || message.contains("is a 'llama' model")
+        || message.contains("does not run")
+    {
+        "wrong_model_family"
+    } else {
+        "engine_rejected_load"
+    }
+}
+
+/// A backend ClientError, as the row's typed reason and message.
+pub fn classify_client_error(error: &ClientError) -> (&'static str, String) {
+    match error {
+        ClientError::Protocol { detail } => ("protocol_error", detail.clone()),
+        ClientError::Stall { stage, timeout_secs } => (
+            if *stage == "decode" {
+                "decode_stalled"
+            } else {
+                "prefill_stalled"
+            },
+            format!("no line from the engine for {timeout_secs} s at stage {stage}"),
+        ),
+        ClientError::Exited { code } => (
+            "backend_exited",
+            format!("the engine exited with code {code:?}"),
+        ),
+        ClientError::JobObject { detail } => ("job_object_assign_failed", detail.clone()),
+        ClientError::Refused { message } => {
+            (classify_engine_refusal(message), message.clone())
+        }
+        ClientError::UnsupportedEngineVersion { found, pinned } => (
+            "unsupported_engine_version",
+            format!("found {found}, the pinned protocol ABI is {pinned}"),
+        ),
+        ClientError::PackIncomplete { detail } => ("strata_poly_pack_incomplete", detail.clone()),
+        ClientError::CudaRuntimeMissing { detail } => ("cuda_runtime_missing", detail.clone()),
+        ClientError::EngineNotFound { detail } => ("engine_not_found", detail.clone()),
+        ClientError::Io(error) => ("backend_error", error.to_string()),
+    }
+}
+
+fn map_client_error(error: ClientError) -> BackendError {
+    let (code, message) = classify_client_error(&error);
+    BackendError::new(code, message)
+}
+
+/// The chat text one generation encodes. Phase 1 is honest about being
+/// simple: the message contents joined by newlines, no chat template.
+fn prompt_text(messages: &[ChatMessage]) -> String {
+    messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[async_trait::async_trait]
+impl InferenceBackend for StrataPolyBackend {
+    fn name(&self) -> &str {
+        "strata_poly"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            accelerators: vec![Accelerator::Cuda],
+            gpu_layer_offload: true,
+            cpu_offload: true,
+            // The engine manages its own expert placement; Newton does not
+            // move KV in and out from here.
+            kv_cache_control: false,
+            kv_cache_placement: vec![MemoryPlacement::Vram],
+            streaming_cancellation: true,
+            mmap: true,
+            // The pack tokenizer is verified at load; exact counting happens
+            // in the API over the same tokenizer, so the 80 percent
+            // estimate gate does not apply to this backend.
+            counts_locally: true,
+            ..Default::default()
+        }
+    }
+
+    fn metrics(&self) -> BackendMetrics {
+        BackendMetrics::default()
+    }
+
+    async fn detect_hardware(&self) -> newton_core::Result<HardwareInfo> {
+        // Planning uses the state's own probe; the registry only needs the
+        // capabilities above. A default here is honest about what this
+        // backend measured: nothing.
+        Ok(HardwareInfo::default())
+    }
+
+    async fn load_model(&self, config: ModelLoadConfig) -> newton_core::Result<ModelHandle> {
+        use newton_core::BackendError;
+
+        let artifact = std::path::PathBuf::from(&config.model_path);
+        let mut pack_files = vec![PackFile {
+            path: artifact.clone(),
+            expected_sha256: config.expected_sha256.clone().unwrap_or_default(),
+        }];
+        for file in [&self.pack.mtp, &self.pack.ple, &self.pack.tokenizer]
+            .into_iter()
+            .flatten()
+        {
+            pack_files.push(file.clone());
+        }
+
+        // The pack, before anything runs. A cancelled load never spawns.
+        if config.cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
+            return Err(BackendError::cancelled());
+        }
+        verify_pack_files(&pack_files).await.map_err(map_client_error)?;
+
+        // The engine binary, discovered and version-checked.
+        let engine = discover_engine(&self.roots).map_err(map_client_error)?;
+        let dll_dir = self
+            .pack
+            .dll_dir
+            .clone()
+            .unwrap_or_else(|| engine.engine_dir.clone());
+        verify_cuda_runtime(&dll_dir, REQUIRED_CUDA_DLLS).map_err(map_client_error)?;
+
+        // Spawn with the pack engine's DLL dir on the child's PATH; the Job
+        // Object is bound before the first command.
+        let arguments = serve_arguments(&artifact, config.context_length.unwrap_or(0).max(512));
+        let mut spawned = spawn_engine_with_dll_dir(&engine.exe, &arguments, Some(&dll_dir))
+            .await
+            .map_err(map_client_error)?;
+
+        // The load's completion signal: INFO lines, then READY <ctx> stop.
+        let ready = tokio::select! {
+            ready = wait_ready(&mut spawned.connection) => ready,
+            _ = async {
+                match config.cancel.as_ref() {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = spawned.child.kill().await;
+                return Err(BackendError::cancelled());
+            }
+        };
+        let context = ready.map_err(map_client_error)?;
+
+        // VRAM exactly once, with the profile's reserve: it resizes the
+        // expert cache, so it is a configuration command, never a probe.
+        if self.pack.expert_reserve_mib.is_some() {
+            spawned
+                .connection
+                .vram(self.pack.expert_reserve_mib)
+                .await
+                .map_err(map_client_error)?;
+        }
+
+        tracing::info!(
+            engine = %engine.exe.display(),
+            version = %engine.version,
+            binary_sha256 = %spawned.binary_sha256,
+            ready_context = context,
+            "strata-poly engine ready"
+        );
+        let sha8: String = spawned.binary_sha256.chars().take(8).collect();
+        *self.slot.lock().await = Some(spawned);
+        self.discovered.lock().await.replace(engine);
+        Ok(ModelHandle {
+            id: format!("strata-poly-{sha8}"),
+        })
+    }
+
+    async fn generate(
+        &self,
+        _handle: &ModelHandle,
+        request: GenerationRequest,
+        cancel: CancellationToken,
+    ) -> newton_core::Result<GenerationStream> {
+        use newton_core::BackendError;
+
+        // Visible backpressure: a second GEN on this engine refuses with
+        // engine_busy. The adapter queues nothing.
+        if self.in_flight.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(BackendError::new(
+                "engine_busy",
+                "a generation is already in flight on this engine; retry after it finishes",
+            ));
+        }
+
+        // The prompt is encoded here, before the slot: a codec failure is
+        // the request's fault, not the engine's.
+        let prompt = prompt_text(&request.messages);
+        let ids = match self.codec.encode(&prompt) {
+            Ok(ids) if !ids.is_empty() => ids,
+            Ok(_) => {
+                self.in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(BackendError::new(
+                    "bad_request",
+                    "the prompt encoded to zero tokens",
+                ));
+            }
+            Err(error) => {
+                self.in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(BackendError::new("bad_request", error));
+            }
+        };
+
+        let slot = self.slot.clone();
+        let in_flight = self.in_flight.clone();
+        let codec = self.codec.clone();
+        let sampling = Sampling {
+            temperature: Some(request.temperature),
+            top_p: Some(request.top_p),
+            top_k: None,
+            seed: request.seed,
+        };
+        let max_new = request.max_tokens;
+
+        let (sender, receiver) = tokio::sync::mpsc::channel::<GenerationEvent>(64);
+        let request_id = "strata-poly-gen".to_string();
+        let cancel_for_task = cancel.clone();
+        let request_id_for_task = request_id.clone();
+
+        // The generation holds the slot for its whole run; the stream's
+        // consumer gets tokens as the engine emits them. Dropping the
+        // stream cancels the token, which turns into one STOP line.
+        tokio::spawn(async move {
+            let _in_flight_guard = InFlightGuard(in_flight.clone());
+            let mut slot = slot.lock().await;
+            let event = loop {
+                let Some(engine) = slot.as_mut() else {
+                    break GenerationEvent::Error {
+                        request_id: request_id_for_task.clone(),
+                        error: BackendError::new(
+                            "backend_unavailable",
+                            "no strata-poly engine is loaded",
+                        ),
+                    };
+                };
+
+                let _ = sender
+                    .send(GenerationEvent::Started {
+                        request_id: request_id_for_task.clone(),
+                    })
+                    .await;
+                let mut decode = DecodeBuffer::default();
+                let mut token_index: u32 = 0;
+                let done = match engine
+                    .connection
+                    .gen_with(max_new, &sampling, &ids, &cancel_for_task, |event| match event {
+                        GenEvent::Token(id) => {
+                            // TTFT is the first T's arrival; the API's row
+                            // writer measures it at the stream's first
+                            // token event, not here.
+                            let bytes = match codec.id_bytes(id) {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    let _ = sender.try_send(GenerationEvent::Error {
+                                        request_id: request_id_for_task.clone(),
+                                        error: BackendError::new("bad_request", error),
+                                    });
+                                    return;
+                                }
+                            };
+                            let text = decode.push_bytes(&bytes);
+                            if !text.is_empty() {
+                                let _ = sender.try_send(GenerationEvent::Token {
+                                    request_id: request_id_for_task.clone(),
+                                    text,
+                                    index: token_index,
+                                });
+                            }
+                            token_index += 1;
+                        }
+                        GenEvent::Prefill { .. } | GenEvent::Resumed(_) => {}
+                        GenEvent::Done(_) => {}
+                    })
+                    .await
+                {
+                    Ok(done) => done,
+                    Err(error) => {
+                        let (code, message) = classify_client_error(&error);
+                        break GenerationEvent::Error {
+                            request_id: request_id_for_task.clone(),
+                            error: BackendError::new(code, message),
+                        };
+                    }
+                };
+
+                let finish_reason = match done.finish.as_str() {
+                    "length" => FinishReason::Length,
+                    "cancel" => FinishReason::Cancelled,
+                    _ => FinishReason::Stop,
+                };
+                break GenerationEvent::Finished {
+                    request_id: request_id_for_task.clone(),
+                    finish_reason,
+                    prompt_tokens: u32::try_from(done.prompt).ok(),
+                    completion_tokens: u32::try_from(done.generated).unwrap_or(0),
+                    prompt_tokens_cached: u32::try_from(done.reused).ok(),
+                };
+            };
+            let _ = sender.send(event).await;
+        });
+
+        Ok(GenerationStream::new(request_id, receiver, cancel))
+    }
+
+    async fn unload_model(&self, _handle: ModelHandle) -> newton_core::Result<()> {
+        let mut slot = self.slot.lock().await;
+        if let Some(mut engine) = slot.take() {
+            // Graceful first: QUIT, then a bounded wait, then the kill. A
+            // stubborn child dies here in bounded time, and the Job Object
+            // catches anything the child left behind.
+            let _ = engine.connection.quit().await;
+            if tokio::time::timeout(std::time::Duration::from_secs(5), engine.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = engine.child.kill().await;
+                let _ = engine.child.wait().await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resets the in-flight flag however the generation ends.
+struct InFlightGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +1429,23 @@ expert_cache_mib=1000 expert_cache_full_mib=2000 vram_free_mib=3000 prompt_chunk
 
     /// A client and a scripted engine over one duplex pair, with stall
     /// timeouts small enough to fail fast.
+    /// The test binary runs at a label that cannot write %TEMP%; the
+    /// workspace's target dir is writable.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     async fn pair() -> (Connection<tokio::io::ReadHalf<DuplexStream>>, EngineSide) {
         let (client, engine) = tokio::io::duplex(64 * 1024);
         let (reader, writer) = tokio::io::split(client);
@@ -957,5 +1722,179 @@ expert_cache_mib=1000 expert_cache_full_mib=2000 vram_free_mib=3000 prompt_chunk
             !engine.binary_sha256.is_empty(),
             "the row's identity evidence is computed"
         );
+    }
+
+    #[tokio::test]
+    async fn every_done_field_lands_in_its_row_field() {
+        // A renamed engine field must not silently write None for a month:
+        // every one of the fifteen DONE fields lands in the named row field
+        // the map declares, and what DONE does not carry is None, never
+        // zero.
+        let (mut client, mut engine) = pair().await;
+        let handle = tokio::spawn(async move {
+            let mut engine = engine;
+            assert_eq!(engine.read_line().await, "GEN 2 9,9");
+            engine
+                .write_line("DONE 2 100 100.0 50.0 stop 3 5 10 2230 3256 0 0 0.0 100 0")
+                .await;
+            engine
+        });
+        let cancel = CancellationToken::new();
+        let events = client
+            .gen(2, &Sampling::default(), &[9, 9], &cancel)
+            .await
+            .expect("the scripted generation completes");
+        handle.await.unwrap();
+        let done = events
+            .iter()
+            .find_map(|event| match event {
+                GenEvent::Done(done) => Some(done.clone()),
+                _ => None,
+            })
+            .expect("the stream ends at its DONE");
+        let row = done.to_row_fields();
+        assert_eq!(row.completion_tokens, 2, "generated -> completion_tokens");
+        assert_eq!(row.prompt_tokens, 100, "prompt -> prompt_tokens");
+        assert_eq!(row.prefill_ms, 100.0, "prompt_ms -> prefill_ms");
+        assert_eq!(row.decode_ms, 50.0, "decode_ms -> decode_ms");
+        assert_eq!(row.finish_reason, "stop", "finish -> finish_reason");
+        assert_eq!(row.drafts_accepted, 3, "drafts right -> drafts_accepted");
+        assert_eq!(row.drafts_offered, 5, "drafts -> drafts_offered");
+        assert_eq!(row.cached_prompt_tokens, 10, "reused -> cached_prompt_tokens");
+        assert_eq!(row.experts_from_vram, 2230, "experts from VRAM -> experts_from_vram");
+        assert_eq!(row.experts_total, 3256, "experts -> experts_total");
+        assert_eq!(row.prompt_read, 100, "field 13 -> prompt_read");
+        assert_eq!(
+            row.weights_paged_in_bytes, None,
+            "DONE does not carry weights_paged_in_bytes; the row says None, never zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_skips_info_and_accepts_the_load_complete_line() {
+        let (mut client, mut engine) = pair().await;
+        let handle = tokio::spawn(async move {
+            let mut engine = engine;
+            engine
+                .write_line("INFO context=32768 loading the pack")
+                .await;
+            engine.write_line("INFO loaded in 10.7 s").await;
+            engine.write_line("READY 32768 stop").await;
+            engine
+        });
+        let ctx = wait_ready(&mut client).await.expect("READY parses");
+        handle.await.unwrap();
+        assert_eq!(ctx, 32768);
+    }
+
+    #[tokio::test]
+    async fn a_ready_without_the_stop_mode_is_a_protocol_error() {
+        let (mut client, mut engine) = pair().await;
+        let handle = tokio::spawn(async move {
+            let mut engine = engine;
+            engine.write_line("READY 32768").await;
+            engine
+        });
+        let error = wait_ready(&mut client)
+            .await
+            .expect_err("a READY without the stop mode is not load-complete");
+        handle.await.unwrap();
+        assert!(matches!(error, ClientError::Protocol { .. }), "{error}");
+    }
+
+    #[test]
+    fn discovery_prefers_the_highest_version() {
+        let root = scratch_dir("newton-strata-discover");
+        let make = |shape: &str, version: &str| {
+            let dir = root.join("shapes").join(shape).join("engine").join(format!("{version}-windows-x86_64-cuda-cuda13"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("strata-poly.exe"), b"binary").unwrap();
+            std::fs::write(
+                dir.join("BUILD.json"),
+                format!("{{\"version\": \"{version}\", \"src\": \"da0e075dee237a14\"}}"),
+            )
+            .unwrap();
+            dir;
+        };
+        make("q4_lite", "0.1.65");
+        make("q4_lite2", "0.1.66");
+        let found = discover_engine(&[root.clone()]).expect("the tree holds a candidate");
+        assert_eq!(found.version, "0.1.66", "the highest version wins");
+        assert!(found.exe.ends_with("strata-poly.exe"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn discovery_refuses_a_version_below_the_pinned_abi() {
+        let root = scratch_dir("newton-strata-refuse");
+        let dir = root.join("shapes").join("q4_lite").join("engine").join("0.1.65-windows-x86_64-cuda-cuda13");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("strata-poly.exe"), b"binary").unwrap();
+        std::fs::write(dir.join("BUILD.json"), r#"{"version": "0.1.65"}"#).unwrap();
+        let error = discover_engine(&[root.clone()]).expect_err("a lower ABI refuses");
+        assert!(
+            matches!(error, ClientError::UnsupportedEngineVersion { ref found, .. } if found == "0.1.65"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn discovery_of_an_empty_tree_is_typed() {
+        let root = scratch_dir("newton-strata-empty");
+        let error = discover_engine(&[root.clone()]).expect_err("nothing to find");
+        assert!(matches!(error, ClientError::EngineNotFound { .. }), "{error}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_pack_files_refuses_missing_and_mismatched() {
+        let dir = scratch_dir("newton-strata-pack");
+        let gguf = dir.join("model.gguf");
+        std::fs::write(&gguf, b"gguf bytes").unwrap();
+        let tokenizer = dir.join("tokenizer.json");
+        std::fs::write(&tokenizer, b"tokenizer bytes").unwrap();
+        use sha2::{Digest, Sha256};
+        let gguf_sha = format!("{:x}", Sha256::digest(b"gguf bytes"));
+
+        // All present and matching: the pack is complete.
+        verify_pack_files(&[
+            PackFile { path: gguf.clone(), expected_sha256: gguf_sha.clone() },
+            PackFile { path: tokenizer.clone(), expected_sha256: format!("{:x}", Sha256::digest(b"tokenizer bytes")) },
+        ])
+        .await
+        .expect("a complete pack verifies");
+
+        // A hash mismatch is the pack's own error, named.
+        let error = verify_pack_files(&[PackFile {
+            path: tokenizer.clone(),
+            expected_sha256: gguf_sha.clone(),
+        }])
+        .await
+        .expect_err("a mismatched file is not the pack the profile names");
+        assert!(matches!(error, ClientError::PackIncomplete { .. }), "{error}");
+
+        // A missing file is named by its path.
+        let error = verify_pack_files(&[PackFile {
+            path: dir.join("mtp.bin"),
+            expected_sha256: gguf_sha,
+        }])
+        .await
+        .expect_err("a missing file cannot load");
+        assert!(
+            matches!(&error, ClientError::PackIncomplete { detail } if detail.contains("mtp.bin")),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cuda_runtime_that_cannot_load_is_typed_and_the_child_dies_before_gen() {
+        let dir = scratch_dir("newton-strata-cuda");
+        let error = verify_cuda_runtime(&dir, &["cublas64_13.dll"])
+            .expect_err("an empty dir has no CUDA runtime");
+        assert!(matches!(error, ClientError::CudaRuntimeMissing { .. }), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

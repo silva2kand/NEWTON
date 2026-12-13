@@ -120,18 +120,26 @@ impl From<BackendError> for ApiError {
             "port_in_use_foreign_process" | "orphan_server_detected" | "orphan_stop_failed" => {
                 StatusCode::CONFLICT
             }
+            // Visible backpressure: the engine serves one generation at a
+            // time, and the client is told when to come back.
+            "engine_busy" | "model_switch_in_progress" => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_GATEWAY,
         };
         let mut details = BTreeMap::new();
         if let Some(failure) = error.failure() {
             details.insert("error_kind".to_string(), json!(failure.as_str()));
         }
+        let retry_after = matches!(
+            error.code.as_str(),
+            "engine_busy" | "model_switch_in_progress"
+        )
+        .then_some(2u64);
         Self {
             status,
             code: error.code,
             message: error.message,
             details,
-            retry_after: None,
+            retry_after,
         }
     }
 }

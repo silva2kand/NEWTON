@@ -379,6 +379,30 @@ impl Bpe {
 
     /// Decode ids back to text. The inverse byte map returns raw bytes, so
     /// the round trip is exact for any input the vocabulary can represent.
+    /// One id's raw bytes in the byte alphabet. Public for the
+    /// adapter's streaming decode buffer.
+    pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>, BpeError> {
+        let Some(token) = self.vocab.get(id as usize) else {
+            return Err(BpeError::Unsupported {
+                reason: format!("id {id} is outside the vocabulary"),
+            });
+        };
+        let mut bytes = Vec::with_capacity(token.len());
+        for ch in token.chars() {
+            match self.char_to_byte.get(&ch) {
+                Some(&byte) => bytes.push(byte),
+                None => {
+                    return Err(BpeError::Unsupported {
+                        reason: format!(
+                            "vocabulary token {token:?} has a character outside the byte alphabet"
+                        ),
+                    })
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String, BpeError> {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
