@@ -2203,8 +2203,10 @@ mod tests {
     async fn models_body(state: &Arc<AppState>) -> Value {
         let body = openai_body(state, "/v1/models").await;
         // The OpenAI shape and nothing else: a strict client SDK reads
-        // {object, data} and must never meet a Newton-only key.
-        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        // {object, data} and must never meet a Newton-only key. Key order
+        // is insertion order; the pin is the SET, not the sequence.
+        let mut keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        keys.sort();
         assert_eq!(keys, ["data", "object"], "the response is object+data only: {body}");
         body
     }
