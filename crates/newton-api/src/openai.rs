@@ -208,38 +208,48 @@ async fn ensure_context_for_prompt(
             method = CountMethod::Exact;
         }
     }
-    if needed <= loaded.plan.context_tokens {
-        return Ok(method);
-    }
+    // The requirement is the prompt plus the reserved reply budget (hermes
+    // reserves the same way). Against the performance ceiling it decides
+    // refusals for a trusted count; against the loaded plan it decides a
+    // grow. An estimate is never trusted enough to refuse on, so the
+    // estimate path keeps judging on the prompt alone and lets the engine's
+    // own count arbitrate.
     let performance = newton_models::target_context(&loaded.record, Profile::Performance)
         .min(loaded.max_context_fit_tokens);
-    if needed > performance {
-        if method == CountMethod::Exact {
-            // The tokenizer counted, and the count still overshoots the
-            // largest context Newton plans for. Refuse with the arithmetic a
-            // client can act on: prompt minus limit is what to cut.
-            let cut = needed - performance;
-            let error = ApiError::new(
-                axum::http::StatusCode::BAD_REQUEST,
-                "context_overflow",
-                format!(
-                    "the prompt is {needed} tokens by the tokenizer's count, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt by at least {cut} tokens"
-                ),
-            )
-            .with_details([
-                ("prompt_tokens".to_string(), json!(needed)),
-                ("context_limit".to_string(), json!(performance)),
-                ("tokens_to_cut".to_string(), json!(cut)),
-                ("count_method".to_string(), json!("exact")),
-                ("stage".to_string(), json!("admission")),
-                ("error_kind".to_string(), json!("context_overflow")),
-            ]);
-            return Err(state.reject_chat_for_busy(
-                PlanErrorKind::ContextOverflow,
-                error,
-                CountMethod::Exact.as_str(),
-            ));
-        }
+    let required = needed.saturating_add(reply_budget);
+    if method == CountMethod::Exact && required > performance {
+        // The tokenizer counted, and even with the reply budget reserved the
+        // requirement overshoots the largest context Newton plans for.
+        // Refuse with the arithmetic a client can act on: cut prompt tokens
+        // or lower max_tokens, either one makes the requirement fit.
+        let cut = required - performance;
+        let error = ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            "context_overflow",
+            format!(
+                "the prompt is {needed} tokens by the tokenizer's count and the reply budget reserves {reply_budget} more, but the largest context Newton plans for this model is {performance} tokens; shorten the prompt by at least {cut} tokens or lower max_tokens"
+            ),
+        )
+        .with_details([
+            ("prompt_tokens".to_string(), json!(needed)),
+            ("context_limit".to_string(), json!(performance)),
+            ("tokens_to_cut".to_string(), json!(cut)),
+            ("count_method".to_string(), json!("exact")),
+            ("stage".to_string(), json!("admission")),
+            ("error_kind".to_string(), json!("context_overflow")),
+        ]);
+        return Err(state.reject_chat_for_busy(
+            PlanErrorKind::ContextOverflow,
+            error,
+            CountMethod::Exact.as_str(),
+        ));
+    }
+    if needed <= loaded.plan.context_tokens
+        && (method != CountMethod::Exact || required <= loaded.plan.context_tokens)
+    {
+        return Ok(method);
+    }
+    if needed > performance && method != CountMethod::Exact {
         tracing::warn!(
             needed,
             performance,
@@ -250,7 +260,6 @@ async fn ensure_context_for_prompt(
     // The grow is a load: the required context is the prompt plus the room
     // the answer needs, so the same fit gate that refuses an oversized first
     // load refuses an oversized tenth turn before the KV ever moves.
-    let required = needed.saturating_add(reply_budget);
     if state.active_generation_count() > 0 {
         // A 409 reads as fatal to an agent client; a 429 with `Retry-After`
         // is the one error every framework retries.
@@ -270,8 +279,6 @@ async fn ensure_context_for_prompt(
         profile = profile.as_str(),
         "reloading the model with a larger context"
     );
-    let performance = newton_models::target_context(&loaded.record, Profile::Performance)
-        .min(loaded.max_context_fit_tokens);
     state
         .load_model_for_prompt(
             loaded.record.clone(),
@@ -1947,11 +1954,66 @@ mod tests {
         assert_eq!(prompt_tokens, 40_000);
         assert_eq!(context_limit, 8_192);
         assert_eq!(
-            prompt_tokens - context_limit,
+            prompt_tokens + 8 - context_limit,
             tokens_to_cut,
-            "the client cuts by prompt minus limit, nothing else"
+            "the client cuts by requirement minus limit: prompt plus the reserved reply"
         );
         assert!(error["outcome_id"].is_u64(), "the body names its row");
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn boundary_prompt_one_over_reply_reservation_refuses_with_one_cut() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        // The ceiling is exactly 65,536: the GGUF declares it and the
+        // performance target caps there. A prompt of ceiling - max_tokens + 1
+        // fits the context alone, so only the requirement arithmetic can
+        // catch it: 61,441 + 4,096 = 65,537, one token over.
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Bq", 65_536))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        *scripted
+            .prompt_token_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(61_441);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record));
+
+        let request = json!({
+            "messages": [{ "role": "user", "content": "x".repeat(70_000) }],
+            "stream": false,
+            "max_tokens": 4_096,
+        });
+        let response = crate::app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let error = &value["error"];
+        // The per-model ceiling check fires, not the fit gate: the honest
+        // answer is "cut one token or lower max_tokens", not a confusing
+        // largest_fitting_context from the VRAM arithmetic.
+        assert_eq!(error["code"], "context_overflow");
+        assert_eq!(error["error_kind"], "context_overflow");
+        assert_eq!(error["stage"], "admission");
+        assert_eq!(error["count_method"], "exact");
+        assert_eq!(error["prompt_tokens"], 61_441);
+        assert_eq!(error["context_limit"], 65_536);
+        assert_eq!(error["tokens_to_cut"], 1);
+        assert!(error["message"].as_str().unwrap().contains("max_tokens"));
 
         cleanup(state, &db_path);
     }
