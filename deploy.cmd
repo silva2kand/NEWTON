@@ -69,7 +69,7 @@ REM chats once: that verifies the count gate (a short prompt must say
 REM estimated and never call /tokenize), the outcome row, and a clean engine
 REM after the run. A deploy must not silently do a minutes-long 35B load.
 echo [deploy] starting the API...
-start "newton-api" /min /d "%~dp0" cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe ^< NUL"
+start "newton-api" /min /d "%~dp0" cmd /c build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe ^< NUL ^> data\launcher.log 2^>^&1
 
 set /a tries=0
 :wait
@@ -106,13 +106,21 @@ if errorlevel 1 (
     echo [deploy] smoke failed: the short-prompt row must say count_method estimated.
     goto smoke_failed
 )
-curl -s --max-time 5 http://127.0.0.1:8422/v1/newton/engine >"%TEMP%\deploy-engine.json"
-%FIND% /C:"active_runs":0 "%TEMP%\deploy-engine.json" >nul
-if errorlevel 1 (
-    echo [deploy] smoke failed: a run is still active after the chat.
-    type "%TEMP%\deploy-engine.json"
-    goto smoke_failed
+REM The outcome row closes a beat after the HTTP answer: poll, never race.
+set /a etries=0
+:engine_clean
+set /a etries+=1
+powershell -NoProfile -Command "$e = Invoke-RestMethod 'http://127.0.0.1:8422/v1/newton/engine'; if ($e.active_runs -eq 0) { exit 0 } else { exit 1 }"
+if not errorlevel 1 goto engine_clean_ok
+if %etries% lss 10 (
+    %WAIT1% >nul
+    goto engine_clean
 )
+echo [deploy] smoke failed: a run is still active after the chat.
+curl -s --max-time 5 http://127.0.0.1:8422/v1/newton/engine
+echo.
+goto smoke_failed
+:engine_clean_ok
 
 echo [deploy] smoke passed: engine up, model loads and chats, row says estimated, engine clean.
 echo [deploy] DEPLOYED git=%SHA% newtond.exe=%ND_HASH% Newton.exe=%APP_HASH% - %SUBJECT%
