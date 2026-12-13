@@ -69,7 +69,7 @@ REM chats once: that verifies the count gate (a short prompt must say
 REM estimated and never call /tokenize), the outcome row, and a clean engine
 REM after the run. A deploy must not silently do a minutes-long 35B load.
 echo [deploy] starting the API...
-start "newton-api" /min /d "%~dp0" cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe"
+start "newton-api" /min /d "%~dp0" cmd /c "build.cmd run --release -p newton-cli -- --llama-server tools\llama.cpp\b12977\llama-server.exe ^< NUL"
 
 set /a tries=0
 :wait
@@ -90,14 +90,8 @@ if errorlevel 1 (
     goto smoke_failed
 )
 
-echo [deploy] smoke: loading qwen2.5-3b-instruct and chatting once...
-curl -s --max-time 240 -X POST http://127.0.0.1:8422/v1/newton/load -H "Content-Type: application/json" -d "{\"model_id\":4,\"profile\":\"performance\"}" >"%TEMP%\deploy-load.json"
-%FIND% /C:"error" "%TEMP%\deploy-load.json" >nul
-if not errorlevel 1 (
-    echo [deploy] smoke failed: the smallest model did not load.
-    type "%TEMP%\deploy-load.json"
-    goto smoke_failed
-)
+echo [deploy] smoke: loading qwen2.5-3b-instruct by name and chatting once...
+REM The chat names the model, so the load cannot rot with a hardcoded id.
 curl -s --max-time 90 -X POST http://127.0.0.1:8422/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"qwen2.5-3b-instruct\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":4,\"stream\":false}" >"%TEMP%\deploy-chat.json"
 %FIND% /C:"finish_reason" "%TEMP%\deploy-chat.json" >nul
 if errorlevel 1 (
