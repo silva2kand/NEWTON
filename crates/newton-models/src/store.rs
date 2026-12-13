@@ -416,6 +416,10 @@ pub struct PlanOutcomeFinish {
     pub finish_reason: Option<String>,
     pub ttft_ms: Option<u64>,
     pub tok_per_s: Option<f64>,
+    /// Prompt tokens processed per second of time-to-first-token.
+    /// Computed from the best prompt count known at admission when the
+    /// backend's usage is missing, so a cancelled row still carries it.
+    pub prefill_tok_per_s: Option<f64>,
     pub peak_vram: Option<u64>,
     pub peak_ram: Option<u64>,
     pub peak_measurement_source: PeakMeasurementSource,
@@ -569,6 +573,10 @@ pub struct PlanOutcomeRecord {
     pub stage: String,
     pub ttft_ms: Option<u64>,
     pub tok_per_s: Option<f64>,
+    /// Prompt tokens processed per second of time-to-first-token.
+    /// Computed from the best prompt count known at admission when the
+    /// backend's usage is missing, so a cancelled row still carries it.
+    pub prefill_tok_per_s: Option<f64>,
     pub peak_vram: Option<u64>,
     pub peak_ram: Option<u64>,
     pub peak_vram_mb: Option<u64>,
@@ -1503,7 +1511,8 @@ impl ModelStore {
             &connection,
             "UPDATE plan_outcomes SET outcome = ?1, status = ?2, stage = ?3,
                  error_kind = ?4, cancel_reason = ?5, finish_reason = ?6,
-                 ttft_ms = ?7, tok_per_s = ?8, peak_vram = ?9, peak_ram = ?10,
+                 ttft_ms = ?7, tok_per_s = ?8, prefill_tok_per_s = ?20,
+                 peak_vram = ?9, peak_ram = ?10,
                  peak_vram_mb = ?11, peak_ram_mb = ?12,
                  peak_measurement_source = ?13, prompt_tokens = ?14,
                  prompt_tokens_cached = ?18, completion_tokens = ?15, actual_sha256 = ?16,
@@ -1529,7 +1538,8 @@ impl ModelStore {
                 finish.actual_sha256,
                 finish.finished_at,
                 finish.prompt_tokens_cached,
-                outcome_id
+                outcome_id,
+                finish.prefill_tok_per_s
             ],
             outcome_id,
         )
@@ -1744,7 +1754,7 @@ impl ModelStore {
                  admission_free_ram_bytes, admission_free_vram_bytes,
                  load_free_ram_bytes, load_free_vram_bytes,
                  prompt_tokens_cached, count_method, spec_source,
-                 spec_lossless
+                 spec_lossless, prefill_tok_per_s
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -1803,6 +1813,7 @@ impl ModelStore {
                 spec_lossless: row
                     .get::<_, Option<i64>>(37)?
                     .map(|value| value != 0),
+                prefill_tok_per_s: row.get(38)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2244,6 +2255,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "plan_outcomes", "count_method", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "spec_source", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "spec_lossless", "INTEGER")?;
+    ensure_column(connection, "plan_outcomes", "prefill_tok_per_s", "REAL")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())
 }
@@ -2849,6 +2861,7 @@ mod tests {
             finish_reason: Some("cancel".into()),
             ttft_ms: None,
             tok_per_s: None,
+            prefill_tok_per_s: None,
             peak_vram: None,
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
@@ -3268,6 +3281,7 @@ mod tests {
             finish_reason: None,
             ttft_ms: None,
             tok_per_s: None,
+            prefill_tok_per_s: None,
             peak_vram: None,
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,
@@ -3377,6 +3391,7 @@ mod tests {
             finish_reason: None,
             ttft_ms: None,
             tok_per_s: None,
+            prefill_tok_per_s: None,
             peak_vram: None,
             peak_ram: None,
             peak_measurement_source: PeakMeasurementSource::None,

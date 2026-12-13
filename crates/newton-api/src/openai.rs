@@ -380,6 +380,9 @@ struct RunGuard {
     /// How the prompt was counted for the context decision. `0` unset,
     /// `1` exact, `2` estimated.
     count_method: std::sync::atomic::AtomicU8,
+    /// Best prompt size known before generation: the tokenizer's exact
+    /// count when one was taken, else the estimate. `0` is unset.
+    prompt_count: std::sync::atomic::AtomicU32,
     /// Whether the loaded backend declared the prompt-cache capability. A
     /// count from a backend that did not declare it is not telemetry.
     prompt_cache_declared: bool,
@@ -420,6 +423,7 @@ impl RunGuard {
             finished: AtomicBool::new(false),
             prompt_tokens_cached: std::sync::atomic::AtomicI32::new(-1),
             count_method: std::sync::atomic::AtomicU8::new(0),
+            prompt_count: std::sync::atomic::AtomicU32::new(0),
             prompt_cache_declared: loaded.backend.capabilities().reports_prompt_cache,
             started,
         };
@@ -453,6 +457,13 @@ impl RunGuard {
             CountMethod::Estimated => 2,
         };
         self.count_method.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The best prompt size known before generation. A cancelled row
+    /// carries no backend usage, so this is what keeps a prefill rate
+    /// computable on the rows that need it most.
+    fn set_prompt_count(&self, count: u32) {
+        self.prompt_count.store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The backend reported how much of the prompt came from its slot cache.
@@ -503,6 +514,24 @@ impl RunGuard {
             f64::from(completion_tokens) / (generation_ms as f64 / 1000.0),
         );
 
+        // The prefill rate from the best prompt count known: the
+        // backend's usage when the run finished, else the count the
+        // admission decision took. A cancelled run reports no usage, so
+        // the admission count is what keeps the rate on its row.
+        let prompt_for_prefill = match prompt_tokens {
+            Some(tokens) => Some(tokens),
+            None => match self.prompt_count.load(Ordering::SeqCst) {
+                0 => None,
+                value => Some(value),
+            },
+        };
+        let prefill_tok_per_s = ttft_ms.zip(prompt_for_prefill).and_then(
+            |(ttft, tokens)| {
+                (ttft > 0)
+                    .then(|| f64::from(tokens) / (ttft as f64 / 1000.0))
+            },
+        );
+
         let delta = self.loaded.backend.take_resource_delta();
         if let Some(delta) = &delta {
             self.state.keep_resource_delta(delta);
@@ -518,6 +547,7 @@ impl RunGuard {
             finish_reason: Some(commit.row.finish_reason.to_string()),
             ttft_ms,
             tok_per_s,
+            prefill_tok_per_s,
             peak_vram,
             peak_ram,
             peak_measurement_source: peak_source,
@@ -817,6 +847,7 @@ pub async fn chat_completions(
     let cancel = CancellationToken::new();
     let run = RunGuard::start(&state, &loaded, run_profile_id, cancel.clone())?;
     run.set_count_method(count_used);
+    run.set_prompt_count(needed);
     drop(engine);
     let stream = match loaded
         .backend
@@ -2315,6 +2346,39 @@ mod tests {
         assert_eq!(outcome.peak_vram, None);
         assert_eq!(outcome.peak_measurement_source, "none");
         assert!(outcome.finished_at.is_some());
+
+        drop(state);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_row_still_carries_the_prefill_rate() {
+        let (state, db_path, record) = test_state();
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let loaded = loaded(backend, record);
+        let cancel = CancellationToken::new();
+        let guard = RunGuard::start(&state, &loaded, None, cancel).unwrap();
+        guard.set_count_method(CountMethod::Exact);
+        guard.set_prompt_count(33_347);
+        guard.mark_first_token();
+        drop(guard);
+
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        assert_eq!(outcomes.len(), 1, "the cancelled run must not vanish");
+        let outcome = &outcomes[0];
+        assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.prompt_tokens, None, "cancelled rows carry no usage");
+        let rate = outcome
+            .prefill_tok_per_s
+            .expect("the admission count keeps the rate on the row");
+        let ttft = outcome.ttft_ms.expect("first token was marked") as f64 / 1000.0;
+        let expected = 33_347.0 / ttft;
+        assert!(
+            ((rate - expected) / expected).abs() < 0.001,
+            "the rate must be the admission count over the measured ttft: {rate} vs {expected}"
+        );
 
         drop(state);
         let _ = std::fs::remove_file(&db_path);
