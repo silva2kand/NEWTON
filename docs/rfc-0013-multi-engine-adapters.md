@@ -1418,28 +1418,45 @@ layout (STRA magic), not what this engine serves.
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
   high-offload decode number needs strata-q4-lite stopped, which is the
   operator's call while DSH lives on it.
-- **Phase 1.5's environment is chosen and measured: RAMMap Empty
-  Standby.** The earlier WSL2 plan was wrong on the evidence: the only
-  strata-poly build is the Windows binary (no Linux build exists
-  anywhere under `D:\AI\polystrata`), so a WSL2 memory limit cannot
-  reach the Windows process's page cache -- running the measurement
-  inside WSL2 would be another warm/warm pair. The purge is
-  `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
+- **The cold-vs-warm TTFT measurement landed, under its honest name:
+  Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
+  evidence: the only strata-poly build is the Windows binary (no Linux
+  build exists anywhere under `D:\AI\polystrata`), so a WSL2 memory
+  limit cannot reach the Windows process's page cache -- running the
+  measurement inside WSL2 would be another warm/warm pair. The purge
+  is `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
   verified runnable from a non-elevated shell (exit 0, no admin
-  prompt). `cold_verified` per cold run requires all three conditions:
-  the purge exits 0; free physical RAM after the purge is at least
-  `total_artifact_bytes` (24,474,366,240); the model shard mtimes are
-  unchanged. The measured record (docs/ops/phase15-ttft-2026-12-14.json,
-  tools/phase15_ttft.py, six alternating runs cold/warm against the real
-  pack, 2048-token prompt, MAX_NEW 64): TTFT cold 6780/6409/5974 ms,
-  warm 5591/6029/6299 ms, cold median 6409 ms, warm median 6029 ms,
-  ratio 1.063 -- `median(cold) <= 2 x median(warm)` passes with
-  `cold_verified: true` on all three cold runs (free RAM 44.7-45.5 GiB
-  after each purge). Caveat kept in the record: the card was held
-  (vram_free_at_load 0 MiB, residency 0.69-0.78), so the runs measure
-  this machine's held-card regime; the fair high-offload decode number
-  still waits on strata-q4-lite stopping in a DSH-idle window, with
-  0/40 at 1.34 tok/s standing as the honest lower bound.
+  prompt). `cold_verified` per cold run required all three conditions
+  and passed on all three cold runs: the purge exits 0; free physical
+  RAM after the purge (44.7-45.5 GiB) is at least `total_artifact_bytes`
+  (24,474,366,240); the model shard mtimes are unchanged. Six
+  alternating runs against the real pack, 2048-token prompt, MAX_NEW 64
+  (docs/ops/phase15-ttft-2026-12-14.json, tools/phase15_ttft.py): TTFT
+  cold 6780/6409/5974 ms (mean 6388, SD 405), warm 5591/6029/6299 ms
+  (mean 5973, SD 354), delta of means 415 ms against a combined SD of
+  ~540. The honest statement is that cold and warm TTFT are
+  indistinguishable within run-to-run noise at this configuration; the
+  1.063 point estimate is not a ratio claim. What the regime actually
+  is: with 45 GiB free after every purge, the OS cache holds the model
+  with room to spare, so this measures cold first-read vs warm
+  cached-read on a cache-capable machine -- the same regime as the
+  127 GiB run, with a purge that makes the first read real. And the
+  engine ran 0/40 GPU layers on an empty resident tier: a criterion
+  about the resident tier cannot be closed by an engine with no
+  resident tier. That is why this is Phase 1.4. The finding it does
+  establish: on a CPU-only engine on a cache-capable machine, a
+  purge-verified cold read adds ~0.4 s to a ~6 s TTFT and IO is not
+  the bottleneck at this configuration -- the explicit tier is
+  redundant when the cache can hold the model. The per-run
+  `load_seconds` in the record carries the IO signal separately:
+  cold 54.6/28.0/26.4 s vs warm 10.8/10.8/10.1 s (TTFT is measured
+  from GEN send, so startup and load are outside it). Phase 1.5 stays
+  open as a criterion on environment, not failed: *cold TTFT <= 2x
+  warm on a machine where total free RAM < artifact size AND the
+  engine has a non-empty resident tier* -- neither condition is
+  achievable on this hardware today. The fair high-offload decode
+  number still waits on strata-q4-lite stopping in a DSH-idle window,
+  with 0/40 at 1.34 tok/s standing as the honest lower bound.
 
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
@@ -1533,25 +1550,42 @@ layout (STRA magic), not what this engine serves.
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
   high-offload decode number needs strata-q4-lite stopped, which is the
   operator's call while DSH lives on it.
-- **Phase 1.5's environment is chosen and measured: RAMMap Empty
-  Standby.** The earlier WSL2 plan was wrong on the evidence: the only
-  strata-poly build is the Windows binary (no Linux build exists
-  anywhere under `D:\AI\polystrata`), so a WSL2 memory limit cannot
-  reach the Windows process's page cache -- running the measurement
-  inside WSL2 would be another warm/warm pair. The purge is
-  `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
+- **The cold-vs-warm TTFT measurement landed, under its honest name:
+  Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
+  evidence: the only strata-poly build is the Windows binary (no Linux
+  build exists anywhere under `D:\AI\polystrata`), so a WSL2 memory
+  limit cannot reach the Windows process's page cache -- running the
+  measurement inside WSL2 would be another warm/warm pair. The purge
+  is `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
   verified runnable from a non-elevated shell (exit 0, no admin
-  prompt). `cold_verified` per cold run requires all three conditions:
-  the purge exits 0; free physical RAM after the purge is at least
-  `total_artifact_bytes` (24,474,366,240); the model shard mtimes are
-  unchanged. The measured record (docs/ops/phase15-ttft-2026-12-14.json,
-  tools/phase15_ttft.py, six alternating runs cold/warm against the real
-  pack, 2048-token prompt, MAX_NEW 64): TTFT cold 6780/6409/5974 ms,
-  warm 5591/6029/6299 ms, cold median 6409 ms, warm median 6029 ms,
-  ratio 1.063 -- `median(cold) <= 2 x median(warm)` passes with
-  `cold_verified: true` on all three cold runs (free RAM 44.7-45.5 GiB
-  after each purge). Caveat kept in the record: the card was held
-  (vram_free_at_load 0 MiB, residency 0.69-0.78), so the runs measure
-  this machine's held-card regime; the fair high-offload decode number
-  still waits on strata-q4-lite stopping in a DSH-idle window, with
-  0/40 at 1.34 tok/s standing as the honest lower bound.
+  prompt). `cold_verified` per cold run required all three conditions
+  and passed on all three cold runs: the purge exits 0; free physical
+  RAM after the purge (44.7-45.5 GiB) is at least `total_artifact_bytes`
+  (24,474,366,240); the model shard mtimes are unchanged. Six
+  alternating runs against the real pack, 2048-token prompt, MAX_NEW 64
+  (docs/ops/phase15-ttft-2026-12-14.json, tools/phase15_ttft.py): TTFT
+  cold 6780/6409/5974 ms (mean 6388, SD 405), warm 5591/6029/6299 ms
+  (mean 5973, SD 354), delta of means 415 ms against a combined SD of
+  ~540. The honest statement is that cold and warm TTFT are
+  indistinguishable within run-to-run noise at this configuration; the
+  1.063 point estimate is not a ratio claim. What the regime actually
+  is: with 45 GiB free after every purge, the OS cache holds the model
+  with room to spare, so this measures cold first-read vs warm
+  cached-read on a cache-capable machine -- the same regime as the
+  127 GiB run, with a purge that makes the first read real. And the
+  engine ran 0/40 GPU layers on an empty resident tier: a criterion
+  about the resident tier cannot be closed by an engine with no
+  resident tier. That is why this is Phase 1.4. The finding it does
+  establish: on a CPU-only engine on a cache-capable machine, a
+  purge-verified cold read adds ~0.4 s to a ~6 s TTFT and IO is not
+  the bottleneck at this configuration -- the explicit tier is
+  redundant when the cache can hold the model. The per-run
+  `load_seconds` in the record carries the IO signal separately:
+  cold 54.6/28.0/26.4 s vs warm 10.8/10.8/10.1 s (TTFT is measured
+  from GEN send, so startup and load are outside it). Phase 1.5 stays
+  open as a criterion on environment, not failed: *cold TTFT <= 2x
+  warm on a machine where total free RAM < artifact size AND the
+  engine has a non-empty resident tier* -- neither condition is
+  achievable on this hardware today. The fair high-offload decode
+  number still waits on strata-q4-lite stopping in a DSH-idle window,
+  with 0/40 at 1.34 tok/s standing as the honest lower bound.

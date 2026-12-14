@@ -218,5 +218,28 @@
   },
   "cold_verified_all": true,
   "cold_warm_median_ratio": 1.063,
-  "criterion": "median(cold) 6409 ms <= 2 x median(warm) 6029 ms = 12058 ms: PASS"
+  "criterion": "superseded by the Phase 1.4 rename: this record closes no criterion. Phase 1.5 stays open on environment -- cold TTFT <= 2x warm on a machine where total free RAM < artifact size AND the engine has a non-empty resident tier. The driver's original in-record criterion line (median ratio PASS) is kept below as raw driver output, not as a criterion close.",
+  "phase": "1.4",
+  "regime": "CPU-only engine on a cache-capable machine: free RAM after every purge (44.7-45.5 GiB) exceeds total_artifact_bytes (24.47 GB), so the OS cache holds the model and the purge produces a real cold first read only. The resident tier was empty (0/40 GPU layers, vram_free_at_load 0 MiB). Renamed from the Phase 1.5 label: a criterion about the resident tier cannot be closed by an engine with no resident tier.",
+  "noise_statistics": {
+    "cold_ms": [
+      6780,
+      6409,
+      5974
+    ],
+    "warm_ms": [
+      5591,
+      6029,
+      6299
+    ],
+    "cold_mean_ms": 6388,
+    "cold_sd_ms": 403,
+    "warm_mean_ms": 5973,
+    "warm_sd_ms": 357,
+    "delta_of_means_ms": 415,
+    "combined_sd_ms": 539,
+    "honest_statement": "cold and warm TTFT are indistinguishable within run-to-run noise at this configuration; the 1.063 point estimate is not a ratio claim. IO is not the bottleneck at this configuration."
+  },
+  "io_signal_note": "TTFT is measured from GEN send, so engine startup and model load are outside it. The cold-read cost shows in load_seconds instead: cold 54.56/27.99/26.38 s vs warm 10.78/10.78/10.11 s.",
+  "driver_criterion_output_kept": "median(cold) 6409 ms <= 2 x median(warm) 6029 ms = 12058 ms: PASS (driver output; superseded by the regime mismatch above)"
 }
