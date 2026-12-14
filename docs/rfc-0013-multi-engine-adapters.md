@@ -1838,22 +1838,56 @@ that dies on the draft flags as `dflash2_not_supported_on_build`. The row's
 `spec_lossless_verified` is written only when a plan carries a verification, so
 it renders as null until one exists.
 
-**No DFlash2-carrying build is installed.** The only llama-server on this
-machine is `C:\Users\Silva\WorkSpace\spark-x25\bin-b10872`, whose `--version`
-reads `0.4.0-dev (build 10872, commit b31b71f3a)` and whose `--spec-type`
-accepts `none, draft-simple, draft-eagle3, draft-mtp, draft-dflash,
-draft-dspark, ngram-*`. Asked for `draft-dflash2` it answers verbatim:
+**Two artifacts are missing, not one.**
 
-```
-error while handling argument "--spec-type": unknown speculative type: draft-dflash2
-```
+- **The build.** The only llama-server on this machine is
+  `C:\Users\Silva\WorkSpace\spark-x25\bin-b10872`, whose `--version` reads
+  `0.4.0-dev (build 10872, commit b31b71f3a)` and whose `--spec-type` accepts
+  `none, draft-simple, draft-eagle3, draft-mtp, draft-dflash, draft-dspark,
+  ngram-*`. Asked for `draft-dflash2` it answers verbatim:
 
-That is the build one PR behind the one Phase 2 needs: it carries
-`draft-dflash`, not `draft-dflash2`. So `lossless_verified` stays `None`, and
-the three-run greedy determinism check -- draft off, draft on, three runs each
-at temperature 0, identical token streams or the claim fails -- is blocked on a
-build that carries the value. The check was not run here and no losslessness is
-claimed.
+  ```
+  error while handling argument "--spec-type": unknown speculative type: draft-dflash2
+  ```
+
+  That is the build one PR behind: it carries `draft-dflash`, not
+  `draft-dflash2`.
+
+- **The drafter.** A filesystem search for `*DFlash2*.gguf` under `D:\AI` and
+  the user profile finds none; the Qwen4 model directory holds only the
+  strata-format `Compact`, `Balanced`, `MTP`, `Loop` and `PLE` files. So
+  `--model-draft` has no path even if a build arrived, and its SHA-256 cannot
+  be recorded because the artifact does not exist here.
+
+**The check is written, not deferred.** `crates/newton-backends/tests/dflash2_lossless.rs`
+holds `dflash2_lossless_check_three_greedy_runs`, `#[ignore]`d, with a trigger
+that names the missing artifact in its skip message rather than saying
+"ignored"; `the_check_reports_the_missing_artifact_rather_than_saying_ignored`
+tests that message. The check is: three greedy runs `--spec-type none`, three
+with `--spec-type draft-dflash2 --model-draft <drafter>`, at `--temp 0
+--top-k 1`; each triplet internally identical, then the two streams equal. The
+day a build lands it runs by un-ignoring.
+
+**The determinism baseline is measured, and it is engine-specific.** A separate
+`#[ignore]`d test, `llama_cpp_temp_zero_baseline_is_three_identical_runs`, needs
+only a GGUF and was run here against build 10872 with
+`qwen3.5-4b-abliterated.Q4_K_M.gguf` on CPU: **three identical streams**. So
+llama.cpp's standard sampling path is deterministic at temp 0 on this build, and
+the DFlash2 comparison has the baseline it needs. The `strata-poly 0.1.66`
+finding (`deterministic_at_temp_zero: false`, three different streams) does
+**not** transfer here: that was a different engine's MTP drafter, and nothing in
+this record should be read as predicting llama.cpp's behaviour from it.
+
+**Running the harness found two of its own bugs, both the kind this document
+exists to catch.** First, the test "passed" on three **empty** completions --
+an empty string comparing equal to an empty string is a false pass, so the
+harness now refuses an empty completion and checks llama.cpp's own
+`{"status":"ok"}` rather than an open socket. Second, the hand-rolled HTTP
+reader waited for EOF while llama.cpp answers with `Keep-Alive`, so it hung
+until its timeout and never saw a body; the harness now uses reqwest, the
+client the crate already depends on. A third near-miss: the first readiness
+check would have accepted a *stranger* service answering
+`{"ok":true,"service":"watcher-tutor"}` on a colliding port.
 
 **The refusal had a hole, found by asking this build.** The classifier only
 recognised an unknown FLAG (`unknown option`, `invalid argument`,
@@ -1862,11 +1896,15 @@ the ARGUMENT instead -- the message above matches none of those phrases, so the
 load would have surfaced a raw startup error rather than a typed refusal. The
 classifier now also matches `unknown speculative type`, and
 `a_build_that_rejects_the_spec_type_value_is_still_a_missing_pr` pins it using
-that verbatim stderr, alongside the older unknown-flag shape and a negative
-that a model-load failure stays unclassified.
+that verbatim stderr. The general lesson: an error classifier over engine
+stderr is a moving target, not a fixed table, and each new engine text is a
+new case until it is tested.
 
-**What installs next.** A llama-server build whose `--spec-type` lists
-`draft-dflash2` (the DFlash2 PR), pointed at by `--llama-server` with
-`--llama-speculative-dflash2` and, once its number is known,
-`--llama-min-dflash2-build`. Then the determinism check runs and
-`spec_lossless_verified` becomes a measurement instead of a null.
+**Compiling the build from source is not available here.** The three options
+were: compile llama.cpp with the DFlash2 PR, wait for a vendor build, or accept
+the measurement as blocked. The toolchain decides it -- `cmake`, `cl`, `nvcc`
+are all absent from `PATH` on this machine (only `git` is), so a CUDA build
+would first need MSVC and the CUDA toolkit installed. That is an environment
+change, not a measurement, so this round accepts the third option: **Phase 2
+wired and honest, `lossless_verified: None`, the check in place for the day a
+build with `draft-dflash2` and its drafter exist.**
