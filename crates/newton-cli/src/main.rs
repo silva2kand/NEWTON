@@ -49,6 +49,16 @@ struct Args {
     /// client binary's own dir carries no CUDA DLLs; the pack engine's
     /// component dir does. Empty means the engine's own dir.
     strata_dll_dir: Option<PathBuf>,
+    /// Opt-in peer-engine yield. Each of these names a peer Newton may ask to
+    /// release its model before it admits a VRAM claim; none is on by default.
+    /// Ollama and LM Studio unload and keep serving. llama-server and
+    /// FreeToken have no unload API, so they are only ever stopped when
+    /// --yield-allow-process-stop is also given.
+    yield_ollama: Option<String>,
+    yield_lmstudio: Option<String>,
+    yield_llama_server: Option<String>,
+    yield_freetoken: Option<String>,
+    yield_allow_process_stop: bool,
 }
 
 impl Default for Args {
@@ -77,6 +87,11 @@ impl Default for Args {
             strata_engine_root: None,
             strata_pack_root: None,
             strata_dll_dir: None,
+            yield_ollama: None,
+            yield_lmstudio: None,
+            yield_llama_server: None,
+            yield_freetoken: None,
+            yield_allow_process_stop: false,
         }
     }
 }
@@ -202,12 +217,13 @@ async fn main() -> Result<()> {
         );
     }
 
-    let state = Arc::new(AppState::new(
-        hardware,
-        backends,
-        store,
-        args.api_token.clone(),
-    ));
+    let state = Arc::new({
+        let state = AppState::new(hardware, backends, store, args.api_token.clone());
+        match peer_yielder(&args, state.hardware_probe.clone()) {
+            Some(yielder) => state.with_peer_yielder(Arc::new(yielder)),
+            None => state,
+        }
+    });
 
     if let Some(path) = &args.model {
         let record = state
@@ -268,6 +284,60 @@ fn backend_ledger_path(db: &PathBuf) -> PathBuf {
         .join("backend-owner.json")
 }
 
+/// The peers the operator opted into, or None when no flag was given. The
+/// port comes from the URL so the process-stop path can require both name and
+/// port before it touches anything.
+fn peer_yielder(
+    args: &Args,
+    probe: newton_api::state::HardwareProbe,
+) -> Option<newton_api::peer_yield::PeerEngineYielder> {
+    use newton_api::peer_yield::{PeerEngineYielder, PeerKind, PeerSettings};
+
+    fn settings(
+        kind: PeerKind,
+        url: &Option<String>,
+        default_port: u16,
+        allow_stop: bool,
+    ) -> Option<PeerSettings> {
+        let url = url.as_ref()?;
+        let port = url
+            .rsplit(':')
+            .next()
+            .and_then(|tail| tail.split('/').next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(default_port);
+        let mut settings = PeerSettings::unload_only(kind, url, port);
+        if allow_stop && !kind.has_graceful_unload() {
+            settings = settings.with_process_stop();
+        }
+        Some(settings)
+    }
+
+    let peers: Vec<PeerSettings> = [
+        settings(PeerKind::Ollama, &args.yield_ollama, 11434, args.yield_allow_process_stop),
+        settings(PeerKind::LmStudio, &args.yield_lmstudio, 1234, args.yield_allow_process_stop),
+        settings(
+            PeerKind::LlamaServer,
+            &args.yield_llama_server,
+            8423,
+            args.yield_allow_process_stop,
+        ),
+        settings(PeerKind::FreeToken, &args.yield_freetoken, 8424, args.yield_allow_process_stop),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if peers.is_empty() {
+        return None;
+    }
+    tracing::info!(
+        peers = ?peers.iter().map(|peer| peer.kind.as_str()).collect::<Vec<_>>(),
+        process_stop = args.yield_allow_process_stop,
+        "peer-engine yield enabled"
+    );
+    Some(PeerEngineYielder::new(peers, probe))
+}
+
 fn parse_args() -> Result<Args> {
     let mut args = Args::default();
     let mut iterator = std::env::args().skip(1);
@@ -282,6 +352,29 @@ fn parse_args() -> Result<Args> {
                 } else {
                     eprintln!("warning: --api-token is no longer supported; set NEWTON_API_TOKEN instead");
                 }
+            }
+            "--yield-ollama" => {
+                args.yield_ollama = Some(
+                    iterator.next().context("--yield-ollama needs a base URL")?,
+                );
+            }
+            "--yield-lmstudio" => {
+                args.yield_lmstudio = Some(
+                    iterator.next().context("--yield-lmstudio needs a base URL")?,
+                );
+            }
+            "--yield-llama-server" => {
+                args.yield_llama_server = Some(
+                    iterator.next().context("--yield-llama-server needs a base URL")?,
+                );
+            }
+            "--yield-freetoken" => {
+                args.yield_freetoken = Some(
+                    iterator.next().context("--yield-freetoken needs a base URL")?,
+                );
+            }
+            "--yield-allow-process-stop" => {
+                args.yield_allow_process_stop = true;
             }
             "--strata-engine-root" => {
                 args.strata_engine_root = Some(

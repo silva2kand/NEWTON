@@ -488,6 +488,10 @@ pub struct AppState {
     /// Optional API token. When set, every request must carry it in the
     /// `Authorization: Bearer <token>` or `X-API-Key` header. None means open.
     pub api_token: Option<String>,
+    /// Opt-in graceful yield of peer engines. None means the feature is off,
+    /// which is the default: asking another application's engine to release
+    /// is a user decision, not a hidden one.
+    pub peer_yielder: Option<Arc<crate::peer_yield::PeerEngineYielder>>,
 }
 
 impl AppState {
@@ -547,6 +551,7 @@ impl AppState {
             engine_off_timeout: std::sync::Mutex::new(Duration::from_secs(5)),
             startup_cancel: std::sync::Mutex::new(None),
             engine_transition: Mutex::new(()),
+            peer_yielder: None,
         }
     }
 
@@ -2465,6 +2470,16 @@ impl AppState {
     /// artifact, swap the model, ask the scheduler for a plan, admit its claim,
     /// and load. A failed swap attempts restore by artifact hash; if
     /// verification fails, it records `restore_failed` and loads nothing.
+    /// Opt into peer-engine yield. Without this call the load path never asks
+    /// another engine to release its VRAM.
+    pub fn with_peer_yielder(
+        mut self,
+        yielder: Arc<crate::peer_yield::PeerEngineYielder>,
+    ) -> Self {
+        self.peer_yielder = Some(yielder);
+        self
+    }
+
     pub async fn load_model(
         &self,
         record: ModelRecord,
@@ -3141,10 +3156,12 @@ impl AppState {
             kv_quant_allowed: true,
             required_context_tokens: placement.required_context_tokens,
         };
-        let planning = snapshot.as_ref().unwrap_or(&self.snapshot);
+        // Owned, because a peer that releases VRAM replaces the plan's
+        // snapshot with the fresh reading before admission.
+        let mut planning_snapshot = snapshot.clone().unwrap_or_else(|| self.snapshot.clone());
         let mut plan = match self.scheduler.plan_replacing(
             &request,
-            planning,
+            &planning_snapshot,
             replacing.as_deref(),
         ) {
             Ok(plan) => plan,
@@ -3160,6 +3177,55 @@ impl AppState {
             }
         };
 
+        // Peer-engine yield runs here, between the plan and its admission:
+        // the claim is known, nothing has been loaded, and a peer that
+        // releases changes what "available" means before the fit check rules
+        // on it. Without a configured yielder this is a no-op.
+        let mut peer_yield_lines: Vec<String> = Vec::new();
+        if let Some(yielder) = self.peer_yielder.clone() {
+            let available_now = match replacing.as_deref() {
+                Some(id) => self.scheduler.available_excluding(&planning_snapshot, id),
+                None => self.scheduler.available(&planning_snapshot),
+            };
+            let shortfall = crate::peer_yield::shortfall_for(
+                plan.claim.vram_bytes,
+                available_now.vram_bytes,
+                yielder.headroom_bytes(),
+            );
+            if shortfall > 0 {
+                let report = yielder.yield_for(shortfall).await;
+                peer_yield_lines = report.row_warnings();
+                let freed = report.events.iter().any(|event| {
+                    event.outcome == crate::peer_yield::YieldOutcome::Yielded
+                });
+                if freed {
+                    // Re-probe and re-plan at the freed reading: the plan's
+                    // placement belongs to the card that is actually there.
+                    if let Some(fresh) = (self.hardware_probe)()
+                        .await
+                        .ok()
+                        .map(|info| HardwareSnapshot::from_hardware(&info))
+                    {
+                        match self.scheduler.plan_replacing(&request, &fresh, replacing.as_deref())
+                        {
+                            Ok(replanned) => {
+                                plan = replanned;
+                                planning_snapshot = fresh;
+                            }
+                            Err(error) => {
+                                let api_error = ApiError::from(error);
+                                attempt.reject(
+                                    scheduler_failure_kind(&api_error),
+                                    OutcomeStage::Admission,
+                                    None,
+                                );
+                                return Err(api_error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut warnings = Vec::new();
         if let (Some(requested), Some(resolution)) = (&requested_speculative, &draft_resolution) {
             if !backend.capabilities().speculative_decoding {
@@ -3193,8 +3259,8 @@ impl AppState {
                 streaming: None,
             };
             let available = match replacing.as_deref() {
-                Some(id) => self.scheduler.available_excluding(planning, id),
-                None => self.scheduler.available(planning),
+                Some(id) => self.scheduler.available_excluding(&planning_snapshot, id),
+                None => self.scheduler.available(&planning_snapshot),
             };
             match claim_for(&claim_input, &available) {
                 Ok(decision) => {
@@ -3213,6 +3279,7 @@ impl AppState {
         let mut row_warnings: Vec<String> = warnings
             .iter()
             .map(|warning| warning.as_str().to_string())
+            .chain(peer_yield_lines.iter().cloned())
             .chain(mtp_replaced_request.then(|| {
                 "the backend speculates inside the target (mtp); the draft request was not loaded"
                     .to_string()
@@ -3221,7 +3288,7 @@ impl AppState {
         attempt.set_warnings(row_warnings.clone());
         let reservation = match self
             .scheduler
-            .admit_replacing(plan.clone(), replacing.as_deref(), planning)
+            .admit_replacing(plan.clone(), replacing.as_deref(), &planning_snapshot)
         {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -3547,7 +3614,7 @@ impl AppState {
             handle: draft.clone(),
         });
         let loaded = LoadedModel {
-            max_context_fit_tokens: max_context_fit_tokens(&plan, planning),
+            max_context_fit_tokens: max_context_fit_tokens(&plan, &planning_snapshot),
             record,
             plan,
             backend_name: backend.name().to_string(),

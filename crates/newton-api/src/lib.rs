@@ -3,6 +3,7 @@
 pub mod desktop;
 pub mod error;
 pub mod openai;
+pub mod peer_yield;
 pub mod perception;
 pub mod routes;
 pub mod state;

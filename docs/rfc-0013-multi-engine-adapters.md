@@ -1675,3 +1675,72 @@ reading the result back. The rule that follows is the harness rule applied
 to prose -- a docs write is not done until the written file is diffed, and
 a patch script is not trusted until its output is read. The tool that
 writes the record is itself a source of false records.
+
+## 17. Peer-engine yield (2026-12-14)
+
+The measurement that asked for this: with another engine holding the card, a
+load's READY time ran ~1.7x and TTFT ~1.3x slower, and under WDDM the two
+engines evicted each other's pages rather than failing cleanly
+(docs/ops/paired-card-experiment-2026-12-14.json). Asking a peer to release is
+the system-level alternative to contending with it. It is the third piece
+next to lane exclusivity and the fit check: *if VRAM is short, ask peers to
+yield; re-check; if they do not, refuse honestly.*
+
+**Contract.** `crates/newton-api/src/peer_yield.rs` holds a
+`PeerEngineYielder` with a closed list of peers and an injectable
+`PeerTransport`, so every path is testable without a real engine. The gate
+sits in `load_model_inner` after the scheduler produces the plan and before
+`admit_replacing`: the claim is known, nothing is loaded, and a peer that
+releases changes what "available" means before the fit check rules on it. When
+a peer yields, the state re-probes and re-plans at the fresh reading, so the
+placement belongs to the card that is actually there. With no yielder
+configured the branch does not run at all.
+
+**The four adapters.**
+
+- Ollama: `GET /api/ps` lists what is loaded, `POST /api/chat` with an empty
+  message list and `keep_alive: 0` releases each model, and the yielder waits
+  (bounded) for `/api/ps` to empty. The server keeps serving; the model reloads
+  on demand.
+- LM Studio: `lms unload --all`, only when the endpoint answers and the CLI is
+  on PATH.
+- llama-server and FreeToken: no unload API, so they are declined with a
+  stated reason unless the operator enabled process stop. When enabled, the
+  stop requires **both** the configured port and the image name -- a
+  `llama-server` answering on a different port is somebody else's lane and is
+  not touched.
+
+**What it never does.** It does not read per-process VRAM to decide who holds
+the card. Under WDDM those readings return N/A or zero for processes that
+genuinely hold memory, which is the blind spot section 16 documents for
+`wddm_spill_detected`. A peer is whatever answers on its configured endpoint,
+and nothing else.
+
+**What a row says.** One line per peer -- peer, method, outcome, and the
+free-VRAM reading either side of it -- plus
+`peer_yield_summary: peers_yielded=[...] peers_declined=[...] needed=N MiB
+free A -> B MiB`. A load that never needed to ask writes nothing, so "Newton
+got the card by asking" and "the card was already free" stay distinguishable
+in the same column autotune reads.
+
+**Configuration is per peer, and off by default.** newtond takes
+`--yield-ollama <url>`, `--yield-lmstudio <url>`, `--yield-llama-server
+<url>`, `--yield-freetoken <url>`, and `--yield-allow-process-stop` for the
+two peers that have no unload path. No flag means no yielder, which means the
+load path behaves exactly as it did before this section existed. Stopping
+another application's engine takes that application's session down with it --
+the same class as the `strata-q4-lite` stop DSH depended on -- so it is never
+a default.
+
+**Tests.** Seven, against a scripted transport that records every call: Ollama
+unloads every loaded model with `keep_alive: 0` and the reading moves; a
+process peer is declined without touching anything; an enabled process peer is
+stopped with both name and port; an unreachable peer is recorded and not
+fatal; a sufficient reading asks nobody; and the gate arithmetic keeps a claim
+inside the 512 MiB headroom from disturbing anyone.
+
+**Still open.** The dedicated settings panel for these flags is not built:
+today they are daemon flags. The recovery signal ("the peer reloaded on
+demand") is not recorded either -- it is the peer's own behaviour, not
+something Newton observes, and claiming it without measuring it would be the
+same overclaim this document spent the day removing.
