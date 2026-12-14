@@ -40,7 +40,31 @@ pub fn pack_codec_factory(
         };
         newton_models::bpe::verify_pack_tokenizer(&parts, &pack_root)
             .map_err(|error| error.to_string())?;
-        let bpe = newton_models::bpe::Bpe::from_parts(&parts).map_err(|error| error.to_string())?;
+        // The GGUF's pre name is not always pinned (Qwen4's `qwen4` is the
+        // case that motivated the rule): the pack's tokenizer.json is then
+        // authoritative, and the codec builds with the pack's own pattern
+        // -- the pack wins, its ids are what the engine was trained
+        // against.
+        let bpe = match newton_models::bpe::Bpe::from_parts(&parts) {
+            Ok(bpe) => bpe,
+            Err(parts_error) => {
+                let manifest =
+                    std::fs::read_to_string(pack_root.join("tokenizer.json")).map_err(|error| {
+                        format!(
+                            "the GGUF's pre name is unpinned and the pack's tokenizer.json                              cannot be read: {error} (underlying: {parts_error})"
+                        )
+                    })?;
+                let value: serde_json::Value = serde_json::from_str(&manifest)
+                    .map_err(|error| format!("the pack's tokenizer.json does not parse: {error}"))?;
+                let pattern = newton_models::bpe::pattern_from_tokenizer_json(&value)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        "the pack's tokenizer.json supplies no pre-tokenizer pattern".to_string()
+                    })?;
+                newton_models::bpe::Bpe::from_pattern(&parts, &pattern)
+                    .map_err(|error| error.to_string())?
+            }
+        };
         Ok(Arc::new(PackCodec { bpe: Arc::new(bpe) }) as Arc<dyn PromptCodec>)
     }
 }

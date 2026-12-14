@@ -45,6 +45,10 @@ struct Args {
     variant_id: Option<String>,
     strata_engine_root: Option<PathBuf>,
     strata_pack_root: Option<PathBuf>,
+    /// The CUDA 13 DLL directory the strata engine loads at spawn. The
+    /// client binary's own dir carries no CUDA DLLs; the pack engine's
+    /// component dir does. Empty means the engine's own dir.
+    strata_dll_dir: Option<PathBuf>,
 }
 
 impl Default for Args {
@@ -72,6 +76,7 @@ impl Default for Args {
             variant_id: None,
             strata_engine_root: None,
             strata_pack_root: None,
+            strata_dll_dir: None,
         }
     }
 }
@@ -175,7 +180,10 @@ async fn main() -> Result<()> {
     };
     if let Some(pack_root) = strata_codec_pack {
         let factory = newton_api::strata::pack_codec_factory(pack_root);
-        let pack = newton_backends::strata_poly::PackSpec::default();
+        let pack = newton_backends::strata_poly::PackSpec {
+            dll_dir: args.strata_dll_dir.clone(),
+            ..newton_backends::strata_poly::PackSpec::default()
+        };
         backends.register(Arc::new(newton_backends::strata_poly::StrataPolyBackend::new(
             vec![args.strata_engine_root.clone().expect("checked")],
             pack,
@@ -314,6 +322,10 @@ fn parse_args() -> Result<Args> {
             }
             "--llama-cuda" => set_llama_gpu(&mut args, LlamaGpu::Cuda)?,
             "--llama-speculative-dflash2" => args.llama_speculative_dflash2 = true,
+            "--strata-dll-dir" => {
+                args.strata_dll_dir =
+                    Some(PathBuf::from(iterator.next().context("--strata-dll-dir needs a path")?));
+            }
             "--llama-min-dflash2-build" => {
                 let value = iterator.next().context("--llama-min-dflash2-build needs a value")?;
                 args.llama_min_dflash2_build = Some(

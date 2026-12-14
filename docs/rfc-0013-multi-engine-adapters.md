@@ -1325,3 +1325,133 @@ Three pins, each closing a way the Qwen4 load could lie:
   moment the fact arrives; the shared expert's weights ride in
   `size_bytes` like every other weight and are never cache candidates,
   because every token runs them.
+
+## 15. Addendum: live registration, end to end (2026-12-14)
+
+Phase 1's last open item closed live, through newtond, on the real pack.
+Environment, recorded: engine root `D:\AI\polystrata	erminal\engine-poly`
+(strata-poly.exe, BUILD.json 0.1.66, src da0e075dee237a14), model
+`D:\AI\PolyStrata-data\models\qwen4-UD-IQ2_XS` (split GGUF, two shards,
+13.0 + 11.5 GB), tokenizer pack
+`D:\AI\strata-models\packs\qwen4-35b-a3b-balanced	okenizer`, CUDA DLLs
+from the q4_lite component dir (the client binary's own dir carries none,
+hence the new `--strata-dll-dir`). Card state: 13.4 of 16 GiB held by two
+hermes llama-servers and strata-q4-lite.exe; the run proceeded at 2.9 GiB
+free and the fit check said `fits` at ctx 65536 -- recorded, not freed.
+`D:\AI\strata-models`'s `.strata` files are the Strata app's own pack
+layout (STRA magic), not what this engine serves.
+
+- **The five pins, run as written.** `DontCare` intent: the load
+  proceeded (the `Disabled` refusal is already suite-proven). The fit
+  verdict and free VRAM recorded before the load. The row carries
+  `spec_source: backend_mtp`, `draft_tokens: 4`, `draft_accepted: 2`,
+  rate 0.5 -- the engine's embedded MTP drafted and the counters flowed
+  from `DONE`. `engine/off` killed the real strata-poly.exe tree (PID
+  42740, ~22 GB with the model resident) with `timed_out: false`; no
+  strata-poly.exe survived; the strata backend's tree control is the Job
+  Object, not the llama pid ledger, so the before/after evidence is the
+  process table itself. The row's model fields carry
+  `shared_expert: 512` and `per_layer_input_width: 128` from the real
+  header.
+- **The live header corrected three invented facts.** The real
+  architecture is `qwen4exp`; the shared expert is
+  `expert_shared_feed_forward_length` (512), the PLE path's compressed
+  width is `embedding_length_per_layer_input` (128) -- and there is no
+  `{arch}.latent_width` key and no 1792 anywhere in the header (the same
+  research-summary class as the compliance numbers; the fields stay
+  typed and parse `None` on this pack). `ple_params` is `None` too: the
+  PLE table is a separate `strata-ple` GGUF whose header carries the
+  layer multipliers and head vocab sizes, not a parameter count. The
+  fixture tests now pin the real key names, and an `#[ignore]`d live
+  test (`qwen4_live_header_parses`, `NEWTON_LIVE_GGUF`) pins the real
+  file.
+- **Three pack-shape adaptations the live load forced, all typed.** The
+  split-header walker (shard completeness) raised its string/array
+  bounds to real header sizes: a 248,320-entry vocab array and an
+  embedded chat template. The pack's `tokenizer.json` is a manifest --
+  model name, `pre_pattern`, `special_ids` -- with the vocabulary in
+  `vocab.json` and `merges.txt` beside it; verification reads the pair
+  when `model.vocab` is absent, and the codec builds with the pack's own
+  pattern when the GGUF's `pre` name (`qwen4`) is unpinned. And the GGUF
+  pads its vocabulary to 248,320 with `[PAD<id>]` placeholders beyond
+  the pack's 248,077 base tokens: the verifier compares the shared
+  prefix token-by-token, requires contiguity, and demands every trailing
+  GGUF token be exactly that padding -- anything else stays a typed
+  identity mismatch.
+- **Two findings left open, recorded honestly.** First:
+  `size_bytes` on the imported row is shard-1-only (12.95 GB of the
+  24.4 GB pair), so the fit arithmetic undercounts split artifacts by
+  the sibling shards; the shard-completeness check could feed the fit
+  input, and the fix shape (sum the verified siblings) is undecided.
+  Second: the run's decode ran ~1 tok/s at 33/40 layers on a card held
+  at 2.9 GiB free -- real, slow, and recorded; a freed-card rerun is
+  the fair performance number, not this one.
+- Rows (newton-live-registration.db): load ok (plan
+  `strata_poly:model1:layers33/40:ctx8192:mmaptrue:threads8`), chat ok
+  twice (TTFT 6300 ms then 7504 ms, 16 completions each, finish
+  `length`), engine off clean.
+
+## 15. Addendum: live registration, end to end (2026-12-14)
+
+Phase 1's last open item closed live, through newtond, on the real pack.
+Environment, recorded: engine root `D:\AI\polystrata\terminal\engine-poly`
+(strata-poly.exe, BUILD.json 0.1.66, src da0e075dee237a14), model
+`D:\AI\PolyStrata-data\models\qwen4-UD-IQ2_XS` (split GGUF, two shards,
+13.0 + 11.5 GB), tokenizer pack
+`D:\AI\strata-models\packs\qwen4-35b-a3b-balanced\tokenizer`, CUDA DLLs
+from the q4_lite component dir (the client binary's own dir carries none,
+hence the new `--strata-dll-dir`). Card state: 13.4 of 16 GiB held by two
+hermes llama-servers and strata-q4-lite.exe; the run proceeded at 2.9 GiB
+free and the fit check said `fits` at ctx 65536 -- recorded, not freed.
+`D:\AI\strata-models`'s `.strata` files are the Strata app's own pack
+layout (STRA magic), not what this engine serves.
+
+- **The five pins, run as written.** `DontCare` intent: the load
+  proceeded (the `Disabled` refusal is already suite-proven). The fit
+  verdict and free VRAM recorded before the load. The row carries
+  `spec_source: backend_mtp`, `draft_tokens: 4`, `draft_accepted: 2`,
+  rate 0.5 -- the engine's embedded MTP drafted and the counters flowed
+  from `DONE`. `engine/off` killed the real strata-poly.exe tree (PID
+  42740, ~22 GB with the model resident) with `timed_out: false`; no
+  strata-poly.exe survived; the strata backend's tree control is the Job
+  Object, not the llama pid ledger, so the before/after evidence is the
+  process table itself. The row's model fields carry
+  `shared_expert: 512` and `per_layer_input_width: 128` from the real
+  header.
+- **The live header corrected three invented facts.** The real
+  architecture is `qwen4exp`; the shared expert is
+  `expert_shared_feed_forward_length` (512), the PLE path's compressed
+  width is `embedding_length_per_layer_input` (128) -- and there is no
+  `{arch}.latent_width` key and no 1792 anywhere in the header (the same
+  research-summary class as the compliance numbers; the fields stay
+  typed and parse `None` on this pack). `ple_params` is `None` too: the
+  PLE table is a separate `strata-ple` GGUF whose header carries the
+  layer multipliers and head vocab sizes, not a parameter count. The
+  fixture tests now pin the real key names, and an `#[ignore]`d live
+  test (`qwen4_live_header_parses`, `NEWTON_LIVE_GGUF`) pins the real
+  file.
+- **Three pack-shape adaptations the live load forced, all typed.** The
+  split-header walker (shard completeness) raised its string/array
+  bounds to real header sizes: a 248,320-entry vocab array and an
+  embedded chat template. The pack's `tokenizer.json` is a manifest --
+  model name, `pre_pattern`, `special_ids` -- with the vocabulary in
+  `vocab.json` and `merges.txt` beside it; verification reads the pair
+  when `model.vocab` is absent, and the codec builds with the pack's own
+  pattern when the GGUF's `pre` name (`qwen4`) is unpinned. And the GGUF
+  pads its vocabulary to 248,320 with `[PAD<id>]` placeholders beyond
+  the pack's 248,077 base tokens: the verifier compares the shared
+  prefix token-by-token, requires contiguity, and demands every trailing
+  GGUF token be exactly that padding -- anything else stays a typed
+  identity mismatch.
+- **Two findings left open, recorded honestly.** First:
+  `size_bytes` on the imported row is shard-1-only (12.95 GB of the
+  24.4 GB pair), so the fit arithmetic undercounts split artifacts by
+  the sibling shards; the shard-completeness check could feed the fit
+  input, and the fix shape (sum the verified siblings) is undecided.
+  Second: the run's decode ran ~1 tok/s at 33/40 layers on a card held
+  at 2.9 GiB free -- real, slow, and recorded; a freed-card rerun is
+  the fair performance number, not this one.
+- Rows (newton-live-registration.db): load ok (plan
+  `strata_poly:model1:layers33/40:ctx8192:mmaptrue:threads8`), chat ok
+  twice (TTFT 6300 ms then 7504 ms, 16 completions each, finish
+  `length`), engine off clean.

@@ -26,7 +26,7 @@ pub const COLUMNS: &str = "id, path, name, format, architecture, parameter_count
      value_length, size_bytes, license, imported_at, sha256, expert_count, expert_used_count, \
      moe_layer_count, expert_bytes_min, expert_bytes_max, tokenizer_model_type, \
      tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings, \
-     archived, ple_params, latent_width, shared_expert";
+     archived, ple_params, latent_width, shared_expert, per_layer_input_width";
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -341,6 +341,9 @@ pub struct ModelRecord {
     /// Shared-expert size (Qwen4: 512).
     #[serde(default)]
     pub shared_expert: Option<u32>,
+    /// The PLE path's per-layer input embedding width (Qwen4: 128).
+    #[serde(default)]
+    pub per_layer_input_width: Option<u32>,
     pub tokenizer: Option<TokenizerIdentity>,
     pub tokenizer_warnings: Vec<TokenizerWarning>,
     /// Archived on this machine: out of the lists, refused at load with
@@ -1288,11 +1291,11 @@ impl ModelStore {
                 moe_layer_count, expert_bytes_min, expert_bytes_max,
                 tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
                 special_tokens_hash, tokenizer_warnings, ple_params,
-                latent_width, shared_expert
+                latent_width, shared_expert, per_layer_input_width
              ) VALUES (
                 ?1, ?2, 'gguf', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29
+                ?25, ?26, ?27, ?28, ?29, ?30
              )",
             params![
                 path_string,
@@ -1326,6 +1329,7 @@ impl ModelStore {
                 opt_i64(info.ple_params),
                 opt_i64_u32(info.latent_width),
                 opt_i64_u32(info.shared_expert),
+                opt_i64_u32(info.per_layer_input_width),
             ],
         )?;
         let model_id = transaction.last_insert_rowid();
@@ -2878,6 +2882,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "models", "ple_params", "INTEGER")?;
     ensure_column(connection, "models", "latent_width", "INTEGER")?;
     ensure_column(connection, "models", "shared_expert", "INTEGER")?;
+    ensure_column(connection, "models", "per_layer_input_width", "INTEGER")?;
     ensure_column(connection, "refusal_measurements", "provenance", "TEXT")?;
     // Migration note: the column `refusal_measurements.measured_at` maps
     // to the struct field `recorded_at`. The column name is retained for
@@ -2955,6 +2960,7 @@ fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
         ple_params: row.get::<_, Option<i64>>(29)?.map(|value| value as u64),
         latent_width: row.get::<_, Option<i64>>(30)?.map(|value| value as u32),
         shared_expert: row.get::<_, Option<i64>>(31)?.map(|value| value as u32),
+        per_layer_input_width: row.get::<_, Option<i64>>(32)?.map(|value| value as u32),
     })
 }
 

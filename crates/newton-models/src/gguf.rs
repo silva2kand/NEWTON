@@ -52,13 +52,19 @@ pub struct GgufInfo {
     /// Per-layer-embedding (PLE) parameter count, documentation only: the
     /// artifact's file size already includes the PLE shard's bytes.
     pub ple_params: Option<u64>,
-    /// Latent-attention width for latent MoE architectures (Qwen4:
-    /// 1792). The expert tensors' measured bytes already reflect the
-    /// compressed input width; this records the architecture fact.
+    /// Latent-attention width for latent MoE architectures, when the
+    /// export writes one. The real Qwen4-35B-A3B GGUF carries no
+    /// `{arch}.latent_width` key; the live width fact is
+    /// `per_layer_input_width`.
     pub latent_width: Option<u32>,
-    /// Shared-expert size (Qwen4: 512). Shared-expert weights ride in the
-    /// artifact's file size like every other weight.
+    /// Shared-expert size, from `{arch}.expert_shared_feed_forward_length`
+    /// (the real Qwen4 key; value 512 on the live pack). Shared-expert
+    /// weights ride in the artifact's file size like every other weight.
     pub shared_expert: Option<u32>,
+    /// The per-layer input embedding width, from
+    /// `{arch}.embedding_length_per_layer_input` (128 on the live Qwen4
+    /// pack): the PLE path's compressed width.
+    pub per_layer_input_width: Option<u32>,
     /// Number of experts active for one token.
     pub expert_used_count: Option<u32>,
     /// Number of layers with per-expert weight tensors.
@@ -383,7 +389,9 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         expert_bytes_max,
         ple_params,
         latent_width: get_u32("latent_width"),
-        shared_expert: get_u32("shared_expert"),
+        shared_expert: get_u32("expert_shared_feed_forward_length")
+            .or_else(|| get_u32("shared_expert")),
+        per_layer_input_width: get_u32("embedding_length_per_layer_input"),
     })
 }
 
@@ -528,6 +536,8 @@ fn is_relevant_key(key: &str) -> bool {
             ".ple_params",
             ".latent_width",
             ".shared_expert",
+            ".expert_shared_feed_forward_length",
+            ".embedding_length_per_layer_input",
         ]
         .iter()
         .any(|suffix| key.ends_with(suffix))
@@ -1005,15 +1015,17 @@ mod tests {
     }
 
     fn qwen4_header_gguf() -> Vec<u8> {
+        // Keys named as the real Qwen4-35B-A3B GGUF carries them
+        // (architecture `qwen4exp`).
         let mut buffer = Vec::new();
         buffer.extend_from_slice(b"GGUF");
         buffer.extend_from_slice(&3u32.to_le_bytes());
         buffer.extend_from_slice(&0u64.to_le_bytes());
         buffer.extend_from_slice(&4u64.to_le_bytes());
-        push_text_value(&mut buffer, "general.architecture", "qwen4");
-        push_u32_value(&mut buffer, "qwen4.latent_width", 1792);
-        push_u32_value(&mut buffer, "qwen4.shared_expert", 512);
-        push_u64_value(&mut buffer, "qwen4.ple_params", 1_000_000_000);
+        push_text_value(&mut buffer, "general.architecture", "qwen4exp");
+        push_u32_value(&mut buffer, "qwen4exp.expert_shared_feed_forward_length", 512);
+        push_u32_value(&mut buffer, "qwen4exp.embedding_length_per_layer_input", 128);
+        push_u64_value(&mut buffer, "qwen4exp.ple_params", 1_000_000_000);
         buffer
     }
 
@@ -1024,18 +1036,76 @@ mod tests {
     /// PLE shard's bytes, so the fit sum never adds it.
     #[test]
     fn moe_metadata_reads_latent_width_and_shared_expert_for_qwen4() {
+        // The real Qwen4-35B-A3B header carries the shared expert under
+        // `expert_shared_feed_forward_length` and the PLE path's width
+        // under `embedding_length_per_layer_input`; there is no
+        // `{arch}.latent_width` key on the live pack, so a header that
+        // only carries the real keys parses shared_expert and the
+        // per-layer width, and latent_width stays None.
         let mut reader = std::io::Cursor::new(qwen4_header_gguf());
+        let info = read_gguf_info_from(&mut reader).unwrap();
+        assert_eq!(info.shared_expert, Some(512));
+        assert_eq!(info.per_layer_input_width, Some(128));
+        assert_eq!(info.latent_width, None);
+        assert_eq!(info.ple_params, Some(1_000_000_000));
+
+        // An export that does write an explicit latent width parses it.
+        let mut with_latent = qwen4_header_gguf();
+        {
+            use std::io::Write;
+            // Rebuild with the extra key: patch the metadata count and
+            // append one u32 entry.
+            let mut fixed = Vec::new();
+            fixed.extend_from_slice(&with_latent[..16]);
+            fixed.extend_from_slice(&5u64.to_le_bytes());
+            fixed.extend_from_slice(&with_latent[24..]);
+            with_latent = fixed;
+            with_latent.extend_from_slice(b"\0\0\0\0");
+        }
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(b"GGUF");
+        rebuilt.extend_from_slice(&3u32.to_le_bytes());
+        rebuilt.extend_from_slice(&0u64.to_le_bytes());
+        rebuilt.extend_from_slice(&5u64.to_le_bytes());
+        push_text_value(&mut rebuilt, "general.architecture", "qwen4");
+        push_u32_value(&mut rebuilt, "qwen4.expert_shared_feed_forward_length", 512);
+        push_u32_value(&mut rebuilt, "qwen4.embedding_length_per_layer_input", 128);
+        push_u32_value(&mut rebuilt, "qwen4.latent_width", 1792);
+        push_u64_value(&mut rebuilt, "qwen4.ple_params", 1_000_000_000);
+        let _ = with_latent;
+        let mut reader = std::io::Cursor::new(rebuilt);
         let info = read_gguf_info_from(&mut reader).unwrap();
         assert_eq!(info.latent_width, Some(1792));
         assert_eq!(info.shared_expert, Some(512));
-        assert_eq!(info.ple_params, Some(1_000_000_000));
+        assert_eq!(info.per_layer_input_width, Some(128));
 
         // A non-latent MoE carries none of the keys: None, never zero.
         let mut reader = std::io::Cursor::new(tokenizer_gguf(&["a", "b"]));
         let info = read_gguf_info_from(&mut reader).unwrap();
         assert_eq!(info.latent_width, None);
         assert_eq!(info.shared_expert, None);
+        assert_eq!(info.per_layer_input_width, None);
         assert_eq!(info.ple_params, None);
+    }
+
+    /// The live header check, run against the real pack when it is on the
+    /// machine: NEWTON_LIVE_GGUF names the split GGUF's shard 1. Ignored
+    /// by default; the live registration run invokes it explicitly.
+    #[test]
+    #[ignore]
+    fn qwen4_live_header_parses() {
+        let path = std::env::var("NEWTON_LIVE_GGUF")
+            .expect("set NEWTON_LIVE_GGUF to the live shard-1 path");
+        let info = read_gguf_info(std::path::Path::new(&path)).unwrap();
+        assert_eq!(info.architecture.as_deref(), Some("qwen4exp"));
+        assert_eq!(info.expert_count, Some(256));
+        assert_eq!(info.expert_used_count, Some(8));
+        assert_eq!(info.shared_expert, Some(512));
+        assert_eq!(info.per_layer_input_width, Some(128));
+        // The header declares 41 blocks including the nextn block; the
+        // parser subtracts it, matching llama.cpp's repeating-layer count.
+        assert_eq!(info.block_count, Some(40));
+        assert_eq!(info.context_length, Some(1_048_576));
     }
 
     #[test]

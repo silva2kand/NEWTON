@@ -764,6 +764,7 @@ fn read_split_metadata(
     const T_F64: u32 = 12;
     const MAX_METADATA: u64 = 100_000;
     const MAX_KEY_BYTES: u64 = 4_096;
+    const MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
 
     fn scalar<R: Read>(reader: &mut R, bytes: usize) -> std::io::Result<u64> {
         let mut buffer = [0u8; 8];
@@ -791,7 +792,9 @@ fn read_split_metadata(
             }
             T_STRING => {
                 let len = scalar(reader, 8)?;
-                if len > MAX_KEY_BYTES {
+                // Values can be long (an embedded chat template runs to
+                // tens of KiB); only keys are bounded at MAX_KEY_BYTES.
+                if len > MAX_STRING_BYTES {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "metadata string is implausibly long",
@@ -803,7 +806,9 @@ fn read_split_metadata(
             T_ARRAY => {
                 let element_type = scalar(reader, 4)? as u32;
                 let count = scalar(reader, 8)?;
-                if count > MAX_METADATA {
+                // Tokenizer vocab arrays run to hundreds of thousands of
+                // entries; the cap only rejects implausible headers.
+                if count > 50_000_000 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "metadata array is implausibly long",
@@ -1375,6 +1380,14 @@ impl InferenceBackend for StrataPolyBackend {
             // never silently drafted. And the DONE line's draft counters are
             // real telemetry: the row carries them.
             spec_disabled_honored: false,
+            // The engine drafts by default with its embedded MTP -- the
+            // exit probe measured nonzero draft counters in every run, and
+            // the live registration run confirmed it again (4 offered, 2
+            // accepted on the first chat). The declared mechanism is what
+            // the row's spec_source records: without this declaration the
+            // row showed counters with a null source, which reads as
+            // "unknown mechanism" for a mechanism Newton knows.
+            spec_source: Some(newton_core::SpecSource::BackendMtp),
             reports_draft_counters: true,
             ..Default::default()
         }

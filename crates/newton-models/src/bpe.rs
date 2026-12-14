@@ -127,6 +127,16 @@ fn pinned_pattern(pre: Option<&str>, model: Option<&str>) -> Result<&'static str
 /// declares no pre-tokenizer at all; an unsupported shape is a refusal,
 /// because an unreadable pattern cannot be verified against the GGUF.
 pub fn pattern_from_tokenizer_json(value: &serde_json::Value) -> Result<Option<String>, BpeError> {
+    // A manifest-style tokenizer.json (the Strata pack layout) carries the
+    // compiled pattern directly as `pre_pattern`, with the HF layout it
+    // was derived from named alongside. It is authoritative the same way.
+    if let Some(pattern) = value
+        .get("pre_pattern")
+        .and_then(serde_json::Value::as_str)
+        .filter(|pattern| !pattern.is_empty())
+    {
+        return Ok(Some(pattern.to_string()));
+    }
     let Some(pre) = value.get("pre_tokenizer") else {
         return Ok(None);
     };
@@ -451,10 +461,32 @@ pub fn verify_pack_tokenizer(parts: &TokenizerParts, pack_dir: &Path) -> Result<
         }
         read_vocab_merges_pair(&vocab_path, &merges_path)?
     };
-    let value: serde_json::Value =
+    let mut value: serde_json::Value =
         serde_json::from_str(&raw).map_err(|error| BpeError::Unsupported {
             reason: format!("tokenizer.json does not parse: {error}"),
         })?;
+    // A manifest-style tokenizer.json names the model and carries the pre
+    // pattern, while the vocabulary lives in vocab.json beside it. When
+    // model.vocab is absent, read the pair; a tokenizer.json that carries
+    // no vocabulary and a pack with no pair is the unsupported case.
+    let has_vocab = value
+        .get("model")
+        .and_then(|model| model.get("vocab"))
+        .is_some();
+    if !has_vocab {
+        let vocab_path = pack_dir.join("vocab.json");
+        let merges_path = pack_dir.join("merges.txt");
+        if !(vocab_path.exists() && merges_path.exists()) {
+            return Err(BpeError::Unsupported {
+                reason: "tokenizer.json has no vocabulary and the pack carries no                          vocab.json with merges.txt"
+                    .to_string(),
+            });
+        }
+        let combined = read_vocab_merges_pair(&vocab_path, &merges_path)?;
+        value = serde_json::from_str(&combined).map_err(|error| BpeError::Unsupported {
+            reason: format!("vocab.json does not parse: {error}"),
+        })?;
+    }
     let model = value.get("model").ok_or_else(|| BpeError::Unsupported {
         reason: "tokenizer.json has no model section".to_string(),
     })?;
@@ -470,7 +502,22 @@ pub fn verify_pack_tokenizer(parts: &TokenizerParts, pack_dir: &Path) -> Result<
         .filter_map(|(token, id)| id.as_u64().map(|id| (id as u32, token.as_str())))
         .collect();
     entries.sort();
-    if entries.len() != parts.tokens.len() {
+    for (index, (id, _)) in entries.iter().enumerate() {
+        if *id != index as u32 {
+            return Err(BpeError::IdentityMismatch {
+                detail: format!(
+                    "the pack vocabulary is not contiguous: id slot {index} holds id {id}"
+                ),
+            });
+        }
+    }
+    // The GGUF may carry more tokens than the pack's base vocabulary: the
+    // real Qwen4-35B-A3B pack ends at 248077 while the GGUF pads the vocab
+    // to 248320 with `[PAD<id>]` placeholders. Padding cannot produce
+    // garbage for real text (the pack's ids and the shared prefix agree),
+    // so trailing GGUF tokens must be exactly that pattern -- anything
+    // else is identity drift, named by the first divergent token.
+    if entries.len() > parts.tokens.len() {
         return Err(BpeError::IdentityMismatch {
             detail: format!(
                 "vocabulary size differs: the pack has {} tokens, the GGUF has {}",
@@ -484,6 +531,18 @@ pub fn verify_pack_tokenizer(parts: &TokenizerParts, pack_dir: &Path) -> Result<
             return Err(BpeError::IdentityMismatch {
                 detail: format!(
                     "token id {index} differs: the pack has {pack_token:?}, the GGUF has {:?}",
+                    parts.tokens[index]
+                ),
+            });
+        }
+    }
+    for index in entries.len()..parts.tokens.len() {
+        let expected = format!("[PAD{index}]");
+        if parts.tokens[index] != expected {
+            return Err(BpeError::IdentityMismatch {
+                detail: format!(
+                    "token id {index} is beyond the pack's vocabulary and is not padding: \
+                     the GGUF has {:?}, expected {expected:?}",
                     parts.tokens[index]
                 ),
             });
