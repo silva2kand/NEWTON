@@ -28,6 +28,14 @@ for /f "delims=" %%s in ('git log -1 --format^=%%s') do set "SUBJECT=%%s"
 echo [deploy] deploying %SHA% - %SUBJECT%
 
 REM ---- 1. Tests first: a red suite must never cost the running engine. ----
+REM The --all-targets check compiles what `cargo test` alone does not touch
+REM (examples, benches); d121a77 shipped broken because only --lib suites ran.
+echo [deploy] checking every target before anything is touched...
+call build.cmd check --all-targets
+if errorlevel 1 (
+    echo [deploy] check failed - the old stack was NOT stopped. Fix the build first.
+    exit /b 1
+)
 echo [deploy] running the workspace test suite before anything is touched...
 call build.cmd test
 if errorlevel 1 (

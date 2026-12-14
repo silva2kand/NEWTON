@@ -1113,7 +1113,18 @@ because the engine's flags do not mean what they say:
   `llama-server` test (a 4-token drafter, real `--model-draft`
   acceptance, real SIGKILL tree death) is deferred until a
   DFlash2-capable build is installed -- mainline b12977 predates the
-  PR, and the stub cannot prove what the real binary accepts.
+  PR, and the stub cannot prove what the real binary accepts. Trigger
+  for writing it: the installed `llama-server --help` includes
+  `draft-dflash2`; run `dflash2_real_server_accepts_flags` then and
+  un-defer this item.
+- **The ~120 s load was the bug's symptom, not a timeout to raise.**
+  The one DFlash2 lifecycle load that ran ~120 s before failing was
+  driven by the flag-rejection retry path it shared with the bug fixed
+  in this commit; after the fix the identical load comes up in seconds
+  (the lifecycle test's whole run, stub load included, is ~3 s), so
+  `HEALTH_TIMEOUT_SECS` stays as it is. A load that legitimately needs
+  minutes is a model-size problem, and the row should say why the load
+  is slow -- not the timeout stretch to cover it.
 - **The measurement-harness rule, earned the hard way.** This session
   caught six "the tool did not do what it said" failures by live test
   and none by review: the CPU deploy with `--llama-cuda`, the router's

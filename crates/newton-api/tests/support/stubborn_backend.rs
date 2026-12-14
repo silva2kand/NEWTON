@@ -19,6 +19,12 @@ use std::time::{Duration, Instant};
 fn main() {
     ensure_sigterm_ignored();
     let args: Vec<String> = std::env::args().collect();
+    // The version probe the DFlash2 build gate runs before any argv is
+    // sent. The stub reports a LOW build so a configured minimum refuses.
+    if args.iter().any(|argument| argument == "--version") {
+        println!("version: 1000 (stub) built for x86_64-pc-windows-msvc");
+        return;
+    }
     // The strata_poly lifecycle mode: the engine's serve-loop shape on
     // stdio. Prints the load's INFO + READY lines, then streams `T` tokens
     // forever on a `GEN` and ignores `STOP` and `QUIT` -- the stubborn

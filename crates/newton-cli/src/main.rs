@@ -33,6 +33,12 @@ struct Args {
     /// the deploy flag when the build carries the speculative PR; a build
     /// without it never claims the capability.
     llama_speculative_dflash2: bool,
+    /// The minimum llama-server build number the deployment attests for
+    /// DFlash2 drafting. Set alongside --llama-speculative-dflash2 when
+    /// the operator knows which build first carried the PR; the load then
+    /// probes `--version` before any argv and refuses an older build with
+    /// `dflash2_build_too_old` instead of failing on an unknown flag.
+    llama_min_dflash2_build: Option<u32>,
     strict_verify: bool,
     model: Option<PathBuf>,
     profile: Profile,
@@ -59,6 +65,7 @@ impl Default for Args {
             llama_no_mmap: false,
             llama_no_thinking: false,
             llama_speculative_dflash2: false,
+            llama_min_dflash2_build: None,
             strict_verify: false,
             model: None,
             profile: Profile::Balanced,
@@ -129,6 +136,7 @@ async fn main() -> Result<()> {
             no_thinking: args.llama_no_thinking,
             pid_ledger: Some(ledger),
             speculative_dflash2: args.llama_speculative_dflash2,
+            min_dflash2_build: args.llama_min_dflash2_build,
         });
         tracing::info!(
             program = %program.display(),
@@ -306,6 +314,14 @@ fn parse_args() -> Result<Args> {
             }
             "--llama-cuda" => set_llama_gpu(&mut args, LlamaGpu::Cuda)?,
             "--llama-speculative-dflash2" => args.llama_speculative_dflash2 = true,
+            "--llama-min-dflash2-build" => {
+                let value = iterator.next().context("--llama-min-dflash2-build needs a value")?;
+                args.llama_min_dflash2_build = Some(
+                    value
+                        .parse()
+                        .with_context(|| format!("invalid build number '{value}'"))?,
+                );
+            }
             "--llama-vulkan" => set_llama_gpu(&mut args, LlamaGpu::Vulkan)?,
             "--llama-device" => {
                 args.llama_device = Some(

@@ -5986,6 +5986,7 @@ mod tests {
             no_thinking: false,
             pid_ledger: None,
             speculative_dflash2: false,
+            min_dflash2_build: None,
         }));
         let mut backends = BackendRegistry::new();
         backends.register(backend);
@@ -6112,6 +6113,7 @@ mod tests {
             no_thinking: false,
             pid_ledger: None,
             speculative_dflash2: true,
+            min_dflash2_build: None,
         }));
         let mut backends = BackendRegistry::new();
         backends.register(backend);

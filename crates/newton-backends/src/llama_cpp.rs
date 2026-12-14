@@ -53,6 +53,13 @@ pub struct LlamaCppConfig {
     /// claim it, and a wrong build fails at spawn with the engine's own
     /// error, not a silent no-draft run.
     pub speculative_dflash2: bool,
+    /// The minimum llama-server build number the DFlash2 flags are known to
+    /// work on, when the deploy can attest one. `Some(min)` turns the
+    /// `--version` pre-check into a hard gate: a build below it is refused
+    /// with `dflash2_build_too_old` before any argv is sent. `None` skips
+    /// the numeric gate; the engine's own rejection maps to
+    /// `dflash2_not_supported_on_build` as the backstop.
+    pub min_dflash2_build: Option<u32>,
 }
 
 impl Default for LlamaCppConfig {
@@ -69,6 +76,7 @@ impl Default for LlamaCppConfig {
             no_thinking: false,
             pid_ledger: None,
             speculative_dflash2: false,
+            min_dflash2_build: None,
         }
     }
 }
@@ -655,6 +663,7 @@ impl InferenceBackend for LlamaCppBackend {
             reports_draft_counters: false,
             draft_model_separate_process: false,
             draft_model_in_process: self.config.speculative_dflash2,
+            dflash2_supported: self.config.speculative_dflash2,
             vision: false,
             audio: false,
             embeddings: false,
@@ -728,6 +737,43 @@ impl InferenceBackend for LlamaCppBackend {
                 "backend_alive",
                 "the previous llama-server process did not exit",
             ));
+        }
+
+        // The DFlash2 build gate: a deployment that attests a minimum build
+        // number gets the `--version` probe BEFORE any argv is sent, so an
+        // old binary is refused with a typed reason instead of failing the
+        // load on an unrecognized flag.
+        let draft_requested = config
+            .extra
+            .get("newton.draft_model_path")
+            .and_then(serde_json::Value::as_str)
+            .is_some();
+        if draft_requested {
+            if let Some(minimum) = self.config.min_dflash2_build {
+                let version = llama_server_version(&self.config.program)?;
+                match version.build_number {
+                    Some(build) if build >= minimum => {}
+                    Some(build) => {
+                        return Err(BackendError::new(
+                            "dflash2_build_too_old",
+                            format!(
+                                "llama-server build {build} predates the DFlash2 support \
+                                 (minimum {minimum}); upgrade the build or drop the draft"
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(BackendError::new(
+                            "dflash2_build_too_old",
+                            format!(
+                                "llama-server reported no parsable build number ({:?}); \
+                                 the deployment attests minimum {minimum}",
+                                version.raw
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         let recorded = self.config.pid_ledger.as_deref().and_then(read_ledger);
@@ -883,6 +929,16 @@ impl InferenceBackend for LlamaCppBackend {
                         format!("llama-server exited with an allocation failure: {tail}"),
                     )
                     .retryable());
+                }
+                if draft_requested {
+                    if let Some(kind) = classify_draft_load_exit(&tail) {
+                        return Err(BackendError::new(
+                            kind,
+                            format!(
+                                "llama-server rejected the draft flags during load with                                  {status}: {tail}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(BackendError::new(
                     "backend_exited",
@@ -1398,6 +1454,48 @@ fn extra_server_args(backend: &LlamaCppConfig, load: &ModelLoadConfig) -> Vec<St
     args
 }
 
+/// The llama-server build identity, from `--version`. The raw string is
+/// kept for the row; the number is what the gate compares.
+struct LlamaServerVersion {
+    raw: String,
+    build_number: Option<u32>,
+}
+
+fn llama_server_version(program: &std::path::Path) -> Result<LlamaServerVersion> {
+    let output = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .map_err(|error| {
+            BackendError::new(
+                "dflash2_build_too_old",
+                format!("cannot probe {}: {error}", program.display()),
+            )
+        })?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // llama-server prints `version: <build> (<sha>)` among its lines.
+    let build_number = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("version: "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|token| token.parse::<u32>().ok());
+    Ok(LlamaServerVersion { raw, build_number })
+}
+
+/// A draft-carrying load that died on an unrecognized flag is a build
+/// without the DFlash2 PR: typed, so the row says why instead of quoting
+/// the engine's error string.
+fn classify_draft_load_exit(tail: &str) -> Option<&'static str> {
+    let lowered = tail.to_ascii_lowercase();
+    let unknown_flag = lowered.contains("unknown option")
+        || lowered.contains("invalid argument")
+        || lowered.contains("unrecognized");
+    let draft_flag = lowered.contains("model-draft")
+        || lowered.contains("spec-type")
+        || lowered.contains("draft-dflash2")
+        || lowered.contains("spec-draft-n-max");
+    (unknown_flag && draft_flag).then_some("dflash2_not_supported_on_build")
+}
+
 /// The text a stream delta carries. Qwen-style models put their reasoning in
 /// `reasoning_content`. Those tokens count toward `max_tokens`, so keep them.
 /// Empty text is not a token, and content wins when both fields are set.
@@ -1581,6 +1679,71 @@ mod tests {
         );
         assert!(!backend.process_alive(), "no child may be left running");
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn dflash2_build_pre_check_refuses_before_gen_send() {
+        // The version gate runs before any spawn: a build below the
+        // attested minimum is refused with the typed reason and the stub's
+        // serve-mode marker never appears -- nothing was launched.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!(
+                "dflash2-precheck-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("spawned.marker");
+        let stub = dir.join("old-llama.cmd");
+        std::fs::write(
+            &stub,
+            format!(
+                "@echo off
+if \"%~1\"==\"--version\" (
+  echo version: 1000 (stub)
+  exit /b 0
+)
+echo spawned > \"{}\"
+",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let backend = LlamaCppBackend::new(LlamaCppConfig {
+            program: stub,
+            port,
+            min_dflash2_build: Some(2000),
+            ..Default::default()
+        });
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "newton.draft_model_path".to_string(),
+            serde_json::json!("draft.gguf"),
+        );
+        let error = backend
+            .load_model(ModelLoadConfig {
+                model_path: "target.gguf".into(),
+                extra,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "dflash2_build_too_old");
+        assert!(
+            !marker.exists(),
+            "no llama-server may be spawned once the version gate refuses"
+        );
     }
 
     #[tokio::test]

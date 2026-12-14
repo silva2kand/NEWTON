@@ -1525,6 +1525,12 @@ mod tests {
         /// When set, the backend declares MTP speculation in its
         /// capabilities: Newton must load no draft and record the source.
         spec_source_mtp: bool,
+        /// When set, the backend declares `speculative_decoding` (it can run
+        /// a draft), without naming an in-target source.
+        declares_speculative_decoding: bool,
+        /// When set, the backend declares `dflash2_supported`: its build
+        /// carries the DFlash2 PR and the deploy attests it.
+        dflash2_supported: bool,
         /// When set to false while `spec_source_mtp` is set, the backend
         /// cannot turn its own drafting off -- the strata-poly 0.1.66 shape.
         spec_disabled_honored: bool,
@@ -1560,6 +1566,8 @@ mod tests {
                 token_calls: Arc::new(AtomicU32::new(0)),
                 max_prompt_tokens: None,
                 spec_source_mtp: false,
+                declares_speculative_decoding: false,
+                dflash2_supported: false,
                 spec_disabled_honored: true,
                 reports_draft_counters: false,
                 reported_draft_counters: None,
@@ -1594,6 +1602,9 @@ mod tests {
                 capabilities.spec_source = Some(SpecSource::BackendMtp);
                 capabilities.spec_disabled_honored = self.spec_disabled_honored;
             }
+            capabilities.speculative_decoding =
+                capabilities.speculative_decoding || self.declares_speculative_decoding;
+            capabilities.dflash2_supported = self.dflash2_supported;
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
             capabilities.reports_draft_counters = self.reports_draft_counters;
             capabilities.counts_locally = self.counts_locally;
@@ -2806,6 +2817,108 @@ mod tests {
             Some(false),
             "a plan always records the flag, never leaves it implied"
         );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn dflash2_intent_with_capability_off_refuses_at_admission() {
+        // The deployment's build does not carry the DFlash2 PR. An Enabled
+        // request naming BackendDflash2 is refused at admission with the
+        // typed reason -- never silently draft-less while embedded MTP (or
+        // nothing) answers and the row reads as if DFlash2 ran.
+        // The registry must hold the backend: the load path resolves its
+        // capabilities from the registry, and the refusal is a typed
+        // admission event, not a stray error.
+        let dir = newton_test_support::test_tempdir("dflash2-off");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-dflash2-off-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store.import_gguf(&model_with_context(&dir, "St", 8_192)).unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.declares_speculative_decoding = true;
+        scripted.dflash2_supported = false;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        let refusal = state
+            .load_model_with_speculative(
+                record,
+                Profile::Balanced,
+                None,
+                false,
+                Some(SpeculativePlan {
+                    intent: SpeculativeIntent::Enabled,
+                    spec_source: Some(SpecSource::BackendDflash2),
+                    ..SpeculativePlan::dont_care()
+                }),
+            )
+            .await;
+        let refusal = match refusal {
+            Ok(_) => panic!("a DFlash2 demand on an undeclaring deployment must refuse"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "dflash2_not_supported_on_deployment");
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn spec_source_dflash2_with_zero_counters_records_backend_dflash2() {
+        // The mechanism rule is per-source: a DFlash2 plan whose counters
+        // are zero this turn records backend_dflash2 with draft_tokens
+        // Some(0) -- the drafter was loaded and used no tokens -- never
+        // none, which would pretend the drafter was never there.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Tu", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.declares_speculative_decoding = true;
+        scripted.dflash2_supported = true;
+        scripted.reports_draft_counters = true;
+        scripted.reported_draft_counters = Some(DraftCounters {
+            offered: 0,
+            accepted: 0,
+        });
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded_with_plan(
+            backend,
+            record.clone(),
+            SpeculativePlan {
+                intent: SpeculativeIntent::Enabled,
+                spec_source: Some(SpecSource::BackendDflash2),
+                ..SpeculativePlan::dont_care()
+            },
+        ));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(
+            row.spec_source.as_deref(),
+            Some("backend_dflash2"),
+            "the declared mechanism, per source, not the counter activity"
+        );
+        assert_eq!(row.draft_tokens, Some(0));
+        assert_eq!(row.draft_acceptance_rate, None);
 
         cleanup(state, &db_path);
     }

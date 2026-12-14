@@ -82,6 +82,13 @@ pub struct BackendCapabilities {
     /// loads and stops the draft separately from the target. Default false.
     #[serde(default)]
     pub draft_model_separate_process: bool,
+    /// The backend's configured build carries the DFlash2 PR and the deploy
+    /// flag attests it. Default FALSE: an `Enabled` request naming
+    /// `BackendDflash2` against a backend that does not declare this is
+    /// refused at admission with `dflash2_not_supported_on_deployment` --
+    /// never silently draft-less while embedded MTP answers instead.
+    #[serde(default)]
+    pub dflash2_supported: bool,
     /// The backend can run the draft model inside the target's own process
     /// (llama.cpp `--model-draft` with `--spec-type draft-dflash2`): one
     /// process tree, the target's force_stop covers the draft. Default
@@ -160,6 +167,7 @@ impl Default for BackendCapabilities {
             reports_draft_counters: false,
             draft_model_separate_process: false,
             draft_model_in_process: false,
+            dflash2_supported: false,
             vision: false,
             audio: false,
             embeddings: false,

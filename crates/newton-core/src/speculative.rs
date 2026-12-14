@@ -291,6 +291,21 @@ impl SpeculativePlan {
                 Ok(None)
             }
             SpeculativeIntent::Enabled => {
+                // A request that names BackendDflash2 demands the drafter:
+                // against a deployment whose build does not carry the PR,
+                // refuse -- never proceed draft-less while embedded MTP
+                // answers instead and the row reads as if DFlash2 ran.
+                if let Some(SpecSource::BackendDflash2) =
+                    requested.as_ref().and_then(|plan| plan.spec_source)
+                {
+                    if !capabilities.dflash2_supported {
+                        return Err(SpeculativeReject {
+                            kind: "dflash2_not_supported_on_deployment",
+                            message: "this deployment's llama-server build does not carry the                                       DFlash2 PR; set --llama-speculative-dflash2 with a build                                       that does, or drop the draft"
+                                .to_string(),
+                        });
+                    }
+                }
                 if capabilities.spec_source.is_none() && !capabilities.speculative_decoding {
                     return Err(SpeculativeReject {
                         kind: "spec_not_supported",
