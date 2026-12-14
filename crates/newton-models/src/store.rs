@@ -699,6 +699,13 @@ pub struct PlanOutcomeRecord {
     /// offered count is above zero; `None` otherwise, never zero.
     #[serde(default)]
     pub draft_acceptance_rate: Option<f32>,
+    /// The lossless-verification record as JSON (what was verified, when, on
+    /// which build), when one exists. `lossless_claimed` (spec_lossless) is
+    /// metadata for the panel, not a quality claim; THIS field is the only
+    /// lossless evidence a UI may render as a fact. `None` renders as
+    /// unverified, never as verified.
+    #[serde(default)]
+    pub spec_lossless_verified: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1758,6 +1765,23 @@ impl ModelStore {
         )
     }
 
+    /// The lossless-verification record as JSON, written when the plan
+    /// carries one. `None` writes nothing: unverified is an absent column,
+    /// never a checked box.
+    pub fn set_plan_outcome_lossless_verified(
+        &self,
+        outcome_id: i64,
+        record: &str,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET spec_lossless_verified = ?1 WHERE id = ?2",
+            params![record, outcome_id],
+            outcome_id,
+        )
+    }
+
     pub fn set_plan_outcome_warnings(
         &self,
         outcome_id: i64,
@@ -2073,7 +2097,7 @@ impl ModelStore {
                  load_free_ram_bytes, load_free_vram_bytes,
                  prompt_tokens_cached, count_method, spec_source,
                  spec_lossless, prefill_tok_per_s, draft_tokens, draft_accepted,
-                 draft_acceptance_rate
+                 draft_acceptance_rate, spec_lossless_verified
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -2140,6 +2164,7 @@ impl ModelStore {
                     .get::<_, Option<i64>>(40)?
                     .map(|value| value.max(0) as u64),
                 draft_acceptance_rate: row.get(41)?,
+                spec_lossless_verified: row.get(42)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2588,6 +2613,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "plan_outcomes", "draft_tokens", "INTEGER")?;
     ensure_column(connection, "plan_outcomes", "draft_accepted", "INTEGER")?;
     ensure_column(connection, "plan_outcomes", "draft_acceptance_rate", "REAL")?;
+    ensure_column(connection, "plan_outcomes", "spec_lossless_verified", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "prefill_tok_per_s", "REAL")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())

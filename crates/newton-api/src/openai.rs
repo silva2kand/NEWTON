@@ -751,6 +751,31 @@ impl RunGuard {
                 {
                     tracing::warn!(error = %error, "could not record the lossless claim");
                 }
+                // The verification record, when one exists. The claim is
+                // metadata for the panel, not a quality claim; this record is
+                // the only lossless evidence the UI may render as a fact.
+                if let Some(verification) = &plan.lossless_verified {
+                    match serde_json::to_string(verification) {
+                        Ok(record) => {
+                            if let Err(error) = self
+                                .state
+                                .models
+                                .set_plan_outcome_lossless_verified(
+                                    self.outcome_id,
+                                    &record,
+                                )
+                            {
+                                tracing::warn!(
+                                    error = %error,
+                                    "could not record the lossless verification"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "could not encode the verification");
+                        }
+                    }
+                }
             }
             // The backend's own draft counters, only when it declared the
             // capability: a backend that did not draft must not look like one
@@ -1813,6 +1838,18 @@ mod tests {
         }
     }
 
+    /// A loaded model whose draft plan carries the given speculative plan,
+    /// for tests that drive the row through the guard's finish path.
+    fn loaded_with_plan(
+        backend: Arc<dyn newton_core::InferenceBackend>,
+        record: ModelRecord,
+        draft_plan: SpeculativePlan,
+    ) -> LoadedModel {
+        let mut loaded = loaded(backend, record);
+        loaded.draft_plan = Some(draft_plan);
+        loaded
+    }
+
     fn chat_request(stream: bool) -> Request<Body> {
         let request = json!({
             "model": "mock",
@@ -2769,6 +2806,103 @@ mod tests {
             Some(false),
             "a plan always records the flag, never leaves it implied"
         );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn spec_source_reflects_mechanism_not_counter_activity() {
+        // Three states the row must distinguish: the mechanism the engine
+        // declared active is what spec_source records, whether or not drafts
+        // happened this turn. A short prompt that drafts zero tokens is a
+        // truthful `draft_tokens: Some(0)` under `backend_mtp` -- not a
+        // `none` that pretends the drafter was never loaded.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Qr", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.spec_source_mtp = true;
+        scripted.reports_draft_counters = true;
+        scripted.reported_draft_counters = Some(DraftCounters {
+            offered: 0,
+            accepted: 0,
+        });
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded_with_plan(
+            backend,
+            record.clone(),
+            SpeculativePlan::backend_managed(SpecSource::BackendMtp),
+        ));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(
+            row.spec_source.as_deref(),
+            Some("backend_mtp"),
+            "the declared mechanism, not the counter activity"
+        );
+        assert_eq!(
+            row.draft_tokens,
+            Some(0),
+            "reported zero is a zero, not an unknown"
+        );
+        assert_eq!(row.draft_accepted, Some(0));
+        assert_eq!(
+            row.draft_acceptance_rate, None,
+            "no offered tokens: the rate is None, never a 0/0 divide"
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn row_serialization_never_renders_claimed_as_verified() {
+        // lossless_claimed is metadata for the panel, not a quality claim;
+        // spec_lossless_verified is the only field the UI may render as a
+        // fact. A claimed-but-unverified row serializes with the claim set
+        // and the verification null -- grey "unverified", never green.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Rs", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.spec_source_mtp = true;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded_with_plan(
+            backend,
+            record.clone(),
+            SpeculativePlan {
+                lossless_claimed: true,
+                lossless_verified: None,
+                ..SpeculativePlan::dont_care()
+            },
+        ));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(
+            row.spec_lossless,
+            Some(true),
+            "the claim is recorded as the claim"
+        );
+        assert_eq!(
+            row.spec_lossless_verified, None,
+            "no verification record: the panel shows unverified, never green"
+        );
+        let serialized = serde_json::to_value(&row).unwrap();
+        assert_eq!(serialized["spec_lossless"], serde_json::json!(true));
+        assert_eq!(serialized["spec_lossless_verified"], serde_json::Value::Null);
 
         cleanup(state, &db_path);
     }

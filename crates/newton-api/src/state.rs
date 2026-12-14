@@ -3152,16 +3152,38 @@ impl AppState {
         }
         let mut config = config;
         config.cancel = Some(startup.clone());
+        let capabilities = backend.capabilities();
         let separate_draft =
-            draft_resolution.is_some() && backend.capabilities().draft_model_separate_process;
+            draft_resolution.is_some() && capabilities.draft_model_separate_process;
+        // The in-process draft goes to the target's own command line: one
+        // process tree, the target's force_stop covers the draft. The
+        // drafter is the registry-resolved artifact path -- verified against
+        // its SHA-256 at admission -- never a loose path.
+        let in_process_draft = draft_resolution.is_some()
+            && !separate_draft
+            && capabilities.draft_model_in_process;
+        if in_process_draft {
+            let resolution = draft_resolution.as_ref().expect("a draft resolution");
+            let requested = requested_speculative.as_ref().expect("a requested plan");
+            config.extra.insert(
+                "newton.draft_model_path".to_string(),
+                json!(resolution.artifact.path.clone()),
+            );
+            config.extra.insert(
+                "newton.draft_max_tokens".to_string(),
+                json!(u64::from(requested.max_draft_tokens)),
+            );
+        }
         let mut draft_config = match (&draft_resolution, &requested_speculative) {
-            (Some(resolution), Some(requested)) => Some(self.build_draft_config(
-                &resolution.artifact,
-                requested,
-                plan.threads,
-                strict_verify,
-                Some(startup.clone()),
-            )),
+            (Some(resolution), Some(requested)) if !in_process_draft => {
+                Some(self.build_draft_config(
+                    &resolution.artifact,
+                    requested,
+                    plan.threads,
+                    strict_verify,
+                    Some(startup.clone()),
+                ))
+            }
             _ => None,
         };
         let mut draft_handle: Option<ModelHandle> = None;
@@ -5963,6 +5985,7 @@ mod tests {
             mlock: false,
             no_thinking: false,
             pid_ledger: None,
+            speculative_dflash2: false,
         }));
         let mut backends = BackendRegistry::new();
         backends.register(backend);
@@ -6058,6 +6081,170 @@ mod tests {
         assert!(!pid_alive(child), "the backend child must be gone");
         assert!(!port_open(parent_port), "the backend port must be closed");
         assert!(!port_open(child_port), "the child port must be closed");
+
+        drop(state);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn engine_off_with_dflash2_inprocess_stops_the_single_tree() {
+        // In-process DFlash2: the drafter rides the target's own command
+        // line (--model-draft with --spec-type draft-dflash2), so there is
+        // one process tree and the target's force_stop covers the draft.
+        // The load carries the draft plan, the ready file proves the flags
+        // were actually sent, and engine off ends the tree.
+        let helper = helper_binary();
+        assert!(
+            helper.exists(),
+            "the stubborn backend helper must be built: {}",
+            helper.display()
+        );
+        let port = free_port();
+        let backend = Arc::new(LlamaCppBackend::new(LlamaCppConfig {
+            program: helper.clone(),
+            port,
+            gpu: LlamaGpu::None,
+            device: None,
+            no_mmap: false,
+            mlock: false,
+            no_thinking: false,
+            pid_ledger: None,
+            speculative_dflash2: true,
+        }));
+        let mut backends = BackendRegistry::new();
+        backends.register(backend);
+
+        let db_path = test_dir().join(format!(
+            "newton-api-dflash2-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        // The target and the drafter share a tokenizer family: the draft
+        // compatibility check refuses a vocab mismatch, as it should.
+        let target_path = temp_tokenizer_gguf("dflash2-target", &["a", "b", "c"]);
+        let record = store.import_gguf(&target_path).unwrap();
+        // The drafter is the registry-resolved artifact, referenced by id
+        // and verified against its SHA-256 at admission. The draft window is
+        // left unset so the wiring's default (4) is what reaches the flags.
+        let draft_path = temp_tokenizer_gguf("dflash2-draft", &["a", "b", "c"]);
+        let draft = store.import_gguf(&draft_path).unwrap();
+        let state = AppState::new(test_hardware(), backends, store, None);
+        let draft_plan = SpeculativePlan {
+            intent: SpeculativeIntent::Enabled,
+            draft_artifact_id: Some(format!("sha256:{}", draft.sha256)),
+            draft_artifact_sha256: Some(draft.sha256.clone()),
+            draft_variant_id: None,
+            draft_tokenizer_identity: draft.tokenizer.clone(),
+            draft_ngl: 0,
+            draft_ctx: 512,
+            max_draft_tokens: 0,
+            acceptance_policy: AcceptancePolicy::Greedy,
+            fallback_allowed: false,
+            spec_source: None,
+            lossless_claimed: false,
+            lossless_verified: None,
+            deterministic_at_temp_zero: false,
+        };
+        let loaded = state
+            .load_model_with_speculative(
+                record.clone(),
+                Profile::Balanced,
+                None,
+                false,
+                Some(draft_plan),
+            )
+            .await
+            .expect("the dflash2 load proceeds against the declared build");
+        assert_eq!(loaded.backend_name, "llama.cpp");
+        assert!(loaded.draft_handle.is_none(), "in-process: no second load");
+
+        let ready_path = helper
+            .parent()
+            .expect("the helper has a directory")
+            .join(format!("newton-stubborn-{port}.ready"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let ready_text = loop {
+            if let Ok(text) = std::fs::read_to_string(&ready_path) {
+                if text.contains("READY") {
+                    break text;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper must write its READY line: {}",
+                ready_path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            ready_text.contains("--model-draft"),
+            "the drafter reached the command line: {ready_text}"
+        );
+        // The ready file prints the argv in Rust's Debug format: each flag
+        // and value is its own quoted element, so the pairs are matched
+        // element-wise, not as a space-joined string.
+        assert!(
+            ready_text.contains("\"--spec-type\"") && ready_text.contains("\"draft-dflash2\""),
+            "the DFlash2 spec type was sent: {ready_text}"
+        );
+        assert!(
+            ready_text.contains("\"--spec-draft-n-max\"") && ready_text.contains("\"4\""),
+            "the unset window gets the default 4: {ready_text}"
+        );
+
+        let (parent_pid, _child, _, _) =
+            read_ready(&ready_path).expect("the ready file carries the pids");
+        let _guard = ProcessTreeGuard {
+            pids: [parent_pid, 0],
+            files: vec![ready_path.clone()],
+        };
+
+        let outcome_id = state
+            .models
+            .start_plan_outcome(&PlanOutcomeStart {
+                plan_signature: "stuck:model1".into(),
+                model_id: Some(record.id),
+                variant_id: None,
+                stage: OutcomeStage::Inference,
+                artifact_id: Some(format!("sha256:{}", record.sha256)),
+                expected_sha256: Some(record.sha256.clone()),
+                moe_plan_id: None,
+                moe_cap_reason: None,
+                started_at: 100,
+            })
+            .unwrap();
+        let token = CancellationToken::new();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        state.register_generation(
+            outcome_id,
+            token.clone(),
+            Arc::new(crate::terminal::TerminalResolver::new()),
+            abandoned,
+        );
+        state.set_engine_off_timeout(Duration::from_millis(100));
+
+        let report = state.engine_off().await.unwrap();
+        assert_eq!(report["state"], "off");
+        assert!(state.loaded.read().await.is_none());
+
+        let outcomes = state.models.list_plan_outcomes(10).unwrap();
+        let row = outcomes
+            .iter()
+            .find(|row| row.id == outcome_id)
+            .expect("the stuck run must still have a row");
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error_kind.as_deref(), Some("interrupted_by_engine_off"));
+
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while pid_alive(parent_pid) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!pid_alive(parent_pid), "the engine must be gone");
+        }
 
         drop(state);
         let _ = std::fs::remove_file(&db_path);

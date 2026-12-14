@@ -1075,6 +1075,45 @@ because the engine's flags do not mean what they say:
   `prompt_tokens`, `max_new`, `context`, `tokens_to_cut` -- the same
   shape as the admission `context_overflow` body, so an agent retries
   the same way. The engine's own ERR is the backstop, not the contract.
+- **The DFlash2 wiring is in-process, registry-resolved, and
+  default-windowed.** The drafter is a registered artifact referenced by
+  id and verified against its SHA-256 at admission (typed
+  `draft_artifact_mismatch` on a hash change); the resolved path goes to
+  the same llama-server process as `--model-draft <path>` with
+  `--spec-type draft-dflash2` -- one process tree, the target's
+  force_stop covers the draft. The backend declares
+  `draft_model_in_process` only when its configured build supports the
+  flags; a build without them is refused at admission, never silently
+  draft-less. `max_draft_tokens` unset means the wiring sends
+  `--spec-draft-n-max 4` -- the runtime's MTP `--spec 4` measurement --
+  and the plan records what it sent, so autotune can separate "slow
+  because the window" from "slow because the model".
+- **`spec_source` records the declared mechanism, not the counter
+  activity.** Three row states: mechanism inactive (`none`, counters
+  unreported), mechanism active with zero drafts this turn
+  (`backend_mtp`/`backend_dflash2` with `draft_tokens: Some(0)`), and
+  active with drafts (`Some(N)`, N > 0). "Zero drafts -> none" would
+  lie about a loaded drafter; the engine's own declaration (the load's
+  flags, the in-target source) is the observation, the counters are the
+  turn's activity, and the acceptance rate stays `None` when nothing
+  was offered -- never a 0/0 divide. Test:
+  `spec_source_reflects_mechanism_not_counter_activity`.
+- **`lossless_claimed` is panel metadata; `spec_lossless_verified` is
+  the only lossless field a UI may render as a fact.** The row carries
+  the verification record as JSON (what was verified, when, on which
+  build) or null -- and null renders as unverified, never green. Test:
+  `row_serialization_never_renders_claimed_as_verified`.
+- **The lifecycle test is the HTTP stub, in the standard suite.**
+  `engine_off_with_dflash2_inprocess_stops_the_single_tree` runs the
+  stubborn helper in its HTTP mode as the llama-server stand-in, proves
+  the draft flags from the helper's own argv record (the ready file now
+  carries the spawner's argv -- the harness rule, engine side), and
+  asserts engine off ends the single tree with
+  `interrupted_by_engine_off` on the row. The integration-only real
+  `llama-server` test (a 4-token drafter, real `--model-draft`
+  acceptance, real SIGKILL tree death) is deferred until a
+  DFlash2-capable build is installed -- mainline b12977 predates the
+  PR, and the stub cannot prove what the real binary accepts.
 - **The measurement-harness rule, earned the hard way.** This session
   caught six "the tool did not do what it said" failures by live test
   and none by review: the CPU deploy with `--llama-cuda`, the router's

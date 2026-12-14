@@ -154,14 +154,17 @@ fn hold_port(port: u16, parent_port: u16) {
 fn serve(port: u16, child_pid: u32, child_port: u16, alias: String) {
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the backend port");
     let alias = std::sync::Arc::new(alias);
+    // The argv rides on the ready file so a test can prove which flags the
+    // spawner actually sent -- the measurement-harness rule, engine side.
     let _ = std::fs::write(
         ready_file(port),
         format!(
-            "READY parent_pid={} child_pid={} parent_port={} child_port={}\n",
+            "READY parent_pid={} child_pid={} parent_port={} child_port={}\nargs {:?}\n",
             std::process::id(),
             child_pid,
             port,
-            child_port
+            child_port,
+            std::env::args().skip(1).collect::<Vec<_>>()
         ),
     );
     for stream in listener.incoming() {

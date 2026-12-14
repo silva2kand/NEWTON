@@ -82,6 +82,12 @@ pub struct BackendCapabilities {
     /// loads and stops the draft separately from the target. Default false.
     #[serde(default)]
     pub draft_model_separate_process: bool,
+    /// The backend can run the draft model inside the target's own process
+    /// (llama.cpp `--model-draft` with `--spec-type draft-dflash2`): one
+    /// process tree, the target's force_stop covers the draft. Default
+    /// false; declared only when the configured build supports the flags.
+    #[serde(default)]
+    pub draft_model_in_process: bool,
     #[serde(default)]
     pub vision: bool,
     #[serde(default)]
@@ -153,6 +159,7 @@ impl Default for BackendCapabilities {
             spec_disabled_honored: false,
             reports_draft_counters: false,
             draft_model_separate_process: false,
+            draft_model_in_process: false,
             vision: false,
             audio: false,
             embeddings: false,

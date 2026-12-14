@@ -47,6 +47,12 @@ pub struct LlamaCppConfig {
     pub no_thinking: bool,
     /// Where to record the child PID, so a crash leaves a known owner.
     pub pid_ledger: Option<PathBuf>,
+    /// The configured llama-server build supports in-process speculative
+    /// decoding (`--model-draft` with `--spec-type draft-dflash2`, the
+    /// DFlash2 PR). Default false: a build without the flags must never
+    /// claim it, and a wrong build fails at spawn with the engine's own
+    /// error, not a silent no-draft run.
+    pub speculative_dflash2: bool,
 }
 
 impl Default for LlamaCppConfig {
@@ -62,6 +68,7 @@ impl Default for LlamaCppConfig {
             mlock: false,
             no_thinking: false,
             pid_ledger: None,
+            speculative_dflash2: false,
         }
     }
 }
@@ -639,12 +646,15 @@ impl InferenceBackend for LlamaCppBackend {
             moe_expert_cache_accounting: false,
             // Refusal behaviour comes from the weights, not a runtime switch.
             refusal_control: false,
-            speculative_decoding: false,
-            // Mainline llama.cpp takes a flag that really disables drafting,
-            // and this path reports no draft counters today.
+            speculative_decoding: self.config.speculative_dflash2,
+            // Mainline llama.cpp takes a flag that really disables drafting.
             spec_disabled_honored: true,
+            // The OpenAI-compatible API does not report draft counters in
+            // this path: the row's draft fields stay None until it does,
+            // and the spec_source records the declared mechanism.
             reports_draft_counters: false,
             draft_model_separate_process: false,
+            draft_model_in_process: self.config.speculative_dflash2,
             vision: false,
             audio: false,
             embeddings: false,
@@ -1359,6 +1369,31 @@ fn extra_server_args(backend: &LlamaCppConfig, load: &ModelLoadConfig) -> Vec<St
         // know it ignores the keyword.
         args.push("--chat-template-kwargs".to_string());
         args.push("{\"enable_thinking\":false}".to_string());
+    }
+    // In-process DFlash2: the drafter is a registry-resolved artifact path
+    // (verified at admission), passed to the same llama-server process. The
+    // draft window is the autotune-visible dial -- verifying 1 + n draft
+    // tokens activates more distinct experts per step on a 256-expert MoE,
+    // so a large window can slow prefill. The default 4 matches the
+    // runtime's MTP --spec 4 measurement, and the load config records what
+    // was sent.
+    if let Some(draft_path) = load
+        .extra
+        .get("newton.draft_model_path")
+        .and_then(serde_json::Value::as_str)
+    {
+        args.push("--model-draft".to_string());
+        args.push(draft_path.to_string());
+        args.push("--spec-type".to_string());
+        args.push("draft-dflash2".to_string());
+        let max_draft = load
+            .extra
+            .get("newton.draft_max_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value > 0)
+            .unwrap_or(4);
+        args.push("--spec-draft-n-max".to_string());
+        args.push(max_draft.to_string());
     }
     args
 }
