@@ -1418,11 +1418,28 @@ layout (STRA magic), not what this engine serves.
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
   high-offload decode number needs strata-q4-lite stopped, which is the
   operator's call while DSH lives on it.
-- **Phase 1.5's environment is chosen: WSL2 with a ~16 GB memory limit**,
-  the model on a different volume from the VM's cache. WSL2 is present
-  on this machine (Ubuntu, version 2); 16 GB < 24.4 GB is the fact that
-  makes a cold read real. The A5000-native run with the card freed stays
-  a warm/warm measurement and does not carry the criterion.
+- **Phase 1.5's environment is chosen and measured: RAMMap Empty
+  Standby.** The earlier WSL2 plan was wrong on the evidence: the only
+  strata-poly build is the Windows binary (no Linux build exists
+  anywhere under `D:\AI\polystrata`), so a WSL2 memory limit cannot
+  reach the Windows process's page cache -- running the measurement
+  inside WSL2 would be another warm/warm pair. The purge is
+  `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
+  verified runnable from a non-elevated shell (exit 0, no admin
+  prompt). `cold_verified` per cold run requires all three conditions:
+  the purge exits 0; free physical RAM after the purge is at least
+  `total_artifact_bytes` (24,474,366,240); the model shard mtimes are
+  unchanged. The measured record (docs/ops/phase15-ttft-2026-12-14.json,
+  tools/phase15_ttft.py, six alternating runs cold/warm against the real
+  pack, 2048-token prompt, MAX_NEW 64): TTFT cold 6780/6409/5974 ms,
+  warm 5591/6029/6299 ms, cold median 6409 ms, warm median 6029 ms,
+  ratio 1.063 -- `median(cold) <= 2 x median(warm)` passes with
+  `cold_verified: true` on all three cold runs (free RAM 44.7-45.5 GiB
+  after each purge). Caveat kept in the record: the card was held
+  (vram_free_at_load 0 MiB, residency 0.69-0.78), so the runs measure
+  this machine's held-card regime; the fair high-offload decode number
+  still waits on strata-q4-lite stopping in a DSH-idle window, with
+  0/40 at 1.34 tok/s standing as the honest lower bound.
 
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
@@ -1516,8 +1533,25 @@ layout (STRA magic), not what this engine serves.
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
   high-offload decode number needs strata-q4-lite stopped, which is the
   operator's call while DSH lives on it.
-- **Phase 1.5's environment is chosen: WSL2 with a ~16 GB memory limit**,
-  the model on a different volume from the VM's cache. WSL2 is present
-  on this machine (Ubuntu, version 2); 16 GB < 24.4 GB is the fact that
-  makes a cold read real. The A5000-native run with the card freed stays
-  a warm/warm measurement and does not carry the criterion.
+- **Phase 1.5's environment is chosen and measured: RAMMap Empty
+  Standby.** The earlier WSL2 plan was wrong on the evidence: the only
+  strata-poly build is the Windows binary (no Linux build exists
+  anywhere under `D:\AI\polystrata`), so a WSL2 memory limit cannot
+  reach the Windows process's page cache -- running the measurement
+  inside WSL2 would be another warm/warm pair. The purge is
+  `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
+  verified runnable from a non-elevated shell (exit 0, no admin
+  prompt). `cold_verified` per cold run requires all three conditions:
+  the purge exits 0; free physical RAM after the purge is at least
+  `total_artifact_bytes` (24,474,366,240); the model shard mtimes are
+  unchanged. The measured record (docs/ops/phase15-ttft-2026-12-14.json,
+  tools/phase15_ttft.py, six alternating runs cold/warm against the real
+  pack, 2048-token prompt, MAX_NEW 64): TTFT cold 6780/6409/5974 ms,
+  warm 5591/6029/6299 ms, cold median 6409 ms, warm median 6029 ms,
+  ratio 1.063 -- `median(cold) <= 2 x median(warm)` passes with
+  `cold_verified: true` on all three cold runs (free RAM 44.7-45.5 GiB
+  after each purge). Caveat kept in the record: the card was held
+  (vram_free_at_load 0 MiB, residency 0.69-0.78), so the runs measure
+  this machine's held-card regime; the fair high-offload decode number
+  still waits on strata-q4-lite stopping in a DSH-idle window, with
+  0/40 at 1.34 tok/s standing as the honest lower bound.
