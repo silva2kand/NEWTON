@@ -28,6 +28,11 @@ struct Args {
     llama_mlock: bool,
     llama_no_mmap: bool,
     llama_no_thinking: bool,
+    /// The configured llama-server build supports in-process DFlash2
+    /// drafting (`--model-draft` with `--spec-type draft-dflash2`). Set by
+    /// the deploy flag when the build carries the speculative PR; a build
+    /// without it never claims the capability.
+    llama_speculative_dflash2: bool,
     strict_verify: bool,
     model: Option<PathBuf>,
     profile: Profile,
@@ -53,6 +58,7 @@ impl Default for Args {
             llama_mlock: false,
             llama_no_mmap: false,
             llama_no_thinking: false,
+            llama_speculative_dflash2: false,
             strict_verify: false,
             model: None,
             profile: Profile::Balanced,
@@ -122,6 +128,7 @@ async fn main() -> Result<()> {
             mlock: args.llama_mlock,
             no_thinking: args.llama_no_thinking,
             pid_ledger: Some(ledger),
+            speculative_dflash2: args.llama_speculative_dflash2,
         });
         tracing::info!(
             program = %program.display(),
@@ -298,6 +305,7 @@ fn parse_args() -> Result<Args> {
                     .with_context(|| format!("invalid llama port '{value}'"))?;
             }
             "--llama-cuda" => set_llama_gpu(&mut args, LlamaGpu::Cuda)?,
+            "--llama-speculative-dflash2" => args.llama_speculative_dflash2 = true,
             "--llama-vulkan" => set_llama_gpu(&mut args, LlamaGpu::Vulkan)?,
             "--llama-device" => {
                 args.llama_device = Some(
