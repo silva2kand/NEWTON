@@ -242,5 +242,5 @@
   },
   "io_signal_note": "TTFT is measured from GEN send, so engine startup and model load are outside it. The cold-read cost shows in load_seconds instead: cold 54.56/27.99/26.38 s vs warm 10.78/10.78/10.11 s.",
   "driver_criterion_output_kept": "median(cold) 6409 ms <= 2 x median(warm) 6029 ms = 12058 ms: PASS (driver output; superseded by the regime mismatch above)",
-  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: the engine's expert arena measured 320-384 MiB in six runs and 690 MiB in one while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
 }

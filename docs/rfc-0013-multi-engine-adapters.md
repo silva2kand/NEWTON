@@ -1613,8 +1613,9 @@ card-state differential is an observation rather than a demonstrated cause.
 Record: docs/ops/paired-card-experiment-2026-12-14.json.
 
 Not closed, and not to be claimed: decode improvement. The expert arena on
-this build is 320-384 MiB on the paired runs while the artifact is 24.5 GB,
-so the tier is not engaged at a size that matters. Decode across seven
+this build measured 320-384 MiB across the six paired runs and 690 MiB on
+one, so at 2-4% of the artifact the tier is not engaged at a size that
+matters. Decode across seven
 same-configuration runs spans 1.25-6.77 tok/s, a 5.4x within-configuration
 spread, so no cross-state and no cross-harness decode comparison is
 trustworthy -- which is why the earlier 1.63x ratio, the "tier doubles

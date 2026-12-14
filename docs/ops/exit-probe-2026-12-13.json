@@ -356,5 +356,5 @@
     "context_rule": "typed ERR: 'prompt (4096 tokens) + max_new (8) exceeds the context (4096)' -- the engine requires prompt + max_new <= context; the adapter's gen_with must respect this or map the ERR",
     "probe_prompt": "2048 tokens at --max-context 4096 (4096 impossible under the context rule)"
   },
-  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: the engine's expert arena measured 320-384 MiB in six runs and 690 MiB in one while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
 }

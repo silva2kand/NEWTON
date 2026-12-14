@@ -744,7 +744,7 @@
     }
   },
   "method": "same probe engine, same flags (--max-context 4096, no plan: the engine places its own elastic expert cache), same 2048-token prompt, MAX_NEW 64. Card state is the only variable: 'free' = strata's model evicted (nvidia-smi used 2555 MiB before each run), 'held' = strata's model resident via a one-token API request before each run (used 13610-13622 MiB). Every run records nvidia-smi sampled peak/min free, the engine's own VRAM pressure guard line from stderr, expert residency with its basis, TTFT and decode.",
-  "guard_line_reading": "the guard line is identical in both card states (dxgi ~12954-12992/4176 MiB, cuda_free 0 MiB, arena 320-384 MiB, vpool 0, released 0). Note that dxgi_used includes the engine's own elastic allocation, so the line measures that engine's decision, not the pre-existing foreign holder; cuda_free reads 0 under WDDM in both states.",
+  "guard_line_reading": "the guard line reads the same way in both card states (dxgi ~12954-12992/4176 MiB, cuda_free 0 MiB, vpool 0, released 0) while its arena alternates 320/384 MiB across the six paired runs. dxgi_used includes the engine's own elastic allocation, so the line measures that engine's decision, not the pre-existing foreign holder's state; cuda_free reads 0 under WDDM in both states, which is why the arena sits at its floor there and rose to 690 MiB on the one run that read cuda_free=1001 MiB.",
   "finding": "the engine reclaims the whole card in both states: peak used is 15915-16143 MiB in every run, including the three where strata held 13.6 GiB at spawn. So steady-state occupancy is the same and the card state's real cost shows at load, not in decode.",
   "cost_of_a_contested_card": {
     "ready_seconds": {
@@ -788,7 +788,7 @@
     "self_test": "tools/exit_probe.py --self-test still passes both probes (gen_sent proven, stall bounded)"
   },
   "wddm_spill_check": "cannot answer the paging question: the three fair-decode runs produced no plan_outcomes rows (they ran the probe engine directly, not through newtond), and newton-live-registration.db holds only two rows, both layers0/40. The check is also gated on plan.claim.vram_bytes > 0, so an all-RAM plan could never trip it. It has never fired on this path.",
-  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged.",
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: the engine's expert arena measured 320-384 MiB in six runs and 690 MiB in one while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged.",
   "field_verification_run": {
     "when": "2026-12-14T11:25Z, after the field rename and the elastic-paging check",
     "what": "one run to prove the new fields populate and the paging check fires",
