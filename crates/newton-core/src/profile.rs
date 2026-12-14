@@ -34,6 +34,46 @@ pub enum ModelVariant {
     },
 }
 
+/// The refusal posture a profile declares. It is descriptive intent, never
+/// an engine switch and never a measured fact: enforcement rides on a
+/// backend's declared capabilities, and the compliance numbers live on the
+/// artifact as `RefusalMeasurement` records, not here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalPolicy {
+    /// The weights answer as they were trained.
+    #[default]
+    Native,
+    /// Refusals are softened by prompt or template work on native weights.
+    Softened,
+    /// The profile runs abliterated weights.
+    Abliterated,
+    /// Refusal behaviour is steered at runtime; deferred until a backend
+    /// declares support for it.
+    RuntimeSteering,
+}
+
+impl RefusalPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Softened => "softened",
+            Self::Abliterated => "abliterated",
+            Self::RuntimeSteering => "runtime_steering",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "native" => Some(Self::Native),
+            "softened" => Some(Self::Softened),
+            "abliterated" => Some(Self::Abliterated),
+            "runtime_steering" => Some(Self::RuntimeSteering),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GenerationSettings {
     #[serde(default)]
@@ -85,6 +125,10 @@ pub struct ModelProfile {
     pub metadata: BTreeMap<String, Value>,
     #[serde(default)]
     pub tool_permissions: Vec<String>,
+    /// The declared refusal posture. Descriptive only: a compliance number
+    /// never appears on a profile -- measurements live on the artifact.
+    #[serde(default)]
+    pub refusal_policy: RefusalPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,6 +257,7 @@ mod tests {
             runtime: RuntimeSettings::default(),
             metadata: BTreeMap::new(),
             tool_permissions: Vec::new(),
+            refusal_policy: RefusalPolicy::Native,
         }
     }
 

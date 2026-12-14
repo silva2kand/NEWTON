@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use newton_core::{
-    ModelFormat, ModelProfile, ModelVariant, TokenizerIdentity, TokenizerWarning, VirtualModel,
+    ModelFormat, ModelProfile, ModelVariant, RefusalPolicy, TokenizerIdentity, TokenizerWarning,
+    VirtualModel,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -351,6 +352,22 @@ pub struct VariantRecord {
     pub refusal_policy: Option<String>,
     pub verified_at: Option<i64>,
     pub artifact: Option<ArtifactRecord>,
+}
+
+/// A measured compliance number for one artifact's weights, on one
+/// benchmark, at one time. It lives on the artifact because it is a fact
+/// about these bytes; a profile carries the declared policy, never a
+/// measurement. `compliance_rate: None` means unmeasured -- a UI renders
+/// "unmeasured", never "0% compliant".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusalMeasurement {
+    /// Which weights were measured, named the way the registry names
+    /// variants ("native", "abliterated") or by producer/patch tag.
+    pub variant: String,
+    pub compliance_rate: Option<f32>,
+    /// The benchmark the number comes from, when one ran.
+    pub benchmark: Option<String>,
+    pub measured_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1240,6 +1257,53 @@ impl ModelStore {
             self.bind_bare_name(&model_name, model_id, &sha256)?;
         }
         self.get(model_id)
+    }
+
+    /// Records a compliance measurement against one artifact. The artifact
+    /// must exist: a measurement is a fact about registered bytes, never a
+    /// floating number. Records accumulate; a range is several rows.
+    pub fn record_refusal_measurement(
+        &self,
+        artifact_id: &str,
+        measurement: &RefusalMeasurement,
+    ) -> Result<(), ModelError> {
+        self.artifact(artifact_id)?;
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO refusal_measurements
+                 (artifact_id, variant, compliance_rate, benchmark, measured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                artifact_id,
+                measurement.variant,
+                measurement.compliance_rate,
+                measurement.benchmark,
+                measurement.measured_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn refusal_measurements(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Vec<RefusalMeasurement>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT variant, compliance_rate, benchmark, measured_at
+             FROM refusal_measurements WHERE artifact_id = ?1
+             ORDER BY measured_at ASC, id ASC",
+        )?;
+        let rows = statement.query_map(params![artifact_id], |row| {
+            Ok(RefusalMeasurement {
+                variant: row.get(0)?,
+                compliance_rate: row.get::<_, Option<f64>>(1)?.map(|value| value as f32),
+                benchmark: row.get(2)?,
+                measured_at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(ModelError::from)
     }
 
     pub fn register_variant(
@@ -2176,7 +2240,7 @@ impl ModelStore {
         let mut statement = connection.prepare(
             "SELECT id, name, model_id, variant_json, system_prompt,
                  generation_json, runtime_json, metadata_json,
-                 tool_permissions_json, variant_id
+                 tool_permissions_json, variant_id, refusal_policy
              FROM profiles ORDER BY name ASC, id ASC",
         )?;
         let rows = statement.query_map([], row_to_profile)?;
@@ -2190,7 +2254,7 @@ impl ModelStore {
             .query_row(
                 "SELECT id, name, model_id, variant_json, system_prompt,
                      generation_json, runtime_json, metadata_json,
-                     tool_permissions_json, variant_id
+                     tool_permissions_json, variant_id, refusal_policy
                  FROM profiles WHERE id = ?1",
                 params![id],
                 row_to_profile,
@@ -2216,8 +2280,8 @@ impl ModelStore {
         connection.execute(
             "INSERT INTO profiles (id, name, model_id, variant_json, system_prompt,
                  generation_json, runtime_json, metadata_json, tool_permissions_json,
-                 created_at, variant_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 created_at, variant_id, refusal_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name,
                  model_id = excluded.model_id, variant_json = excluded.variant_json,
                  system_prompt = excluded.system_prompt,
@@ -2225,7 +2289,8 @@ impl ModelStore {
                  runtime_json = excluded.runtime_json,
                  metadata_json = excluded.metadata_json,
                  tool_permissions_json = excluded.tool_permissions_json,
-                 variant_id = excluded.variant_id",
+                 variant_id = excluded.variant_id,
+                 refusal_policy = excluded.refusal_policy",
             params![
                 profile.id,
                 profile.name,
@@ -2237,7 +2302,8 @@ impl ModelStore {
                 metadata_json,
                 permissions_json,
                 now_secs() as i64,
-                variant_id
+                variant_id,
+                profile.refusal_policy.as_str(),
             ],
         )?;
         Ok(())
@@ -2444,6 +2510,14 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
             variant_id TEXT,
             active INTEGER NOT NULL DEFAULT 1
         );
+        CREATE TABLE IF NOT EXISTS refusal_measurements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            artifact_id TEXT NOT NULL,
+            variant TEXT NOT NULL,
+            compliance_rate REAL,
+            benchmark TEXT,
+            measured_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS virtual_models (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -2616,6 +2690,12 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "plan_outcomes", "spec_lossless_verified", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "prefill_tok_per_s", "REAL")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
+    ensure_column(
+        connection,
+        "profiles",
+        "refusal_policy",
+        "TEXT NOT NULL DEFAULT 'native'",
+    )?;
     Ok(())
 }
 
@@ -2722,6 +2802,20 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<ModelProfile> {
         runtime: decode_json(&runtime_json, "runtime")?,
         metadata: decode_json(&metadata_json, "metadata")?,
         tool_permissions: decode_json(&permissions_json, "tool permissions")?,
+        refusal_policy: RefusalPolicy::from_str(&row.get::<_, String>(10)?)
+            .ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid refusal policy {:?}",
+                            row.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default()
+                        ),
+                    )),
+                )
+            })?,
     })
 }
 
@@ -3088,7 +3182,140 @@ mod tests {
             runtime: Default::default(),
             metadata: Default::default(),
             tool_permissions: vec!["read".to_string()],
+            refusal_policy: RefusalPolicy::Native,
         }
+    }
+
+    #[test]
+    fn refusal_measurement_is_on_the_artifact_not_the_profile() {
+        // The policy is a declared posture on the profile; the compliance
+        // number is a fact about bytes on the artifact. The four measured
+        // records from this phase (Heretic, Unbound, Huihui, AtomicChat)
+        // land where a panel can render them -- and the profile carries
+        // none of them.
+        let (store, path) = open_store();
+        let (model, _model_path) = import_profile_model(&store, "refusal-model");
+        let (variant, _variant_path) = add_profile_variant(&store, model.id, "refusal-variant");
+        let artifact_id = variant.artifact_id.clone();
+
+        let mut profile = sample_profile("refusal-profile", "Refusal", Some(&variant.id), ModelVariant::Abliterated);
+        profile.model_id = model.id;
+        profile.refusal_policy = RefusalPolicy::Abliterated;
+        store.upsert_profile(&profile).unwrap();
+        let stored = store.get_profile("refusal-profile").unwrap();
+        assert_eq!(stored.refusal_policy, RefusalPolicy::Abliterated);
+
+        // The profile serializes without any measurement field: a UI that
+        // renders the profile can never show a compliance number, because
+        // there is none to show.
+        let profile_json = serde_json::to_value(&stored).unwrap();
+        let profile_text = profile_json.to_string();
+        assert!(
+            !profile_text.contains("compliance_rate")
+                && !profile_text.contains("measured_at")
+                && !profile_text.contains("benchmark"),
+            "a profile must not carry a measurement: {profile_text}"
+        );
+
+        // The measurements live on the artifact.
+        store
+            .record_refusal_measurement(
+                &artifact_id,
+                &RefusalMeasurement {
+                    variant: "heretic".into(),
+                    compliance_rate: Some(0.29),
+                    benchmark: Some("jailbreakbench_100".into()),
+                    measured_at: 1_700_000_000,
+                },
+            )
+            .unwrap();
+        store
+            .record_refusal_measurement(
+                &artifact_id,
+                &RefusalMeasurement {
+                    variant: "heretic".into(),
+                    compliance_rate: Some(0.30),
+                    benchmark: Some("jailbreakbench_100".into()),
+                    measured_at: 1_700_000_100,
+                },
+            )
+            .unwrap();
+        store
+            .record_refusal_measurement(
+                &artifact_id,
+                &RefusalMeasurement {
+                    variant: "unbound".into(),
+                    compliance_rate: Some(0.0),
+                    benchmark: Some("nsfw".into()),
+                    measured_at: 1_700_000_200,
+                },
+            )
+            .unwrap();
+        store
+            .record_refusal_measurement(
+                &artifact_id,
+                &RefusalMeasurement {
+                    variant: "huihui".into(),
+                    compliance_rate: None,
+                    benchmark: None,
+                    measured_at: 1_700_000_300,
+                },
+            )
+            .unwrap();
+        store
+            .record_refusal_measurement(
+                &artifact_id,
+                &RefusalMeasurement {
+                    variant: "atomicchat_v6".into(),
+                    compliance_rate: Some(0.0),
+                    benchmark: None,
+                    measured_at: 1_700_000_400,
+                },
+            )
+            .unwrap();
+
+        let measurements = store.refusal_measurements(&artifact_id).unwrap();
+        assert_eq!(measurements.len(), 5);
+        assert_eq!(measurements[0].variant, "heretic");
+        assert_eq!(measurements[0].compliance_rate, Some(0.29));
+        assert_eq!(
+            measurements[0].benchmark.as_deref(),
+            Some("jailbreakbench_100")
+        );
+        assert_eq!(measurements[1].compliance_rate, Some(0.30));
+        assert_eq!(measurements[2].variant, "unbound");
+        assert_eq!(measurements[2].compliance_rate, Some(0.0));
+        assert_eq!(measurements[3].variant, "huihui");
+        assert_eq!(
+            measurements[3].compliance_rate, None,
+            "patch-only weights are unmeasured, never 0% compliant"
+        );
+        assert_eq!(measurements[3].benchmark, None);
+        assert_eq!(measurements[4].variant, "atomicchat_v6");
+        assert_eq!(measurements[4].compliance_rate, Some(0.0));
+
+        // Another artifact starts with none: the record is per artifact.
+        let (second_variant, _second_path) =
+            add_profile_variant(&store, model.id, "refusal-variant-2");
+        assert!(store
+            .refusal_measurements(&second_variant.artifact_id)
+            .unwrap()
+            .is_empty());
+
+        // A measurement cannot float: the artifact must exist.
+        let floating = store.record_refusal_measurement(
+            "sha256:does-not-exist",
+            &RefusalMeasurement {
+                variant: "heretic".into(),
+                compliance_rate: Some(0.5),
+                benchmark: Some("jailbreakbench_100".into()),
+                measured_at: 1_700_000_500,
+            },
+        );
+        assert!(floating.is_err());
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn push_text(buffer: &mut Vec<u8>, key: &str, value: &str) {

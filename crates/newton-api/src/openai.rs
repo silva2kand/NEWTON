@@ -2392,6 +2392,7 @@ mod tests {
             runtime: Default::default(),
             metadata: Default::default(),
             tool_permissions: vec![],
+            refusal_policy: newton_core::RefusalPolicy::Native,
         };
         state.models.upsert_profile(&profile).unwrap();
         state.models.archive_model(
@@ -2441,6 +2442,7 @@ mod tests {
             runtime: Default::default(),
             metadata: Default::default(),
             tool_permissions: vec![],
+            refusal_policy: newton_core::RefusalPolicy::Native,
         };
         state.models.upsert_profile(&profile).unwrap();
         state.models.archive_model(

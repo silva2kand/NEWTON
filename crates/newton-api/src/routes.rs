@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use newton_core::{
+    RefusalPolicy,
     resolve_binding, Capability, ExpertRoutingPolicy, HardwareInfo, KvOffload, ModelProfile,
     ModelVariant, PlacementPlan, PlacementRequest, ResolvedBinding, SpeculativePlan, VirtualModel,
     PROTOCOL_VERSION,
@@ -2376,6 +2377,7 @@ mod tests {
             runtime: Default::default(),
             metadata: Default::default(),
             tool_permissions: Vec::new(),
+            refusal_policy: RefusalPolicy::Abliterated,
         };
         store.upsert_profile(&profile).unwrap();
         let connection = rusqlite::Connection::open(&db_path).unwrap();

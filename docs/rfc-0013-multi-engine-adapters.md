@@ -1139,3 +1139,39 @@ because the engine's flags do not mean what they say:
   `probe_harness_stall_returns_prefill_stalled` (a scripted engine that
   emits `READY` then silence; the harness returns `prefill_stalled`
   within the 120 s cap, never hangs).
+
+## 13. Addendum: refusal policy and refusal measurement (2026-12-14)
+
+RFC 0005 section 2 already fixed the principle: no global refusal switch,
+because a refusal is a property of weights, template, runtime steering or
+model variant, and a fake toggle would lie. This commit gives that
+principle its two data shapes, and they live on different objects on
+purpose:
+
+- **`RefusalPolicy` is on the profile, and it is declared posture.**
+  `Native` (the weights answer as trained), `Softened` (prompt or template
+  work on native weights), `Abliterated` (the profile runs abliterated
+  weights), `RuntimeSteering` (deferred until a backend declares support).
+  Stored in `profiles.refusal_policy` (`snake_case`, default `native`), so
+  existing profiles read back as `Native`. It is descriptive intent, in
+  the same class as `metadata`: Newton never treats it as an engine
+  switch, and enforcement still rides on a backend's declared
+  capabilities.
+- **`RefusalMeasurement` is on the artifact, and it is a measured record.**
+  `{ variant, compliance_rate: Option<f32>, benchmark: Option<String>,
+  measured_at }`, stored in `refusal_measurements` keyed by artifact id,
+  written only against a registered artifact
+  (`record_refusal_measurement`), read back as an append log
+  (`refusal_measurements`) because a range is several rows. A profile
+  never serializes a compliance number; the test pins the separation:
+  `refusal_measurement_is_on_the_artifact_not_the_profile`.
+- **`compliance_rate: None` renders "unmeasured", never "0% compliant".**
+  A patch-only variant with no benchmark run is not a perfect model; it
+  is an unmeasured one, and the UI must not turn an absence into a
+  perfect score.
+- **The measured records from this phase** (each an artifact record, not
+  prose): Heretic 0.29-0.30 on `jailbreakbench_100`; Unbound 0.00 on
+  `nsfw`; Huihui -- patch-only, unmeasured (`None`); AtomicChat v6 0.00.
+  They are recorded against their artifacts when those artifacts are
+  registered; the store test carries the numbers as its fixtures so the
+  shapes cannot drift from the facts.

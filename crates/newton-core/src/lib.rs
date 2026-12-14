@@ -37,7 +37,7 @@ pub use protocol::{
 };
 pub use profile::{
     resolve_binding, Capability, CapabilityBinding, GenerationSettings, ModelProfile,
-    ModelVariant, ResolveError, ResolvedBinding, RuntimeSettings, VirtualModel,
+    ModelVariant, RefusalPolicy, ResolveError, ResolvedBinding, RuntimeSettings, VirtualModel,
 };
 pub use registry::{
     ArtifactFingerprint, ArtifactId, Metric, MetricSource, ModelArtifact, ModelId, ModelProvenance,
