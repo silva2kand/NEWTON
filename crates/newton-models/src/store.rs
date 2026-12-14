@@ -919,6 +919,27 @@ impl ModelStore {
     /// its place as `unknown_legacy`, with the date noted in its warnings.
     /// `unknown` is a write-time failure from here on, so this runs once per
     /// database and is idempotent.
+    /// One setting. The table has existed since the first schema and had no
+    /// accessor until a configuration had to survive a daemon restart.
+    pub fn setting(&self, key: &str) -> Result<Option<String>, ModelError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = statement.query([key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
     fn migrate_unknown_cancel_reasons(&self) -> Result<usize, ModelError> {
         let connection = self.lock()?;
         let ids: Vec<i64> = connection

@@ -386,6 +386,31 @@ pub type ProbeError = String;
 
 /// A fresh hardware reading. Discovery and import call this when they make
 /// fit verdicts; tests can inject a fixed reading or a typed error.
+/// A refusal that follows a peer check must say what the operator could do:
+/// which peer, on which port, and which flag would let Newton ask it. Without
+/// that the user sees `insufficient_vram` and has no next step.
+fn with_peer_yield_hints(
+    error: ApiError,
+    report: &Option<crate::peer_yield::YieldReport>,
+) -> ApiError {
+    let Some(report) = report else {
+        return error;
+    };
+    let hints = report.refusal_hints();
+    if hints.is_empty() {
+        return error;
+    }
+    error
+        .with_details([(
+            "peer_yield_hints".to_string(),
+            serde_json::json!(hints),
+        )])
+        .with_details([(
+            "peer_yield".to_string(),
+            report.row_json(),
+        )])
+}
+
 pub type HardwareProbe = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<HardwareInfo, ProbeError>> + Send>>
         + Send
@@ -3182,22 +3207,31 @@ impl AppState {
         // releases changes what "available" means before the fit check rules
         // on it. Without a configured yielder this is a no-op.
         let mut peer_yield_lines: Vec<String> = Vec::new();
+        let mut peer_yield_report: Option<crate::peer_yield::YieldReport> = None;
         if let Some(yielder) = self.peer_yielder.clone() {
+            // A swap must be judged against the reading the load will see once
+            // the old claim is released, or replacing a 12 GB model with a
+            // 15 GB one on a 16 GB card asks peers for memory that is about to
+            // be freed anyway.
             let available_now = match replacing.as_deref() {
                 Some(id) => self.scheduler.available_excluding(&planning_snapshot, id),
                 None => self.scheduler.available(&planning_snapshot),
             };
             let shortfall = crate::peer_yield::shortfall_for(
-                plan.claim.vram_bytes,
-                available_now.vram_bytes,
-                yielder.headroom_bytes(),
+                (plan.claim.vram_bytes, plan.claim.ram_bytes),
+                (available_now.vram_bytes, available_now.ram_bytes),
             );
-            if shortfall > 0 {
+            if shortfall.needs_yield() {
                 let report = yielder.yield_for(shortfall).await;
                 peer_yield_lines = report.row_warnings();
-                let freed = report.events.iter().any(|event| {
-                    event.outcome == crate::peer_yield::YieldOutcome::Yielded
-                });
+                let freed = report
+                    .events
+                    .iter()
+                    .any(|event| {
+                        event.outcome == crate::peer_yield::YieldOutcome::Unloaded
+                            && event.vram_moved
+                    });
+                peer_yield_report = Some(report);
                 if freed {
                     // Re-probe and re-plan at the freed reading: the plan's
                     // placement belongs to the card that is actually there.
@@ -3292,7 +3326,7 @@ impl AppState {
         {
             Ok(reservation) => reservation,
             Err(error) => {
-                let api_error = ApiError::from(error);
+                let api_error = with_peer_yield_hints(ApiError::from(error), &peer_yield_report);
                 attempt.reject(
                     scheduler_failure_kind(&api_error),
                     OutcomeStage::Admission,
