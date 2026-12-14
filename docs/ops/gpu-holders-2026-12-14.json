@@ -51,5 +51,29 @@
     "or let the peer yielder do it: --yield-llama-server http://127.0.0.1:8620 --yield-allow-process-stop (opt-in, not configured on the live daemon)"
   ],
   "topology_correction": "the Hermes desktop app is a client; the card is held by the Hermes ENGINE process. Quitting the app frees nothing, and reopening the app may restart the engine and retake the card.",
-  "routing_note": "connectivity is not the limit: any client can point at 8422 (Newton), 18080 (strata), 8620 (hermes engine) or 11434 (ollama). The limit is that 16 GiB holds about two of these resident models, not three."
+  "routing_note": "connectivity is not the limit: any client can point at 8422 (Newton), 18080 (strata), 8620 (hermes engine) or 11434 (ollama). The limit is that 16 GiB holds about two of these resident models, not three.",
+  "action_taken": {
+    "when": "2026-12-14T21:39Z",
+    "what": "stopped PID 51340 (the Hermes engine llama-server on port 8620, Ternary-Bonsai-2.5-27B) once, on request",
+    "gpu_before": {
+      "used_mib": 14940,
+      "free_mib": 1236
+    },
+    "gpu_after": {
+      "used_mib": 7858,
+      "free_mib": 8318
+    },
+    "freed_mib": 7074
+  },
+  "decision": {
+    "yielder_on_the_live_daemon": "off",
+    "default_path": "a one-time manual stop of the holder",
+    "reason": "a standing --yield-llama-server 8620 permission creates a ping-pong: the Hermes engine cold-starts when its app opens and retakes ~7 GiB, so every model switch becomes a kill. A single explicit stop has one consequence the user can see; a standing rule has a loop.",
+    "planned_path_if_automatic_yield_is_wanted": [
+      "a per-load consent field on the load request (allow_peer_yield: true for that call only), or",
+      "the router reading peer_yield_hints from the insufficient_vram refusal (peer, port, flag) and offering one 'unload <peer> and retry' button"
+    ],
+    "why_those_are_the_right_form": "both reuse what exists -- the refusal already carries peer_yield_hints and the yielder already identifies a peer by image and port -- so they are a request field and a UI action, not a new subsystem."
+  },
+  "after_the_stop": "free is 8318 MiB; the model the agent asked for needs ~3927 MiB weights + 1207 MiB KV at 32768 ctx = ~5134 MiB, against 8318 - 1638 headroom = 6680 MiB available, so the gate now admits it. Not loaded here: loading would replace Newton's resident Nanbeige model, which is the user's call. Reopening the Hermes desktop app may restart its engine and retake the 7 GiB."
 }

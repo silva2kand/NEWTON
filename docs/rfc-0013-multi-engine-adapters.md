@@ -1821,6 +1821,17 @@ stop-confirmation poll (both the timeout and the success), the real tree kill,
 the foreign-image refusal, both startup refusals, and both restart
 persistences.
 
+**The live decision, and why the yielder stays opt-in.** After the holder map was
+measured (docs/ops/gpu-holders-2026-12-14.json), the call was to stop the 7.07 GiB
+holder once rather than enable a standing yield for it: the Hermes engine cold-starts
+when its desktop app opens and retakes the card, so a standing permission turns every
+model switch into a kill -- a ping-pong, not a feature. The default is therefore a
+one-time manual stop of whatever holds the card, and the planned path for automatic
+yielding is a per-load consent field (`allow_peer_yield` on that request only) or a
+router reading `peer_yield_hints` from the refusal and offering one "unload <peer> and
+retry" button. Both reuse what already exists: the hint carries peer, port and flag,
+and the yielder identifies a peer by image and port.
+
 **Still open.** The per-peer settings panel is not built -- today the daemon
 flags and the settings row are the interface. Nothing observes a peer
 recovering on its own; that is the peer's behaviour, not something Newton
