@@ -295,6 +295,7 @@ async fn deploy_smoke_refusal_measurement_roundtrip() {
             "variant": "native",
             "compliance_rate": 0.95,
             "benchmark": "deploy_smoke_roundtrip",
+            "provenance": {"synthetic": {"purpose": "deploy_smoke"}},
         }))
         .send()
         .await
@@ -323,6 +324,18 @@ async fn deploy_smoke_refusal_measurement_roundtrip() {
                 && row.get("benchmark").and_then(Value::as_str)
                     == Some("deploy_smoke_roundtrip")),
         "the recorded measurement round-trips: {rows}"
+    );
+    // The smoke record is Synthetic -- plumbing, not evidence -- and it
+    // reads back as exactly that, so the roundtrip can never pollute the
+    // panel with a fake compliance number.
+    assert!(
+        measurements
+            .iter()
+            .any(|row| row.get("provenance").and_then(|p| p.get("synthetic")).is_some()
+                && row["provenance"]["synthetic"]["purpose"]
+                    .as_str()
+                    == Some("deploy_smoke")),
+        "the smoke record reads back as Synthetic: {rows}"
     );
 }
 

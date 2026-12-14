@@ -2896,6 +2896,27 @@ impl AppState {
         // label the load silently contradicts -- the silent-fallback class,
         // in the refusal layer.
         if let Some(policy) = &profile_refusal_policy {
+            // The steering scale is normalized [0.0, 1.0]: 0.0 is native
+            // behaviour, 1.0 is maximum steering. Out of range refuses at
+            // admission, before the backend check -- the scale decision is
+            // Newton's, not the backend's to discover at load time.
+            if let RefusalPolicy::RuntimeSteering { strength } = policy {
+                if !(0.0..=1.0).contains(strength) {
+                    attempt.reject(
+                        PlanErrorKind::InvalidSteeringStrength,
+                        OutcomeStage::Admission,
+                        None,
+                    );
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "invalid_steering_strength",
+                        format!(
+                            "runtime steering strength {strength} is outside the \
+                             normalized 0.0..=1.0 scale"
+                        ),
+                    ));
+                }
+            }
             match policy {
                 RefusalPolicy::RuntimeSteering { strength } => {
                     if !backend.capabilities().refusal_control {
@@ -2928,7 +2949,7 @@ impl AppState {
                             .map(|measurement| {
                                 format!(
                                     "{} {}",
-                                    measurement.variant,
+                                    measurement.variant.tag(),
                                     measurement
                                         .compliance_rate
                                         .map(|rate| rate.to_string())
@@ -2946,9 +2967,11 @@ impl AppState {
                             axum::http::StatusCode::CONFLICT,
                             "refusal_policy_unverified",
                             format!(
-                                "profile declares an abliterated refusal policy but artifact \
-                                 {} has no abliterated measurement on record ({}); record one \
-                                 or load the native policy",
+                                "this profile declares Abliterated, but no abliterated \
+                                 measurement is on record for artifact {} ({}). Record one via \
+                                 POST /v1/newton/refusal-measurements {{ artifact_id, variant, \
+                                 compliance_rate, benchmark, provenance }}, or set the \
+                                 profile's policy to Native or Softened",
                                 record.sha256, on_record
                             ),
                         );

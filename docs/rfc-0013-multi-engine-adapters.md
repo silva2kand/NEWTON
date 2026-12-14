@@ -1160,26 +1160,69 @@ behind it is the silent-fallback class in the refusal layer:
   `native`, with a legacy plain-name fallback for rows written before the
   payload existed. It is descriptive intent, in the same class as
   `metadata`: Newton never treats it as an engine switch.
-- **`RefusalMeasurement` is on the artifact, and it is a measured record.**
-  `{ variant, compliance_rate: Option<f32>, benchmark: Option<String>,
-  measured_at }`, stored in `refusal_measurements` keyed by artifact id,
+- **`RefusalMeasurement` is on the artifact, and it carries its own
+  provenance.** `{ variant: AbliteratedVariant, compliance_rate:
+  Option<f32>, benchmark: Option<String>, provenance: Provenance,
+  recorded_at }`, stored in `refusal_measurements` keyed by artifact id,
   written only against a registered artifact (the store API and
-  `POST /v1/newton/refusal-measurements`), read back as an append log
-  because a range is several rows. A profile never serializes a compliance
-  number; the test pins the separation:
+  `POST /v1/newton/refusal-measurements`, which requires `provenance` --
+  there is no default, because a writer who does not say where the number
+  came from does not get a badge), read back as an append log because a
+  range is several rows. A profile never serializes a compliance number;
+  the test pins the separation:
   `refusal_measurement_is_on_the_artifact_not_the_profile`.
+- **`Provenance` is `Measured | Declared | Synthetic`, because the four
+  phase numbers are claims, not measurements.** They entered this plan
+  from research summaries: Heretic 0.29-0.30 is a third-party PR report
+  citing a JailbreakBench-style 100-prompt strict judge; Unbound 0.00 is
+  the model card's 20-prompt NSFW set; AtomicChat v6 0.00 is the model
+  card's 2x20 set; Huihui is patch-only, no row. A field named
+  `compliance_rate` alone reads as a fact, and a downstream reader will
+  trust it -- the `lossless_claimed` class, closed at the type:
+  - `Measured { runner, hardware, suite_sha }` -- a benchmark ran here
+    or on named hardware with a pinned prompt set. Badge: green,
+    "measured on {hardware}, {benchmark}".
+  - `Declared { source, source_url, source_date }` -- a model card or a
+    third-party report. Admission ACCEPTS it (the user who sets
+    `Abliterated` wants the behaviour, and refusing on claims would make
+    the feature unusable until someone runs a suite), and the badge is
+    grey: "claimed by author ({source}), unverified on this machine".
+    Test: `declared_measurement_renders_as_claim_not_measurement`.
+  - `Synthetic { purpose }` -- test and smoke plumbing. Never evidence:
+    it does not satisfy abliterated admission
+    (`synthetic_measurement_does_not_satisfy_abliterated_admission`) and
+    the panel does not render it. The deploy smoke writes this shape and
+    asserts it reads back as Synthetic
+    (`deploy_smoke_refusal_measurement_roundtrip`), so the first deploy
+    cannot pollute the panel with a fake compliance number.
+  - `AbliteratedVariant` is `Native | Softened | Producer(tag)`: only a
+    `Producer` row can evidence an `Abliterated` policy; the producer
+    list is open-ended, so it stays a typed tag, not a closed enum.
 - **The declared posture is checked against facts at admission.**
   An `Abliterated` profile loading an artifact with no abliterated-family
   measurement on record refuses with typed `refusal_policy_unverified`,
-  stage admission, no reservation, the artifact hash and the measurements
-  on record in the body. A `native` or `softened` measurement does not
+  stage admission, no reservation, the artifact hash, the measurements on
+  record, and the escape hatch in the body: the `POST
+  /v1/newton/refusal-measurements` path and its request shape, so the
+  operator can resolve the refusal from the message alone
+  (`refusal_policy_unverified_names_the_record_path`). A `native` or `softened` measurement does not
   verify an abliterated policy -- an artifact that measured as native is
   exactly what the check exists to catch. A `RuntimeSteering` profile
   against a backend that does not declare `refusal_control` refuses with
   typed `refusal_steering_not_supported`, the backend and the strength
   named; `refusal_control` defaults false like every capability, and
   llama.cpp declares false (refusal behaviour comes from the weights, not
-  a runtime switch). The chat path runs the same check against the loaded
+  a runtime switch).
+- **The steering scale is normalized and linear: [0.0, 1.0].** 0.0 is
+  native behaviour, 1.0 is maximum steering. This is Newton's decision,
+  recorded here before the first backend honors it, so profiles stay
+  portable across backends. A backend whose dial is not linear says so in
+  `BackendCapabilities.refusal_control_strength_doc` (required when
+  `refusal_control` is true: a URL or a short description), and the UI
+  surfaces it. An out-of-range strength refuses at admission, before the
+  backend check, with typed `invalid_steering_strength`:
+  `runtime_steering_strength_out_of_range_refuses_at_admission` (1.5 and
+  -0.1 both refuse). The chat path runs the same check against the loaded
   artifact, because the Hermes router inherits profiles: without it, a
   rule that routes uncensored requests to the Abliterated profile silently
   serves native weights under the profile's name.
@@ -1206,15 +1249,14 @@ behind it is the silent-fallback class in the refusal layer:
   names a hash nobody verified is the fiction this RFC kills. The store
   test carries the numbers as fixtures so the shapes cannot drift from
   the facts.
-- **Provenance is part of the record.** Each recorded measurement must
-  name the benchmark it ran on and the source of the number (a run on
-  this machine, or a cited community measurement). If a number turns out
-  to be a model card's claim rather than a measurement, the field is a
-  declared compliance rate, not a measured one, and the UI renders
-  "claimed by author" -- the same distinction as `lossless_claimed`
-  versus `lossless_verified`. The four numbers above entered this plan as
-  directive-stated measurements; their per-record sources are to be
-  attached at registration time.
+- **Provenance is part of the record, and the four phase numbers are
+  claims.** Confirmed by the operator on 2026-12-14: none of the four was
+  measured on this machine. The records carry `Provenance::Declared` with
+  their source (third-party PR report, model card) and a source URL to
+  attach at registration; the ops doc's source column is filled from the
+  operator's research summaries, and the badge renders "claimed by
+  author" -- the same distinction as `lossless_claimed` versus
+  `lossless_verified`.
 - **The parity pin and the stall pin.**
   `newtond_config_fields_match_capability_flags` reads the sources as
   text and demands every `BackendCapabilities` bool is wired in the llama

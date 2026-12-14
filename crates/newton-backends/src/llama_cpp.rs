@@ -654,6 +654,7 @@ impl InferenceBackend for LlamaCppBackend {
             moe_expert_cache_accounting: false,
             // Refusal behaviour comes from the weights, not a runtime switch.
             refusal_control: false,
+            refusal_control_strength_doc: String::new(),
             speculative_decoding: self.config.speculative_dflash2,
             // Mainline llama.cpp takes a flag that really disables drafting.
             spec_disabled_honored: true,

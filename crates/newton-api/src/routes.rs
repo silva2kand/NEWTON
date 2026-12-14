@@ -1759,11 +1759,16 @@ async fn get_variant(
 #[derive(Debug, Deserialize)]
 struct RefusalMeasurementRequest {
     artifact_id: String,
+    /// The free tag: "native", "softened", or a producer tag.
     variant: String,
     /// None means unmeasured -- the row renders "unmeasured", never
     /// "0% compliant".
     compliance_rate: Option<f32>,
     benchmark: Option<String>,
+    /// Required. A record without provenance reads as a claim with no
+    /// source, and the default must never be Measured: a writer who does
+    /// not say where the number came from does not get a green badge.
+    provenance: newton_models::Provenance,
 }
 
 /// Records a compliance measurement against a registered artifact. The
@@ -1785,10 +1790,11 @@ async fn record_refusal_measurement(
     state.models.record_refusal_measurement(
         &body.artifact_id,
         &newton_models::RefusalMeasurement {
-            variant: body.variant,
+            variant: newton_models::AbliteratedVariant::from_tag(&body.variant),
             compliance_rate: body.compliance_rate,
             benchmark: body.benchmark,
-            measured_at,
+            provenance: body.provenance,
+            recorded_at: measured_at,
         },
     )?;
     let measurements = state.models.refusal_measurements(&body.artifact_id)?;

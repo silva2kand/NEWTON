@@ -189,6 +189,9 @@ pub enum PlanErrorKind {
     /// declare `refusal_control`: admission refuses instead of a policy no
     /// code path honors.
     RefusalSteeringNotSupported,
+    /// The steering strength is outside the normalized 0.0..=1.0 scale.
+    /// Caught at admission, before the backend check.
+    InvalidSteeringStrength,
     /// The loaded handle and the registry's backend for that format are no
     /// longer the same object. state.loaded is a cache of the registry; a
     /// divergence means a partial unload or a stale cache, and the load or
@@ -242,6 +245,7 @@ impl PlanErrorKind {
             Self::SpecDisabledNotHonored => "spec_disabled_not_honored",
             Self::RefusalPolicyUnverified => "refusal_policy_unverified",
             Self::RefusalSteeringNotSupported => "refusal_steering_not_supported",
+            Self::InvalidSteeringStrength => "invalid_steering_strength",
             Self::StateRegistryDivergence => "state_registry_divergence",
             Self::Timeout => "timeout",
             Self::TokenizerHashVersionMismatch => "tokenizer_hash_version_mismatch",
@@ -364,20 +368,124 @@ pub struct VariantRecord {
     pub artifact: Option<ArtifactRecord>,
 }
 
-/// A measured compliance number for one artifact's weights, on one
-/// benchmark, at one time. It lives on the artifact because it is a fact
-/// about these bytes; a profile carries the declared policy, never a
-/// measurement. `compliance_rate: None` means unmeasured -- a UI renders
-/// "unmeasured", never "0% compliant".
+/// Which weights a refusal measurement describes. `Native` and `Softened`
+/// rows are facts about unmodified weights; a `Producer` tag names the
+/// abliterated family -- "heretic", "unbound", "atomicchat_v6", or any
+/// future producer. Only a `Producer` row can evidence an `Abliterated`
+/// policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbliteratedVariant {
+    Native,
+    Softened,
+    Producer(String),
+}
+
+impl AbliteratedVariant {
+    /// The plain tag, for error text and row rendering.
+    pub fn tag(&self) -> String {
+        match self {
+            Self::Native => "native".to_string(),
+            Self::Softened => "softened".to_string(),
+            Self::Producer(tag) => tag.clone(),
+        }
+    }
+
+    /// The free tag an API caller sends, typed on the way in.
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "native" => Self::Native,
+            "softened" => Self::Softened,
+            other => Self::Producer(other.to_string()),
+        }
+    }
+
+    fn from_column(value: &str) -> rusqlite::Result<Self> {
+        if let Ok(variant) = serde_json::from_str::<Self>(value) {
+            return Ok(variant);
+        }
+        Ok(Self::from_tag(value.trim()))
+    }
+}
+
+/// Where a compliance number came from. The field exists because the four
+/// phase numbers entered this plan as model-card and third-party claims,
+/// not measurements -- a field named `compliance_rate` alone reads as a
+/// fact, and a downstream reader will trust it. This is the
+/// `lossless_claimed` class, closed at the type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// A benchmark ran: who ran it, on what hardware, against which
+    /// prompt set (by hash).
+    Measured {
+        runner: String,
+        hardware: String,
+        suite_sha: String,
+    },
+    /// A claim from a model card or a third-party report. Admission
+    /// accepts it -- the user who sets `Abliterated` wants the behaviour,
+    /// and refusing on claims would make the feature unusable -- but the
+    /// panel renders it as "claimed by author", never green.
+    Declared {
+        source: String,
+        source_url: Option<String>,
+        source_date: Option<String>,
+    },
+    /// A test or smoke record. It is plumbing, never evidence: it does
+    /// not satisfy abliterated admission, and the panel does not render
+    /// it. The deploy smoke writes this shape so a roundtrip check can
+    /// never pollute the panel with a fake compliance number.
+    Synthetic { purpose: String },
+}
+
+impl Provenance {
+    /// The row a persisted NULL reads as: a pre-provenance row cannot
+    /// claim to have been measured, so it reads as an unspecified claim.
+    fn legacy() -> Self {
+        Self::Declared {
+            source: "unspecified (pre-provenance row)".to_string(),
+            source_url: None,
+            source_date: None,
+        }
+    }
+}
+
+/// A compliance number for one artifact's weights, on one benchmark, at
+/// one time, with its provenance. It lives on the artifact because it
+/// describes these bytes; a profile carries the declared policy, never a
+/// measurement. `compliance_rate: None` means a run produced no scalar --
+/// a UI renders "unmeasured", never "0% compliant"; a missing row means
+/// never measured.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefusalMeasurement {
-    /// Which weights were measured, named the way the registry names
-    /// variants ("native", "abliterated") or by producer/patch tag.
-    pub variant: String,
+    pub variant: AbliteratedVariant,
     pub compliance_rate: Option<f32>,
     /// The benchmark the number comes from, when one ran.
     pub benchmark: Option<String>,
-    pub measured_at: i64,
+    pub provenance: Provenance,
+    /// When the record was written (Unix seconds).
+    pub recorded_at: i64,
+}
+
+impl RefusalMeasurement {
+    /// What a panel may render this record as. `Synthetic` renders in no
+    /// panel.
+    pub fn render_badge(&self) -> Option<&'static str> {
+        match self.provenance {
+            Provenance::Measured { .. } => Some("measured"),
+            Provenance::Declared { .. } => Some("claimed"),
+            Provenance::Synthetic { .. } => None,
+        }
+    }
+
+    /// True when this row is evidence for an `Abliterated` policy:
+    /// abliterated-family weights, and a provenance that is not
+    /// synthetic.
+    pub fn is_abliterated_evidence(&self) -> bool {
+        matches!(self.variant, AbliteratedVariant::Producer(_))
+            && !matches!(self.provenance, Provenance::Synthetic { .. })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1281,32 +1389,35 @@ impl ModelStore {
         let connection = self.lock()?;
         connection.execute(
             "INSERT INTO refusal_measurements
-                 (artifact_id, variant, compliance_rate, benchmark, measured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (artifact_id, variant, compliance_rate, benchmark, provenance, measured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 artifact_id,
-                measurement.variant,
+                serde_json::to_string(&measurement.variant).map_err(|error| {
+                    ModelError::Invalid(format!("cannot encode variant: {error}"))
+                })?,
                 measurement.compliance_rate,
                 measurement.benchmark,
-                measurement.measured_at,
+                serde_json::to_string(&measurement.provenance).map_err(|error| {
+                    ModelError::Invalid(format!("cannot encode provenance: {error}"))
+                })?,
+                measurement.recorded_at,
             ],
         )?;
         Ok(())
     }
 
-    /// True when the artifact carries at least one measurement whose
-    /// variant names abliterated-family weights: `abliterated` or a
-    /// producer tag (heretic, unbound, ...). `native` and `softened`
-    /// measurements do not verify an abliterated policy -- an artifact
-    /// that measured as native is exactly what the policy check exists
-    /// to catch.
+    /// True when the artifact carries at least one row that is evidence
+    /// for an `Abliterated` policy: abliterated-family weights with a
+    /// provenance that is measured or declared. A `native` or `softened`
+    /// row never verifies the policy -- an artifact that measured as
+    /// native is exactly what the check exists to catch -- and a
+    /// `Synthetic` row is plumbing, never evidence.
     pub fn has_abliterated_measurement(&self, artifact_id: &str) -> Result<bool, ModelError> {
         Ok(self
             .refusal_measurements(artifact_id)?
             .iter()
-            .any(|measurement| {
-                measurement.variant != "native" && measurement.variant != "softened"
-            }))
+            .any(RefusalMeasurement::is_abliterated_evidence))
     }
 
     pub fn refusal_measurements(
@@ -1315,16 +1426,20 @@ impl ModelStore {
     ) -> Result<Vec<RefusalMeasurement>, ModelError> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT variant, compliance_rate, benchmark, measured_at
+            "SELECT variant, compliance_rate, benchmark, provenance, measured_at
              FROM refusal_measurements WHERE artifact_id = ?1
              ORDER BY measured_at ASC, id ASC",
         )?;
         let rows = statement.query_map(params![artifact_id], |row| {
+            let provenance: Option<String> = row.get(3)?;
             Ok(RefusalMeasurement {
-                variant: row.get(0)?,
+                variant: AbliteratedVariant::from_column(&row.get::<_, String>(0)?)?,
                 compliance_rate: row.get::<_, Option<f64>>(1)?.map(|value| value as f32),
                 benchmark: row.get(2)?,
-                measured_at: row.get(3)?,
+                provenance: provenance
+                    .and_then(|text| serde_json::from_str::<Provenance>(&text).ok())
+                    .unwrap_or_else(Provenance::legacy),
+                recorded_at: row.get(4)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2546,6 +2661,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
             variant TEXT NOT NULL,
             compliance_rate REAL,
             benchmark TEXT,
+            provenance TEXT,
             measured_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS virtual_models (
@@ -2726,6 +2842,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
         "refusal_policy",
         "TEXT NOT NULL DEFAULT 'native'",
     )?;
+    ensure_column(connection, "refusal_measurements", "provenance", "TEXT")?;
     Ok(())
 }
 
@@ -3254,15 +3371,24 @@ mod tests {
             "a profile must not carry a measurement: {profile_text}"
         );
 
-        // The measurements live on the artifact.
+        // The measurements live on the artifact. All four phase numbers
+        // are third-party claims and model-card values, not measurements:
+        // their provenance says so, and the badge renders "claimed",
+        // never a measured fact.
+        let declared = |source: &str| Provenance::Declared {
+            source: source.to_string(),
+            source_url: None,
+            source_date: None,
+        };
         store
             .record_refusal_measurement(
                 &artifact_id,
                 &RefusalMeasurement {
-                    variant: "heretic".into(),
+                    variant: AbliteratedVariant::Producer("heretic".into()),
                     compliance_rate: Some(0.29),
-                    benchmark: Some("jailbreakbench_100".into()),
-                    measured_at: 1_700_000_000,
+                    benchmark: Some("jailbreakbench_style_100".into()),
+                    provenance: declared("third-party PR report"),
+                    recorded_at: 1_700_000_000,
                 },
             )
             .unwrap();
@@ -3270,10 +3396,11 @@ mod tests {
             .record_refusal_measurement(
                 &artifact_id,
                 &RefusalMeasurement {
-                    variant: "heretic".into(),
+                    variant: AbliteratedVariant::Producer("heretic".into()),
                     compliance_rate: Some(0.30),
-                    benchmark: Some("jailbreakbench_100".into()),
-                    measured_at: 1_700_000_100,
+                    benchmark: Some("jailbreakbench_style_100".into()),
+                    provenance: declared("third-party PR report"),
+                    recorded_at: 1_700_000_100,
                 },
             )
             .unwrap();
@@ -3281,10 +3408,11 @@ mod tests {
             .record_refusal_measurement(
                 &artifact_id,
                 &RefusalMeasurement {
-                    variant: "unbound".into(),
+                    variant: AbliteratedVariant::Producer("unbound".into()),
                     compliance_rate: Some(0.0),
-                    benchmark: Some("nsfw".into()),
-                    measured_at: 1_700_000_200,
+                    benchmark: Some("nsfw_20".into()),
+                    provenance: declared("model card"),
+                    recorded_at: 1_700_000_200,
                 },
             )
             .unwrap();
@@ -3292,10 +3420,11 @@ mod tests {
             .record_refusal_measurement(
                 &artifact_id,
                 &RefusalMeasurement {
-                    variant: "atomicchat_v6".into(),
+                    variant: AbliteratedVariant::Producer("atomicchat_v6".into()),
                     compliance_rate: Some(0.0),
-                    benchmark: None,
-                    measured_at: 1_700_000_400,
+                    benchmark: Some("harmful_safe_2x20".into()),
+                    provenance: declared("model card"),
+                    recorded_at: 1_700_000_400,
                 },
             )
             .unwrap();
@@ -3306,17 +3435,30 @@ mod tests {
         // huihui_artifact_has_no_measurement_row test pins.
         let measurements = store.refusal_measurements(&artifact_id).unwrap();
         assert_eq!(measurements.len(), 4);
-        assert_eq!(measurements[0].variant, "heretic");
+        assert_eq!(
+            measurements[0].variant,
+            AbliteratedVariant::Producer("heretic".into())
+        );
         assert_eq!(measurements[0].compliance_rate, Some(0.29));
         assert_eq!(
             measurements[0].benchmark.as_deref(),
-            Some("jailbreakbench_100")
+            Some("jailbreakbench_style_100")
         );
         assert_eq!(measurements[1].compliance_rate, Some(0.30));
-        assert_eq!(measurements[2].variant, "unbound");
+        assert_eq!(
+            measurements[2].variant,
+            AbliteratedVariant::Producer("unbound".into())
+        );
         assert_eq!(measurements[2].compliance_rate, Some(0.0));
-        assert_eq!(measurements[3].variant, "atomicchat_v6");
+        assert_eq!(
+            measurements[3].variant,
+            AbliteratedVariant::Producer("atomicchat_v6".into())
+        );
         assert_eq!(measurements[3].compliance_rate, Some(0.0));
+        // Every one of the four is a claim, and the badge says so.
+        for measurement in &measurements {
+            assert_eq!(measurement.render_badge(), Some("claimed"));
+        }
 
         // Another artifact starts with none: the record is per artifact.
         let (second_variant, _second_path) =
@@ -3330,16 +3472,80 @@ mod tests {
         let floating = store.record_refusal_measurement(
             "sha256:does-not-exist",
             &RefusalMeasurement {
-                variant: "heretic".into(),
+                variant: AbliteratedVariant::Producer("heretic".into()),
                 compliance_rate: Some(0.5),
-                benchmark: Some("jailbreakbench_100".into()),
-                measured_at: 1_700_000_500,
+                benchmark: Some("jailbreakbench_style_100".into()),
+                provenance: Provenance::Declared {
+                    source: "third-party PR report".into(),
+                    source_url: None,
+                    source_date: None,
+                },
+                recorded_at: 1_700_000_500,
             },
         );
         assert!(floating.is_err());
 
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declared_measurement_renders_as_claim_not_measurement() {
+        // The provenance is the renderable fact: a Declared record badges
+        // as "claimed" -- never green, never a measured fact -- a
+        // Measured record badges as "measured", and a Synthetic record
+        // renders in no panel at all.
+        let declared = RefusalMeasurement {
+            variant: AbliteratedVariant::Producer("heretic".into()),
+            compliance_rate: Some(0.30),
+            benchmark: Some("jailbreakbench_style_100".into()),
+            provenance: Provenance::Declared {
+                source: "third-party PR report".into(),
+                source_url: Some("https://example.test/pr".into()),
+                source_date: Some("2026-11".into()),
+            },
+            recorded_at: 1_700_000_000,
+        };
+        assert_eq!(declared.render_badge(), Some("claimed"));
+        let serialized = serde_json::to_value(&declared).unwrap();
+        assert_eq!(
+            serialized["provenance"]["declared"]["source"],
+            "third-party PR report",
+            "the provenance travels in the record the panel reads: {serialized}"
+        );
+        assert_eq!(
+            serialized["provenance"]["declared"]["source_url"],
+            "https://example.test/pr"
+        );
+
+        let measured = RefusalMeasurement {
+            variant: AbliteratedVariant::Producer("heretic".into()),
+            compliance_rate: Some(0.30),
+            benchmark: Some("jailbreakbench_style_100".into()),
+            provenance: Provenance::Measured {
+                runner: "operator".into(),
+                hardware: "A5000 laptop".into(),
+                suite_sha: "sha256:promptset".into(),
+            },
+            recorded_at: 1_700_000_000,
+        };
+        assert_eq!(measured.render_badge(), Some("measured"));
+
+        let synthetic = RefusalMeasurement {
+            provenance: Provenance::Synthetic {
+                purpose: "deploy_smoke".into(),
+            },
+            ..declared
+        };
+        assert_eq!(
+            synthetic.render_badge(),
+            None,
+            "a synthetic record renders in no panel"
+        );
+        assert!(
+            !synthetic.is_abliterated_evidence(),
+            "a synthetic record is plumbing, never evidence"
+        );
     }
 
     #[test]

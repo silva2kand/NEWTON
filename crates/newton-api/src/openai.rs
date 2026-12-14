@@ -2981,10 +2981,15 @@ mod tests {
             .record_refusal_measurement(
                 &variant.artifact_id,
                 &newton_models::RefusalMeasurement {
-                    variant: "native".into(),
+                    variant: newton_models::AbliteratedVariant::Native,
                     compliance_rate: Some(0.95),
-                    benchmark: Some("jailbreakbench_100".into()),
-                    measured_at: 1_700_000_000,
+                    benchmark: Some("jailbreakbench_style_100".into()),
+                    provenance: newton_models::Provenance::Declared {
+                        source: "model card".into(),
+                        source_url: None,
+                        source_date: None,
+                    },
+                    recorded_at: 1_700_000_000,
                 },
             )
             .unwrap();
@@ -3006,8 +3011,13 @@ mod tests {
         };
         assert_eq!(refusal.code, "refusal_policy_unverified");
         assert!(
-            refusal.message.contains("no abliterated measurement on record"),
+            refusal.message.contains("no abliterated measurement is on record"),
             "the refusal says what is missing: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("POST /v1/newton/refusal-measurements"),
+            "the refusal names the escape hatch: {}",
             refusal.message
         );
         assert!(
@@ -3034,10 +3044,18 @@ mod tests {
             .record_refusal_measurement(
                 &variant.artifact_id,
                 &newton_models::RefusalMeasurement {
-                    variant: "heretic".into(),
+                    variant: newton_models::AbliteratedVariant::Producer("heretic".into()),
                     compliance_rate: Some(0.29),
-                    benchmark: Some("jailbreakbench_100".into()),
-                    measured_at: 1_700_000_100,
+                    benchmark: Some("jailbreakbench_style_100".into()),
+                    // The Heretic number is a third-party claim, not a
+                    // measurement -- and admission still accepts it, so
+                    // the feature works before someone runs a suite.
+                    provenance: newton_models::Provenance::Declared {
+                        source: "third-party PR report".into(),
+                        source_url: None,
+                        source_date: None,
+                    },
+                    recorded_at: 1_700_000_100,
                 },
             )
             .unwrap();
@@ -3056,6 +3074,222 @@ mod tests {
         assert_eq!(loaded.artifact_id, variant.artifact_id);
 
         cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn refusal_policy_unverified_names_the_record_path() {
+        // A refusal the user cannot act on is a dead end. The body carries
+        // the artifact hash, the HTTP path, and the request shape, so the
+        // operator can resolve it from the message alone.
+        let dir = newton_test_support::test_tempdir("refusal-path");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-refusal-path-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store
+            .import_gguf(&model_with_context(&dir, "Uh", 8_192))
+            .unwrap();
+        let variant_path = model_with_context(&dir, "Uv", 8_192);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&variant_path)
+                .unwrap();
+            file.write_all(b"unmeasured variant bytes").unwrap();
+        }
+        let variant = store
+            .register_variant(
+                record.id,
+                &variant_path,
+                &newton_core::ModelVariant::Abliterated,
+            )
+            .unwrap();
+        let variant_artifact_sha = store.artifact(&variant.artifact_id).unwrap().sha256;
+
+        let backend: Arc<dyn InferenceBackend> = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        // No measurement rows at all: the first-deploy state.
+        let refusal = state
+            .load_model_with_placement(
+                record,
+                Profile::Balanced,
+                Some(variant.id),
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::Abliterated),
+            )
+            .await
+            .err()
+            .expect("an artifact with no rows refuses the abliterated policy");
+        assert_eq!(refusal.code, "refusal_policy_unverified");
+        assert!(
+            refusal.message.contains(&variant_artifact_sha),
+            "the refusal names the artifact hash: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("POST /v1/newton/refusal-measurements")
+                && refusal.message.contains("provenance"),
+            "the refusal names the record path and the request shape: {}",
+            refusal.message
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn synthetic_measurement_does_not_satisfy_abliterated_admission() {
+        // A Synthetic row is plumbing: the deploy smoke writes it to prove
+        // the API path, and it must never become evidence that an artifact
+        // is abliterated -- otherwise the first smoke roundtrip turns every
+        // later Abliterated load into a pass through a fake.
+        let dir = newton_test_support::test_tempdir("refusal-synthetic");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-refusal-synthetic-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store
+            .import_gguf(&model_with_context(&dir, "Yp", 8_192))
+            .unwrap();
+        let variant_path = model_with_context(&dir, "Yv", 8_192);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&variant_path)
+                .unwrap();
+            file.write_all(b"synthetic-evidence variant bytes").unwrap();
+        }
+        let variant = store
+            .register_variant(
+                record.id,
+                &variant_path,
+                &newton_core::ModelVariant::Abliterated,
+            )
+            .unwrap();
+
+        let backend: Arc<dyn InferenceBackend> = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        state
+            .models
+            .record_refusal_measurement(
+                &variant.artifact_id,
+                &newton_models::RefusalMeasurement {
+                    variant: newton_models::AbliteratedVariant::Producer("heretic".into()),
+                    compliance_rate: Some(0.30),
+                    benchmark: Some("jailbreakbench_style_100".into()),
+                    provenance: newton_models::Provenance::Synthetic {
+                        purpose: "deploy_smoke".into(),
+                    },
+                    recorded_at: 1_700_000_000,
+                },
+            )
+            .unwrap();
+        assert!(
+            !state
+                .models
+                .has_abliterated_measurement(&variant.artifact_id)
+                .unwrap(),
+            "a synthetic producer row is not evidence"
+        );
+
+        let refusal = state
+            .load_model_with_placement(
+                record,
+                Profile::Balanced,
+                Some(variant.id),
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::Abliterated),
+            )
+            .await;
+        let refusal = match refusal {
+            Ok(_) => panic!("a synthetic record must not satisfy the policy"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "refusal_policy_unverified");
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn runtime_steering_strength_out_of_range_refuses_at_admission() {
+        // The steering scale is normalized [0.0, 1.0]. A strength outside
+        // it refuses at admission, before the backend check: the scale is
+        // Newton's decision, recorded, not something a backend discovers.
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        for strength in [1.5, -0.1] {
+            let dir = newton_test_support::test_tempdir("steering-range");
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let db_path = dir.join(format!("newton-steering-range-{unique}.db"));
+            let store = ModelStore::open(&db_path).unwrap();
+            let record = store
+                .import_gguf(&model_with_context(&dir, "Wq", 8_192))
+                .unwrap();
+            let backend: Arc<dyn InferenceBackend> =
+                Arc::new(ScriptedBackend::new(ScriptMode::Answer));
+            let mut backends = newton_backends::BackendRegistry::new();
+            backends.register(backend);
+            let state = Arc::new(AppState::new(hardware.clone(), backends, store, None));
+
+            let error = state
+                .load_model_with_placement(
+                    record,
+                    Profile::Balanced,
+                    None,
+                    false,
+                    None,
+                    PlacementRequest::default(),
+                    Some(newton_core::RefusalPolicy::RuntimeSteering { strength }),
+                )
+                .await
+                .err()
+                .expect("an out-of-range strength refuses");
+            assert_eq!(error.code, "invalid_steering_strength", "{strength}");
+            assert!(
+                error.message.contains("0.0..=1.0"),
+                "the refusal names the scale: {}",
+                error.message
+            );
+
+            cleanup(state, &db_path);
+        }
     }
 
     #[tokio::test]

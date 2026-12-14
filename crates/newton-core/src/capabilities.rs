@@ -60,6 +60,14 @@ pub struct BackendCapabilities {
     /// behaviour can only come from a different artifact variant.
     #[serde(default)]
     pub refusal_control: bool,
+    /// Required when `refusal_control` is true: how the backend reads the
+    /// normalized 0.0..=1.0 steering strength (a URL or a short
+    /// description). Newton pins the scale as normalized and linear --
+    /// 0.0 is native behaviour, 1.0 is maximum steering -- so profiles
+    /// stay portable; a backend whose dial is not linear says so here and
+    /// the UI surfaces it. Empty means the backend does not steer.
+    #[serde(default)]
+    pub refusal_control_strength_doc: String,
     #[serde(default)]
     pub speculative_decoding: bool,
     /// True when the backend can turn its own speculative decoding off (an
@@ -154,6 +162,7 @@ impl Default for BackendCapabilities {
         Self {
             formats: Vec::new(),
             accelerators: Vec::new(),
+            refusal_control_strength_doc: String::new(),
             gpu_layer_offload: false,
             cpu_offload: false,
             managed_memory: false,

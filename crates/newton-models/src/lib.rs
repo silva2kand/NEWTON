@@ -14,7 +14,7 @@ pub use recommend::{
 pub use store::{
     ArchiveReason,
     sha256_file, verify_file_sha256, ArtifactRecord, BenchmarkRecord, FreeMemory, ModelError, ModelRecord,
-    RefusalMeasurement,
+    AbliteratedVariant, Provenance, RefusalMeasurement,
     ModelStore, MoePlanInput, MoePlanRecord, OutcomeStage, OutcomeStatus, PeakMeasurementSource,
     PlanErrorKind, PlanOutcomeFinish, PlanOutcomeInput, PlanOutcomeRecord, PlanOutcomeStart,
     ReregisterOutcome, RestoreEventInput, RestoreEventRecord, RunRecord, RunRecordInput,
