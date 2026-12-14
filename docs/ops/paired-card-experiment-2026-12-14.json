@@ -811,5 +811,36 @@
     },
     "outlier_note": "decode 6.77 tok/s with an arena of 690 MiB and a 0.43 cache-hit rate -- an unexplained outlier three times faster than any run in the paired set, on the same flags and prompt. Across seven same-config runs now the range is 1.25-6.77 tok/s, so decode on this engine is dominated by a variable not yet identified, and no cross-state or cross-harness decode comparison can be trusted."
   },
-  "paging_check": "wddm_elastic_paging_suspected is computed in the harness as peak used > (total - free at spawn) + 512 MiB. It is the detector the row-level wddm_spill_detected cannot be: the row check is gated on plan.claim.vram_bytes > 0 and direct-probe runs produce no row at all. On the verification run it fired correctly (spawn free 9064 MiB, peak 14312 MiB)."
+  "paging_check": "wddm_elastic_paging_suspected is computed in the harness as peak used > (total - free at spawn) + 512 MiB. It is the detector the row-level wddm_spill_detected cannot be: the row check is gated on plan.claim.vram_bytes > 0 and direct-probe runs produce no row at all. On the verification run it fired correctly (spawn free 9064 MiB, peak 14312 MiB).",
+  "outlier_analysis": {
+    "which_set": "neither. The 6.77 tok/s run was the field-verification run, taken in a third card state: 9064 MiB free at spawn (strata partially evicted), between the 13621 MiB of the free set and the 2554-2566 MiB of the held set.",
+    "load_and_ttft": {
+      "load_seconds": 31.24,
+      "ttft_ms": 12001,
+      "engine_prompt_ms": 11799.3,
+      "prefill_tok_s": 173.6,
+      "reading": "the slowest load and TTFT of all nine runs -- slower than every held-card run despite having 6.5 GiB more free memory at spawn. Its prefill (174-233 tok/s) is also the slowest recorded. So the run was globally slow on the load and prefill paths while being three times the fastest on decode."
+    },
+    "draft_counters": {
+      "drafts_accepted": 24,
+      "drafts_offered": 34,
+      "acceptance": 0.706,
+      "reading": "MTP acceptance is excluded as the cause: runs that accepted 41/41 and 42/44 (>=97%) decoded at 2.0 and 1.56 tok/s, while this run accepted 70.6% and decoded at 6.77."
+    },
+    "guard_line": {
+      "dxgi_used_mib": 3526,
+      "dxgi_free_mib": 4527,
+      "cuda_free_mib": 1001,
+      "arena_mib": 690,
+      "paired_runs": "dxgi ~12954-12992/4176, cuda_free 0, arena 320-384",
+      "reading": "the guard sized a 690 MiB arena against the paired runs' 320-384 MiB, and the difference tracks its own cuda_free reading (1001 MiB here against 0 in the paired runs). The arena is therefore not a fixed cap: it is whatever the guard's CUDA-free reading allows, which is 0 under WDDM whenever a foreign holder's committed memory is counted."
+    },
+    "remaining_candidates": [
+      "GPU clocks / thermal: not captured on this run; the sampler now records clocks.sm, temperature.gpu and power.draw per sample so the next run can exclude or confirm it.",
+      "A timing artifact in engine_decode_ms: the engine reported 9306 ms for 63 intervals (6.77 tok/s) while its own prefill and load were the slowest recorded, which argues against a uniformly fast machine state and for something specific to the decode path.",
+      "Arena contents: a 690 MiB arena with a 0.43 hit rate decoded fastest, which runs against the hit-rate-favours-speed expectation and is unexplained."
+    ],
+    "consequence": "the paired decode comparison is void: with a 1.25-6.77 tok/s spread across seven same-configuration runs, card state cannot be shown to affect decode. The contention comparison must also be restated: the free and held sets differ consistently (READY 9.8-10.6 s vs 15.4-19.4 s, TTFT 5.8-6.6 s vs 6.8-9.4 s), but the third state with 9.1 GiB free was slower than both on those paths, so free memory does not explain load time on its own. The differential between the two measured states stands as an observation; the causal story does not."
+  },
+  "guard_sizing_is_not_fixed": "arena 320/320/384/384/320/384 MiB across the paired runs and 690 MiB on the verification run, tracking the guard's cuda_free reading (0 in the paired runs, 1001 MiB on the verification run). The 'cap' is a distribution, not a constant, and any sentence that treats it as a fixed cap is wrong."
 }

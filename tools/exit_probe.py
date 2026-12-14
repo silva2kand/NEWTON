@@ -148,12 +148,24 @@ class VramSampler:
         while not self._stop.is_set():
             try:
                 line = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=memory.used,memory.free",
+                    ["nvidia-smi",
+                     "--query-gpu=memory.used,memory.free,clocks.sm,temperature.gpu,power.draw",
                      "--format=csv,noheader,nounits"],
                     capture_output=True, text=True, timeout=10,
                 ).stdout.strip().splitlines()[0]
-                used, free = (int(part) for part in line.split(","))
-                self.samples.append({"used_mib": used, "free_mib": free})
+                parts = [part.strip() for part in line.split(",")]
+                used, free = int(parts[0]), int(parts[1])
+                sample = {"used_mib": used, "free_mib": free}
+                # Clocks and temperature are the candidate a decode-time
+                # outlier needs ruling out: a boost-clock run against a
+                # throttled baseline has exactly that shape.
+                for key, raw in (("sm_clock_mhz", parts[2]), ("temp_c", parts[3]),
+                                 ("power_w", parts[4])):
+                    try:
+                        sample[key] = float(raw)
+                    except ValueError:
+                        pass
+                self.samples.append(sample)
             except Exception:
                 pass
             self._stop.wait(self.interval)
@@ -177,6 +189,13 @@ class VramSampler:
             "vram_free_at_spawn_mib": first["free_mib"],
             "vram_samples": len(self.samples),
         }
+        clocks = [s["sm_clock_mhz"] for s in self.samples if "sm_clock_mhz" in s]
+        temps = [s["temp_c"] for s in self.samples if "temp_c" in s]
+        if clocks:
+            summary["sm_clock_min_mhz"] = min(clocks)
+            summary["sm_clock_max_mhz"] = max(clocks)
+        if temps:
+            summary["gpu_temp_max_c"] = max(temps)
         # WDDM elastic paging: the run ended up holding more of the card than
         # was free when it spawned, so a foreign holder's pages were evicted
         # to make room. The row-level wddm_spill_detected cannot see this

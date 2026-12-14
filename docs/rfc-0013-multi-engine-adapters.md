@@ -1603,24 +1603,40 @@ summed from the verified sibling shards, 24,474,366,240 on this pack),
 `spec_source_undeclared` row refusal, the shard-completeness and tokenizer
 identity checks, and the per-layer / latent metadata reaching the row.
 
-Closed as a measurement: contention. With the card held by another engine,
-load is ~1.7x slower and TTFT ~1.3x slower, reproduced across three runs of
-each card state and reported in docs/ops/paired-card-experiment-2026-12-14.json.
+Closed as an observation, not yet as a cause: the two measured card states
+differ consistently on the load path -- with the card held, READY is
+15.4-19.4 s against 9.8-10.6 s and TTFT 6.8-9.4 s against 5.8-6.6 s, in all
+three runs of each state. The attribution stops there: a third run at 9064
+MiB free was the slowest of all nine on both paths (READY 31.2 s, TTFT
+12.0 s), so free memory does not explain load time on its own, and the
+card-state differential is an observation rather than a demonstrated cause.
+Record: docs/ops/paired-card-experiment-2026-12-14.json.
 
 Not closed, and not to be claimed: decode improvement. The expert arena on
-this build is 320-384 MiB (690 MiB on one run) while the artifact is
-24.5 GB, so the tier is not engaged at a size that matters. Decode across
-seven same-configuration runs spans 1.25-6.77 tok/s with one unexplained
-outlier, so no cross-state and no cross-harness decode comparison is
+this build is 320-384 MiB on the paired runs while the artifact is 24.5 GB,
+so the tier is not engaged at a size that matters. Decode across seven
+same-configuration runs spans 1.25-6.77 tok/s, a 5.4x within-configuration
+spread, so no cross-state and no cross-harness decode comparison is
 trustworthy -- which is why the earlier 1.63x ratio, the "tier doubles
 decode" claim, and the "0.69-0.78 is RAM residency" reading were all
-withdrawn the same day they were written.
+withdrawn the same day they were written. The 6.77 tok/s run is the most
+informative number of the round and it is left in the record rather than
+smoothed: it came from neither card state (9064 MiB free at spawn), it was
+the slowest run of the nine on load and prefill, its MTP acceptance (24/34)
+was *lower* than runs that decoded four times slower, and its guard sized a
+690 MiB arena against the paired runs' 320-384 -- so MTP and hit rate are
+excluded by the data, and clocks/thermal remains the untested candidate
+(the sampler now records clocks.sm, temperature.gpu and power.draw so the
+next run can settle it).
 
 **The tier measurement is blocked on strata-poly's own build.** 0.1.66's
-VRAM pressure guard queries CUDA free memory, WDDM answers zero, and the
-arena caps at 320-384 MiB whatever the card is doing -- the guard line
-states it verbatim ("dxgi=12944/4176 MiB cuda_free=0 MiB -> arena=384
-MiB"). The tier cannot be measured on this hardware until a strata-poly
+VRAM pressure guard queries CUDA free memory, and under WDDM that reading
+collapses to zero whenever a foreign holder's committed memory is counted,
+so the arena shrinks to its floor -- the guard line states it verbatim
+("dxgi=12944/4176 MiB cuda_free=0 MiB -> arena=384 MiB"). The sizing is not
+a fixed cap, and this RFC said "320-384 MiB" as though it were: the
+verification run read cuda_free=1001 MiB and sized a 690 MiB arena, so the
+arena is a distribution that tracks that reading, not a constant. The tier cannot be measured on this hardware until a strata-poly
 build sizes its arena from a reading that works under WDDM. The
 strata-q4-lite 0.1.79 binary does size from DXGI (it gives DSH an 8 GiB
 arena) but it is a different engine family, not a strata-poly version, so
@@ -1649,3 +1665,12 @@ With that, Phase 2's llama.cpp + DFlash2 path is the decode improvement
 route on this machine, and Phase 1.5 stays open on environment -- a machine
 whose RAM cannot hold the artifact, and an engine whose arena is actually
 engaged.
+
+**A note on the docs pipeline itself.** Twice in this session the record
+was corrupted by the write, not by the measurement: an escaped write turned
+Windows paths into tabs (the duplicated §15 block), and a patch script
+mangled a paragraph it was supposed to rewrite. Both were caught only by
+reading the result back. The rule that follows is the harness rule applied
+to prose -- a docs write is not done until the written file is diffed, and
+a patch script is not trusted until its output is read. The tool that
+writes the record is itself a source of false records.
