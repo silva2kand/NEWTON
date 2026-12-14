@@ -8,6 +8,7 @@ license.workspace = true
 async-trait = "0.1"
 futures-util = "0.3"
 newton-core.workspace = true
+newton-models.workspace = true
 newton-moe.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

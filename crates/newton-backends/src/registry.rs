@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use newton_core::{
-    HardwareInfo,
     Accelerator, BackendCapabilities, BackendError, BackendMetrics, InferenceBackend,
     ModelFormat,
 };
@@ -129,6 +128,7 @@ fn acceleration_matches(accelerator: Accelerator, capabilities: &BackendCapabili
 mod tests {
     use super::*;
     use crate::mock::MockBackend;
+    use newton_core::HardwareInfo;
 
     #[test]
     fn refusal_control_with_empty_doc_refuses_at_startup() {

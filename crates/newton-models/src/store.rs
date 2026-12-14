@@ -26,7 +26,8 @@ pub const COLUMNS: &str = "id, path, name, format, architecture, parameter_count
      value_length, size_bytes, license, imported_at, sha256, expert_count, expert_used_count, \
      moe_layer_count, expert_bytes_min, expert_bytes_max, tokenizer_model_type, \
      tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings, \
-     archived, ple_params, latent_width, shared_expert, per_layer_input_width";
+     archived, ple_params, latent_width, shared_expert, per_layer_input_width, \
+     total_artifact_bytes";
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -189,6 +190,11 @@ pub enum PlanErrorKind {
     /// declare `refusal_control`: admission refuses instead of a policy no
     /// code path honors.
     RefusalSteeringNotSupported,
+    /// The run's draft counters are nonzero but no mechanism is declared:
+    /// the counters are the mechanism's evidence and the declaration is
+    /// the mechanism's name, and a row with one but not the other is
+    /// incomplete -- it must not read as a clean `ok`.
+    SpecSourceUndeclared,
     /// The steering strength is outside the normalized 0.0..=1.0 scale.
     /// Caught at admission, before the backend check.
     InvalidSteeringStrength,
@@ -245,6 +251,7 @@ impl PlanErrorKind {
             Self::SpecDisabledNotHonored => "spec_disabled_not_honored",
             Self::RefusalPolicyUnverified => "refusal_policy_unverified",
             Self::RefusalSteeringNotSupported => "refusal_steering_not_supported",
+            Self::SpecSourceUndeclared => "spec_source_undeclared",
             Self::InvalidSteeringStrength => "invalid_steering_strength",
             Self::StateRegistryDivergence => "state_registry_divergence",
             Self::Timeout => "timeout",
@@ -344,6 +351,13 @@ pub struct ModelRecord {
     /// The PLE path's per-layer input embedding width (Qwen4: 128).
     #[serde(default)]
     pub per_layer_input_width: Option<u32>,
+    /// The artifact's whole size across verified shards (24.4 GB for the
+    /// two-shard Qwen4 IQ2_XS pack; `size_bytes` stays the imported
+    /// file's own size). The identity the panel shows as Size; `None` on
+    /// rows written before the field, where the fit input falls back to
+    /// `size_bytes`.
+    #[serde(default)]
+    pub total_artifact_bytes: Option<u64>,
     pub tokenizer: Option<TokenizerIdentity>,
     pub tokenizer_warnings: Vec<TokenizerWarning>,
     /// Archived on this machine: out of the lists, refused at load with
@@ -1291,11 +1305,12 @@ impl ModelStore {
                 moe_layer_count, expert_bytes_min, expert_bytes_max,
                 tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
                 special_tokens_hash, tokenizer_warnings, ple_params,
-                latent_width, shared_expert, per_layer_input_width
+                latent_width, shared_expert, per_layer_input_width,
+                total_artifact_bytes
              ) VALUES (
                 ?1, ?2, 'gguf', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29, ?30
+                ?25, ?26, ?27, ?28, ?29, ?30, ?31
              )",
             params![
                 path_string,
@@ -1330,6 +1345,7 @@ impl ModelStore {
                 opt_i64_u32(info.latent_width),
                 opt_i64_u32(info.shared_expert),
                 opt_i64_u32(info.per_layer_input_width),
+                Some(crate::gguf::total_split_artifact_bytes(std::path::Path::new(&path_string))?),
             ],
         )?;
         let model_id = transaction.last_insert_rowid();
@@ -2883,6 +2899,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "models", "latent_width", "INTEGER")?;
     ensure_column(connection, "models", "shared_expert", "INTEGER")?;
     ensure_column(connection, "models", "per_layer_input_width", "INTEGER")?;
+    ensure_column(connection, "models", "total_artifact_bytes", "INTEGER")?;
     ensure_column(connection, "refusal_measurements", "provenance", "TEXT")?;
     // Migration note: the column `refusal_measurements.measured_at` maps
     // to the struct field `recorded_at`. The column name is retained for
@@ -2961,6 +2978,7 @@ fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
         latent_width: row.get::<_, Option<i64>>(30)?.map(|value| value as u32),
         shared_expert: row.get::<_, Option<i64>>(31)?.map(|value| value as u32),
         per_layer_input_width: row.get::<_, Option<i64>>(32)?.map(|value| value as u32),
+        total_artifact_bytes: row.get::<_, Option<i64>>(33)?.map(|value| value as u64),
     })
 }
 

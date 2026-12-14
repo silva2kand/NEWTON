@@ -737,174 +737,17 @@ pub async fn verify_split_gguf_complete(gguf: &std::path::Path) -> Result<(), Cl
     })
 }
 
-/// The split metadata from one GGUF header: `(split.no, split.count)`,
-/// zero-based shard number first. `None` when the file is not a split or
-/// does not carry the keys. The walk reads metadata key/value pairs only,
-/// skipping arrays and strings, and stops once both keys are found.
+/// The split metadata from one GGUF header, via the canonical reader in
+/// `newton-models::gguf`; the adapter maps its errors onto the pack error.
 fn read_split_metadata(
     path: &std::path::Path,
 ) -> Result<Option<(u32, u32)>, ClientError> {
-    use std::io::Read;
-
-    const GGUF_MAGIC: &[u8; 4] = b"GGUF";
-    /// Value-type ids from the GGUF spec: u8=0, i8=1, u16=2, i16=3, u32=4,
-    /// i32=5, f32=6, bool=7, string=8, array=9, u64=10, i64=11, f64=12.
-    const T_U8: u32 = 0;
-    const T_I8: u32 = 1;
-    const T_U16: u32 = 2;
-    const T_I16: u32 = 3;
-    const T_U32: u32 = 4;
-    const T_I32: u32 = 5;
-    const T_F32: u32 = 6;
-    const T_BOOL: u32 = 7;
-    const T_STRING: u32 = 8;
-    const T_ARRAY: u32 = 9;
-    const T_U64: u32 = 10;
-    const T_I64: u32 = 11;
-    const T_F64: u32 = 12;
-    const MAX_METADATA: u64 = 100_000;
-    const MAX_KEY_BYTES: u64 = 4_096;
-    const MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
-
-    fn scalar<R: Read>(reader: &mut R, bytes: usize) -> std::io::Result<u64> {
-        let mut buffer = [0u8; 8];
-        reader.read_exact(&mut buffer[..bytes])?;
-        let mut value = 0u64;
-        for byte in buffer[..bytes].iter().rev() {
-            value = (value << 8) | u64::from(*byte);
-        }
-        Ok(value)
+    match newton_models::gguf::read_split_metadata(path) {
+        Ok(result) => Ok(result),
+        Err(error) => Err(ClientError::PackIncomplete {
+            detail: error.to_string(),
+        }),
     }
-
-    fn skip_value<R: Read>(reader: &mut R, value_type: u32) -> std::io::Result<()> {
-        match value_type {
-            T_U8 | T_I8 | T_BOOL => {
-                scalar(reader, 1)?;
-            }
-            T_U16 | T_I16 => {
-                scalar(reader, 2)?;
-            }
-            T_U32 | T_I32 | T_F32 => {
-                scalar(reader, 4)?;
-            }
-            T_U64 | T_I64 | T_F64 => {
-                scalar(reader, 8)?;
-            }
-            T_STRING => {
-                let len = scalar(reader, 8)?;
-                // Values can be long (an embedded chat template runs to
-                // tens of KiB); only keys are bounded at MAX_KEY_BYTES.
-                if len > MAX_STRING_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "metadata string is implausibly long",
-                    ));
-                }
-                let mut skip = vec![0u8; len as usize];
-                reader.read_exact(&mut skip)?;
-            }
-            T_ARRAY => {
-                let element_type = scalar(reader, 4)? as u32;
-                let count = scalar(reader, 8)?;
-                // Tokenizer vocab arrays run to hundreds of thousands of
-                // entries; the cap only rejects implausible headers.
-                if count > 50_000_000 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "metadata array is implausibly long",
-                    ));
-                }
-                for _ in 0..count {
-                    skip_value(reader, element_type)?;
-                }
-            }
-            other => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unknown metadata value type {other}"),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    let mut file = std::fs::File::open(path).map_err(|error| ClientError::PackIncomplete {
-        detail: format!("{} is unreadable: {error}", path.display()),
-    })?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
-        .map_err(|error| ClientError::PackIncomplete {
-            detail: format!("{} is not a readable GGUF: {error}", path.display()),
-        })?;
-    if &magic != GGUF_MAGIC {
-        return Ok(None);
-    }
-    let mut reader = std::io::BufReader::new(file);
-    let _version = scalar(&mut reader, 4).map_err(io_error)?;
-    let _tensor_count = scalar(&mut reader, 8).map_err(io_error)?;
-    let metadata_count = scalar(&mut reader, 8).map_err(io_error)?;
-    if metadata_count > MAX_METADATA {
-        return Err(ClientError::PackIncomplete {
-            detail: format!(
-                "{} declares {metadata_count} metadata entries; the header is not plausible",
-                path.display()
-            ),
-        });
-    }
-
-    fn io_error(error: std::io::Error) -> ClientError {
-        ClientError::PackIncomplete {
-            detail: format!("the GGUF header is truncated: {error}"),
-        }
-    }
-
-    let mut split_no: Option<u32> = None;
-    let mut split_count: Option<u32> = None;
-    for _ in 0..metadata_count {
-        let key_len = scalar(&mut reader, 8).map_err(io_error)?;
-        if key_len > MAX_KEY_BYTES {
-            return Err(io_error(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "metadata key is implausibly long",
-            )));
-        }
-        let mut key = vec![0u8; key_len as usize];
-        reader.read_exact(&mut key).map_err(io_error)?;
-        let key = String::from_utf8_lossy(&key).to_string();
-        let value_type = scalar(&mut reader, 4).map_err(io_error)? as u32;
-        let split_key = key
-            .split_once('.')
-            .map(|(_, suffix)| suffix)
-            .unwrap_or(&key);
-        let is_split_key = matches!(split_key, "split.no" | "split.count");
-        if is_split_key {
-            let value = match value_type {
-                T_U16 | T_I16 => scalar(&mut reader, 2).map_err(io_error)?,
-                T_U32 | T_I32 => scalar(&mut reader, 4).map_err(io_error)?,
-                T_U64 | T_I64 => scalar(&mut reader, 8).map_err(io_error)?,
-                _ => {
-                    skip_value(&mut reader, value_type).map_err(io_error)?;
-                    u64::MAX
-                }
-            };
-            if value != u64::MAX {
-                if split_key == "split.no" {
-                    split_no = Some(value as u32);
-                } else {
-                    split_count = Some(value as u32);
-                }
-            }
-        } else {
-            skip_value(&mut reader, value_type).map_err(io_error)?;
-        }
-        if split_no.is_some() && split_count.is_some() {
-            break;
-        }
-    }
-    Ok(match (split_no, split_count) {
-        (Some(split_no), Some(split_count)) => Some((split_no, split_count)),
-        _ => None,
-    })
 }
 
 /// Verify every required pack file: present and byte-identical to the
@@ -2241,7 +2084,6 @@ expert_cache_mib=1000 expert_cache_full_mib=2000 vram_free_mib=3000 prompt_chunk
     /// metadata the split check reads (`split.no` and `split.count`,
     /// zero-based shard number).
     fn write_split_gguf(path: &std::path::Path, split_no: u16, split_count: u16) {
-        use std::io::Write;
         let mut buffer = Vec::new();
         buffer.extend_from_slice(b"GGUF");
         buffer.extend_from_slice(&3u32.to_le_bytes());

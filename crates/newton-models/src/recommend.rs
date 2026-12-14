@@ -152,8 +152,13 @@ pub fn target_context(model: &ModelRecord, profile: Profile) -> u32 {
 
 pub fn requirements(model: &ModelRecord, profile: Profile) -> ModelRequirements {
     let context_tokens = target_context(model, profile);
+    // The fit input is the whole artifact across verified shards, never
+    // the imported file's own size: a two-shard Qwen4 pack is 24.4 GB, and
+    // a fit computed against shard 1's 13.0 GB undercounts by the sibling.
+    // Rows written before the field fall back to `size_bytes`.
+    let weights_bytes = model.total_artifact_bytes.unwrap_or(model.size_bytes);
     ModelRequirements {
-        weights_bytes: model.size_bytes,
+        weights_bytes,
         kv_cache_bytes: estimate_kv_bytes(model, context_tokens),
         context_tokens,
         total_layers: model.block_count.unwrap_or(0),
@@ -287,6 +292,7 @@ mod tests {
             latent_width: None,
             shared_expert: None,
             per_layer_input_width: None,
+            total_artifact_bytes: None,
             quantization: Some("Q4_K_M".into()),
             context_length: Some(8192),
             block_count: Some(32),
@@ -409,6 +415,7 @@ mod tests {
             latent_width: None,
             shared_expert: None,
             per_layer_input_width: None,
+            total_artifact_bytes: None,
             quantization: None,
             context_length: Some(524_288),
             block_count: None,

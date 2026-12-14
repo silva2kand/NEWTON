@@ -694,11 +694,41 @@ impl RunGuard {
         }
         let (peak_vram, peak_ram, peak_source) = peaks_from_delta(delta.as_ref());
 
+        // Row integrity: the counters are the mechanism's evidence and the
+        // declaration is the mechanism's name. A run whose backend reported
+        // nonzero draft counters without a declared spec_source produced
+        // exactly this on the first live chat (counters 4/2, source null)
+        // -- a row that reads as a clean `ok` while saying nothing about
+        // what drafted. It finishes failed/failed/spec_source_undeclared
+        // at stage generate instead; the chat response itself is unaffected.
+        let declared_spec_source = self
+            .loaded
+            .draft_plan
+            .as_ref()
+            .and_then(|plan| plan.spec_source.clone());
+        let reported_counters = self
+            .draft_counters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let spec_integrity = (reported_counters
+            .as_ref()
+            .is_some_and(|counters| counters.offered > 0)
+            && declared_spec_source.is_none())
+        .then_some(PlanErrorKind::SpecSourceUndeclared);
         let finish = PlanOutcomeFinish {
-            status: commit.row.status,
+            status: if spec_integrity.is_some() {
+                OutcomeStatus::Failed
+            } else {
+                commit.row.status
+            },
             stage: commit.row.stage,
-            outcome: commit.row.outcome.to_string(),
-            error_kind: commit.row.error_kind,
+            outcome: if spec_integrity.is_some() {
+                "failed".to_string()
+            } else {
+                commit.row.outcome.to_string()
+            },
+            error_kind: spec_integrity.or(commit.row.error_kind),
             cancel_reason: commit.row.cancel_reason.map(str::to_string),
             finish_reason: Some(commit.row.finish_reason.to_string()),
             ttft_ms,
@@ -781,11 +811,7 @@ impl RunGuard {
             // capability: a backend that did not draft must not look like one
             // that drafted with zero counters. The rate is derived here and
             // stays None when the offered count is zero.
-            let counters = self
-                .draft_counters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+            let counters = reported_counters;
             if let Some(counters) = counters {
                 let rate = (counters.offered > 0)
                     .then(|| counters.accepted as f32 / counters.offered as f32);
@@ -800,9 +826,10 @@ impl RunGuard {
             }
         }
 
-        // A run row is written only when the prompt count is known. An unknown
-        // count must not become a training zero.
-        if commit.row.status == OutcomeStatus::Ok {
+        // A run row is written only when the prompt count is known and the
+        // row passed the spec-source integrity check: an undeclared-mechanism
+        // row is not training data.
+        if commit.row.status == OutcomeStatus::Ok && spec_integrity.is_none() {
             if let Some(prompt_tokens) = prompt_tokens {
                 let run = RunRecordInput {
                     model_id: self.loaded.record.id,
@@ -1576,6 +1603,10 @@ mod tests {
         /// The strength-scale doc a `refusal_control` backend must carry;
         /// the registry refuses an undocumented steering backend.
         steering_doc: String,
+        /// When set, overrides the inner backend's `mmap` declaration: the
+        /// fit input rule differs between mmap and non-mmap backends, and
+        /// the tests need both.
+        declares_mmap: Option<bool>,
         /// When set to false while `spec_source_mtp` is set, the backend
         /// cannot turn its own drafting off -- the strata-poly 0.1.66 shape.
         spec_disabled_honored: bool,
@@ -1615,6 +1646,7 @@ mod tests {
                 dflash2_supported: false,
                 declares_refusal_control: false,
                 steering_doc: String::new(),
+                declares_mmap: None,
                 spec_disabled_honored: true,
                 reports_draft_counters: false,
                 reported_draft_counters: None,
@@ -1653,6 +1685,9 @@ mod tests {
                 capabilities.speculative_decoding || self.declares_speculative_decoding;
             capabilities.dflash2_supported = self.dflash2_supported;
             capabilities.refusal_control = self.declares_refusal_control;
+            if let Some(mmap) = self.declares_mmap {
+                capabilities.mmap = mmap;
+            }
             capabilities.refusal_control_strength_doc = self.steering_doc.clone();
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
             capabilities.reports_draft_counters = self.reports_draft_counters;
@@ -3425,6 +3460,203 @@ mod tests {
         );
         assert_eq!(row.draft_tokens, Some(0));
         assert_eq!(row.draft_acceptance_rate, None);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn draft_counters_present_with_null_spec_source_is_refused() {
+        // The counters are the mechanism's evidence, the declaration is the
+        // mechanism's name. A backend that reports nonzero draft counters
+        // without declaring what drafted produced exactly this on the first
+        // live chat (counters 4/2, source null): the row must not read as a
+        // clean `ok` -- it finishes failed/failed/spec_source_undeclared at
+        // stage generate, and it is not training data.
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Wv", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reports_draft_counters = true;
+        scripted.reported_draft_counters = Some(DraftCounters {
+            offered: 4,
+            accepted: 2,
+        });
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.outcome, "failed");
+        assert_eq!(row.error_kind.as_deref(), Some("spec_source_undeclared"));
+        assert_eq!(row.stage, "generate");
+        assert_eq!(
+            row.draft_tokens,
+            Some(4),
+            "the counters stay recorded: they are the evidence"
+        );
+        assert_eq!(row.spec_source, None);
+
+        cleanup(state, &db_path);
+    }
+
+    /// A minimal GGUF shard with the split metadata the completeness
+    /// check and the total-bytes sum read, plus filler bytes so the two
+    /// shards have different, known sizes.
+    fn write_split_shard(
+        path: &std::path::Path,
+        split_no: u16,
+        split_count: u16,
+        filler_bytes: usize,
+    ) {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"GGUF");
+        buffer.extend_from_slice(&3u32.to_le_bytes());
+        buffer.extend_from_slice(&0u64.to_le_bytes());
+        buffer.extend_from_slice(&6u64.to_le_bytes());
+        let push_text = |buffer: &mut Vec<u8>, key: &str, value: &str| {
+            buffer.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buffer.extend_from_slice(key.as_bytes());
+            buffer.extend_from_slice(&8u32.to_le_bytes());
+            buffer.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            buffer.extend_from_slice(value.as_bytes());
+        };
+        let push_u32 = |buffer: &mut Vec<u8>, key: &str, value: u32| {
+            buffer.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buffer.extend_from_slice(key.as_bytes());
+            buffer.extend_from_slice(&4u32.to_le_bytes());
+            buffer.extend_from_slice(&value.to_le_bytes());
+        };
+        let push_u16 = |buffer: &mut Vec<u8>, key: &str, value: u16| {
+            buffer.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buffer.extend_from_slice(key.as_bytes());
+            buffer.extend_from_slice(&2u32.to_le_bytes());
+            buffer.extend_from_slice(&value.to_le_bytes());
+        };
+        push_text(&mut buffer, "general.architecture", "llama");
+        push_text(&mut buffer, "general.name", "split-test");
+        push_u32(&mut buffer, "llama.context_length", 8_192);
+        push_u32(&mut buffer, "llama.block_count", 2);
+        push_u16(&mut buffer, "llama.split.no", split_no);
+        push_u16(&mut buffer, "llama.split.count", split_count);
+        buffer.extend(std::iter::repeat(0u8).take(filler_bytes));
+        std::fs::write(path, buffer).unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_artifact_total_bytes_sums_shards_and_fit_input_uses_backend_budget() {
+        // The identity and the fit input are different numbers for a split
+        // artifact: the row's total sums every verified shard (24.4 GB on
+        // the real Qwen4 pack, where `size_bytes` alone was shard 1's 13),
+        // and an mmap-declaring backend's fit input is its resident budget
+        // -- the plan's VRAM claim -- with the rest streamed from disk.
+        let dir = newton_test_support::test_tempdir("split-total");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-split-total-{unique}.db"));
+        let shard_1 = dir.join("model-00001-of-00002.gguf");
+        let shard_2 = dir.join("model-00002-of-00002.gguf");
+        write_split_shard(&shard_1, 0, 2, 1_000);
+        write_split_shard(&shard_2, 1, 2, 2_000);
+        let shard_1_bytes = std::fs::metadata(&shard_1).unwrap().len();
+        let shard_2_bytes = std::fs::metadata(&shard_2).unwrap().len();
+
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store.import_gguf(&shard_1).unwrap();
+        assert_eq!(record.size_bytes, shard_1_bytes, "size_bytes stays the imported file");
+        assert_eq!(
+            record.total_artifact_bytes,
+            Some(shard_1_bytes + shard_2_bytes),
+            "the row's total sums both shards"
+        );
+
+        // The mock declares mmap: the verdict is the streaming one, with
+        // the plan's own VRAM claim as the resident budget.
+        let backend: Arc<dyn InferenceBackend> = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend).expect("the backend registers");
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+        let plan = state
+            .plan_model(&record, Profile::Performance)
+            .expect("the tiny artifact plans");
+        match state.fits_here_context(&record) {
+            crate::state::FitHereContext::FitsStreaming {
+                total_artifact_bytes: total,
+                resident_bytes,
+                streamed_bytes,
+                ..
+            } => {
+                assert_eq!(total, shard_1_bytes + shard_2_bytes);
+                assert_eq!(resident_bytes, plan.claim.vram_bytes, "the resident budget is the plan's VRAM claim");
+                assert_eq!(streamed_bytes, total - resident_bytes);
+            }
+            other => panic!("an mmap backend on a split artifact streams: {other:?}"),
+        }
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn non_mmap_backend_uses_total_artifact_bytes_for_fit_input() {
+        // A backend that does not declare mmap must hold the whole artifact
+        // somewhere: its fit input is the summed total, never the imported
+        // file's own size.
+        let dir = newton_test_support::test_tempdir("split-non-mmap");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-split-non-mmap-{unique}.db"));
+        let shard_1 = dir.join("model-00001-of-00002.gguf");
+        let shard_2 = dir.join("model-00002-of-00002.gguf");
+        write_split_shard(&shard_1, 0, 2, 1_000);
+        write_split_shard(&shard_2, 1, 2, 2_000);
+        let total = std::fs::metadata(&shard_1).unwrap().len()
+            + std::fs::metadata(&shard_2).unwrap().len();
+
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store.import_gguf(&shard_1).unwrap();
+        let mut scripted = ScriptedBackend::new(ScriptMode::Answer);
+        scripted.declares_mmap = Some(false);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend).expect("the backend registers");
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+        match state.fits_here_context(&record) {
+            crate::state::FitHereContext::Fits {
+                total_artifact_bytes: summed,
+                fit_input_bytes,
+                ..
+            } => {
+                assert_eq!(summed, total);
+                assert_eq!(fit_input_bytes, total, "no mmap means nothing streams");
+            }
+            crate::state::FitHereContext::FitsStreaming { .. } => {
+                panic!("a non-mmap backend never streams")
+            }
+            other => panic!("the tiny artifact fits: {other:?}"),
+        }
 
         cleanup(state, &db_path);
     }

@@ -1390,6 +1390,39 @@ layout (STRA magic), not what this engine serves.
   `strata_poly:model1:layers33/40:ctx8192:mmaptrue:threads8`), chat ok
   twice (TTFT 6300 ms then 7504 ms, 16 completions each, finish
   `length`), engine off clean.
+- **The size split landed the same day, before Phase 1.5.**
+  `total_artifact_bytes` (summed from the verified sibling shards at
+  import; 24,474,366,240 on the real pack, where `size_bytes` alone was
+  shard 1's 12,954,108,000) is the identity the panel shows as Size, and
+  `requirements()` feeds the fit the whole artifact. The verdict now
+  distinguishes the mmap path: a backend that declares `mmap` gets
+  `fits_streaming` with the plan's VRAM claim as the resident budget and
+  the remainder as streamed bytes; a backend without mmap gets
+  `fits` with `fit_input_bytes == total_artifact_bytes`. Tests:
+  `split_artifact_total_bytes_sums_shards_and_fit_input_uses_backend_budget`,
+  `non_mmap_backend_uses_total_artifact_bytes_for_fit_input`. Live
+  re-import confirmed the summed total and the `fits_streaming` verdict.
+- **Row integrity: counters without a declared mechanism refuse.** The
+  first chat's `draft_tokens 4 / spec_source null` row is the proof the
+  rule was needed: the counters are the mechanism's evidence, the
+  declaration is its name, and a row with one but not the other finishes
+  `failed/failed/spec_source_undeclared` at stage generate and stays out
+  of the training rows. Test:
+  `draft_counters_present_with_null_spec_source_is_refused`.
+- **The freed-card rerun did not free the card.** Stopping both hermes
+  llama-servers moved free VRAM not at all (2.76 GiB before and after):
+  the holder is strata-q4-lite.exe at ~13 GiB, left running because DSH
+  is live on it. The rerun ran on the corrected arithmetic at 0/40
+  layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
+  1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
+  TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
+  high-offload decode number needs strata-q4-lite stopped, which is the
+  operator's call while DSH lives on it.
+- **Phase 1.5's environment is chosen: WSL2 with a ~16 GB memory limit**,
+  the model on a different volume from the VM's cache. WSL2 is present
+  on this machine (Ubuntu, version 2); 16 GB < 24.4 GB is the fact that
+  makes a cold read real. The A5000-native run with the card freed stays
+  a warm/warm measurement and does not carry the criterion.
 
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
@@ -1455,3 +1488,36 @@ layout (STRA magic), not what this engine serves.
   `strata_poly:model1:layers33/40:ctx8192:mmaptrue:threads8`), chat ok
   twice (TTFT 6300 ms then 7504 ms, 16 completions each, finish
   `length`), engine off clean.
+- **The size split landed the same day, before Phase 1.5.**
+  `total_artifact_bytes` (summed from the verified sibling shards at
+  import; 24,474,366,240 on the real pack, where `size_bytes` alone was
+  shard 1's 12,954,108,000) is the identity the panel shows as Size, and
+  `requirements()` feeds the fit the whole artifact. The verdict now
+  distinguishes the mmap path: a backend that declares `mmap` gets
+  `fits_streaming` with the plan's VRAM claim as the resident budget and
+  the remainder as streamed bytes; a backend without mmap gets
+  `fits` with `fit_input_bytes == total_artifact_bytes`. Tests:
+  `split_artifact_total_bytes_sums_shards_and_fit_input_uses_backend_budget`,
+  `non_mmap_backend_uses_total_artifact_bytes_for_fit_input`. Live
+  re-import confirmed the summed total and the `fits_streaming` verdict.
+- **Row integrity: counters without a declared mechanism refuse.** The
+  first chat's `draft_tokens 4 / spec_source null` row is the proof the
+  rule was needed: the counters are the mechanism's evidence, the
+  declaration is its name, and a row with one but not the other finishes
+  `failed/failed/spec_source_undeclared` at stage generate and stays out
+  of the training rows. Test:
+  `draft_counters_present_with_null_spec_source_is_refused`.
+- **The freed-card rerun did not free the card.** Stopping both hermes
+  llama-servers moved free VRAM not at all (2.76 GiB before and after):
+  the holder is strata-q4-lite.exe at ~13 GiB, left running because DSH
+  is live on it. The rerun ran on the corrected arithmetic at 0/40
+  layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
+  1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
+  TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
+  high-offload decode number needs strata-q4-lite stopped, which is the
+  operator's call while DSH lives on it.
+- **Phase 1.5's environment is chosen: WSL2 with a ~16 GB memory limit**,
+  the model on a different volume from the VM's cache. WSL2 is present
+  on this machine (Ubuntu, version 2); 16 GB < 24.4 GB is the fact that
+  makes a cold read real. The A5000-native run with the card freed stays
+  a warm/warm measurement and does not carry the criterion.

@@ -403,6 +403,27 @@ pub enum FitHereContext {
     Fits {
         ctx: u32,
         kv_kind: KvCacheType,
+        /// The artifact's whole size across verified shards: what the
+        /// panel shows as Size.
+        #[serde(default)]
+        total_artifact_bytes: u64,
+        /// What the fit check consumed: the backend's resident budget when
+        /// it declares mmap (the streamed remainder never has to fit),
+        /// the whole artifact otherwise.
+        #[serde(default)]
+        fit_input_bytes: u64,
+    },
+    /// The mmap path: the engine holds a resident tier and streams the
+    /// rest from disk, so "fits" and "the whole model is resident" are
+    /// different claims. The verdict carries both numbers, and the panel
+    /// renders "fits with SSD streaming at ctx N (X GB resident, Y GB
+    /// streamed)".
+    FitsStreaming {
+        ctx: u32,
+        kv_kind: KvCacheType,
+        total_artifact_bytes: u64,
+        resident_bytes: u64,
+        streamed_bytes: u64,
     },
     /// The weights alone exceed the card's usable VRAM: no context helps.
     WeightsDoNotFit {
@@ -1698,11 +1719,60 @@ impl AppState {
         record: &ModelRecord,
         snapshot: &HardwareSnapshot,
     ) -> FitHereContext {
-        match self.plan_model_against(record, Profile::Performance, snapshot) {
-            Ok(plan) => FitHereContext::Fits {
-                ctx: plan.context_tokens,
-                kv_kind: plan.kv_cache_type,
-            },
+        let total_artifact_bytes = record.total_artifact_bytes.unwrap_or(record.size_bytes);
+        let verdict = (|| -> Result<(PlacementPlan, bool), ApiError> {
+            let backend = self.select_backend(record)?;
+            let mmap = backend.capabilities().mmap;
+            let request = ScheduleRequest {
+                model_id: record.id,
+                variant_id: None,
+                profile_id: None,
+                requirements: requirements(record, Profile::Performance),
+                backend: BackendCandidate {
+                    name: backend.name().to_string(),
+                    capabilities: backend.capabilities(),
+                },
+                expert_routing: None,
+                kv_offload: None,
+                kv_quant_allowed: true,
+                required_context_tokens: None,
+            };
+            self.scheduler
+                .plan(&request, snapshot)
+                .map(|plan| (plan, mmap))
+                .map_err(ApiError::from)
+        })();
+        match verdict {
+            Ok((plan, mmap)) => {
+                // An mmap-declaring backend never has to hold the whole
+                // artifact: its resident budget is the plan's VRAM claim,
+                // and the rest streams from disk. A backend without mmap
+                // must hold everything somewhere, so its fit input is the
+                // whole artifact.
+                let streamed = mmap
+                    .then(|| total_artifact_bytes.saturating_sub(plan.claim.vram_bytes))
+                    .filter(|streamed| *streamed > 0);
+                if let Some(streamed_bytes) = streamed {
+                    FitHereContext::FitsStreaming {
+                        ctx: plan.context_tokens,
+                        kv_kind: plan.kv_cache_type,
+                        total_artifact_bytes,
+                        resident_bytes: plan.claim.vram_bytes,
+                        streamed_bytes,
+                    }
+                } else {
+                    FitHereContext::Fits {
+                        ctx: plan.context_tokens,
+                        kv_kind: plan.kv_cache_type,
+                        total_artifact_bytes,
+                        fit_input_bytes: if mmap {
+                            plan.claim.vram_bytes
+                        } else {
+                            total_artifact_bytes
+                        },
+                    }
+                }
+            }
             Err(error) => {
                 let detail =
                     |key: &str| error.details.get(key).and_then(serde_json::Value::as_u64);
@@ -1713,6 +1783,8 @@ impl AppState {
                     Some(largest) if largest >= MIN_CONTEXT => FitHereContext::Fits {
                         ctx: largest as u32,
                         kv_kind: KvCacheType::F16,
+                        total_artifact_bytes,
+                        fit_input_bytes: total_artifact_bytes,
                     },
                     Some(_) => FitHereContext::WeightsDoNotFit {
                         weights_bytes: detail("weights_bytes").unwrap_or(0),
@@ -4331,9 +4403,18 @@ mod tests {
         // Roomy: the plan admits, so fits_here reports the plan's own pair.
         let roomy = AppState::new(cpu_hardware(), backends, store, None);
         let plan = roomy.plan_model(&record, Profile::Performance).expect("the roomy plan admits");
+        let total_artifact_bytes = record.total_artifact_bytes.unwrap_or(record.size_bytes);
+        // SlowBackend declares mmap: on a CPU-only snapshot the resident
+        // budget is 0 and the whole artifact streams from disk.
         assert_eq!(
             roomy.fits_here_context(&record),
-            FitHereContext::Fits { ctx: plan.context_tokens, kv_kind: plan.kv_cache_type },
+            FitHereContext::FitsStreaming {
+                ctx: plan.context_tokens,
+                kv_kind: plan.kv_cache_type,
+                total_artifact_bytes,
+                resident_bytes: plan.claim.vram_bytes,
+                streamed_bytes: total_artifact_bytes - plan.claim.vram_bytes,
+            },
         );
 
         // Tight: almost no memory, so the weights themselves cannot fit and
@@ -4355,7 +4436,16 @@ mod tests {
                 match detail("largest_fitting_context") {
                     Some(largest) if largest >= 512 => assert_eq!(
                         fits_here,
-                        FitHereContext::Fits { ctx: largest as u32, kv_kind: KvCacheType::F16 },
+                        FitHereContext::Fits {
+                            ctx: largest as u32,
+                            kv_kind: KvCacheType::F16,
+                            total_artifact_bytes: record
+                                .total_artifact_bytes
+                                .unwrap_or(record.size_bytes),
+                            fit_input_bytes: record
+                                .total_artifact_bytes
+                                .unwrap_or(record.size_bytes),
+                        },
                     ),
                     Some(_) => assert_eq!(
                         fits_here,
@@ -4430,6 +4520,7 @@ mod tests {
         // A model that genuinely does not fit passes the check.
         let mut oversized = record.clone();
         oversized.size_bytes = 20 * GIB;
+        oversized.total_artifact_bytes = Some(20 * GIB);
         state
             .validate_archive_reason(&oversized, &reason)
             .await
@@ -4449,6 +4540,7 @@ mod tests {
         // them fitting, but weights + KV(4,096) + headroom exceeds the card,
         // so the reason is true and the archive passes.
         boundary.size_bytes = 7 * GIB - min_kv / 2;
+        boundary.total_artifact_bytes = Some(7 * GIB - min_kv / 2);
         state
             .validate_archive_reason(&boundary, &reason)
             .await

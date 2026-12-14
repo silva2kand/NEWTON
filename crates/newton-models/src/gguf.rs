@@ -239,6 +239,110 @@ impl MetaValue {
     }
 }
 
+/// The split metadata from one GGUF header: `(split.no, split.count)`,
+/// zero-based shard number first. `None` when the file is not a GGUF this
+/// reader knows or does not carry the keys. The walk reads metadata
+/// key/value pairs only, skipping values, and stops once both keys are
+/// found. This is the canonical reader; the strata adapter maps its
+/// errors onto the pack error.
+pub fn read_split_metadata(path: &Path) -> Result<Option<(u32, u32)>, ModelError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        return Ok(None);
+    }
+    let version = read_u32(&mut reader)?;
+    if !(1..=3).contains(&version) {
+        return Ok(None);
+    }
+    let _tensor_count = read_u64(&mut reader)?;
+    let metadata_count = read_u64(&mut reader)?;
+    if metadata_count > 1_000_000 {
+        return Err(ModelError::Invalid(format!(
+            "metadata count {metadata_count} is not plausible"
+        )));
+    }
+    let mut split_no: Option<u32> = None;
+    let mut split_count: Option<u32> = None;
+    for _ in 0..metadata_count {
+        let key = read_string(&mut reader, MAX_KEY_BYTES)?;
+        let value_type = read_u32(&mut reader)?;
+        // The keys are bare (`split.no`) or architecture-prefixed
+        // (`llama.split.no`): match on the ending, not the last segment.
+        let is_split_key = key.ends_with(".split.no") || key == "split.no";
+        let is_count_key = key.ends_with(".split.count") || key == "split.count";
+        if is_split_key || is_count_key {
+            if let Some(value) = read_scalar(&mut reader, value_type)?.as_u64() {
+                if is_split_key {
+                    split_no = Some(value as u32);
+                } else {
+                    split_count = Some(value as u32);
+                }
+                continue;
+            }
+        }
+        skip_value(&mut reader, value_type, 0)?;
+        if split_no.is_some() && split_count.is_some() {
+            break;
+        }
+    }
+    Ok(match (split_no, split_count) {
+        (Some(split_no), Some(split_count)) => Some((split_no, split_count)),
+        _ => None,
+    })
+}
+
+/// The artifact's whole size across its shards: the imported file's size
+/// plus every sibling shard the GGUF split convention names that is
+/// present beside it. A non-split file totals to its own size. A missing
+/// sibling undercounts here and is refused at load by the adapter's
+/// completeness check -- this number is the identity, the load is the
+/// gate.
+pub fn total_split_artifact_bytes(path: &Path) -> Result<u64, ModelError> {
+    let self_size = std::fs::metadata(path)?.len();
+    let Some((split_no, split_count)) = read_split_metadata(path)? else {
+        return Ok(self_size);
+    };
+    if split_count <= 1 {
+        return Ok(self_size);
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let shard_number = |index: u32| format!("{:05}", index + 1);
+    let total = format!("{:05}", split_count);
+    let own = shard_number(split_no);
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, extension)) => (stem.to_string(), extension.to_string()),
+        None => (file_name.to_string(), String::new()),
+    };
+    let own_pattern = format!("-{own}-of-{total}");
+    let mut total_bytes = self_size;
+    if !stem.contains(&own_pattern) {
+        // No split naming to derive siblings from: the file's own size is
+        // all this reader can vouch for.
+        return Ok(self_size);
+    }
+    for index in 0..split_count {
+        if index == split_no {
+            continue;
+        }
+        let shard_pattern = format!("-{}-of-{}", shard_number(index), total);
+        let sibling = path.with_file_name(format!(
+            "{}.{}",
+            stem.replace(&own_pattern, &shard_pattern),
+            extension
+        ));
+        if sibling.is_file() {
+            total_bytes = total_bytes.saturating_add(std::fs::metadata(&sibling)?.len());
+        }
+    }
+    Ok(total_bytes)
+}
+
 pub fn read_gguf_info(path: &Path) -> Result<GgufInfo, ModelError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
@@ -1050,18 +1154,6 @@ mod tests {
         assert_eq!(info.ple_params, Some(1_000_000_000));
 
         // An export that does write an explicit latent width parses it.
-        let mut with_latent = qwen4_header_gguf();
-        {
-            use std::io::Write;
-            // Rebuild with the extra key: patch the metadata count and
-            // append one u32 entry.
-            let mut fixed = Vec::new();
-            fixed.extend_from_slice(&with_latent[..16]);
-            fixed.extend_from_slice(&5u64.to_le_bytes());
-            fixed.extend_from_slice(&with_latent[24..]);
-            with_latent = fixed;
-            with_latent.extend_from_slice(b"\0\0\0\0");
-        }
         let mut rebuilt = Vec::new();
         rebuilt.extend_from_slice(b"GGUF");
         rebuilt.extend_from_slice(&3u32.to_le_bytes());
@@ -1072,7 +1164,6 @@ mod tests {
         push_u32_value(&mut rebuilt, "qwen4.embedding_length_per_layer_input", 128);
         push_u32_value(&mut rebuilt, "qwen4.latent_width", 1792);
         push_u64_value(&mut rebuilt, "qwen4.ple_params", 1_000_000_000);
-        let _ = with_latent;
         let mut reader = std::io::Cursor::new(rebuilt);
         let info = read_gguf_info_from(&mut reader).unwrap();
         assert_eq!(info.latent_width, Some(1792));
