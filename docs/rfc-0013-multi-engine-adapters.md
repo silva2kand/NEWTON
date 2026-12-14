@@ -1868,6 +1868,18 @@ with `--spec-type draft-dflash2 --model-draft <drafter>`, at `--temp 0
 --top-k 1`; each triplet internally identical, then the two streams equal. The
 day a build lands it runs by un-ignoring.
 
+**How the tests are gated, exactly.** Both are `#[ignore]`d with a reason
+that names what they need, and cargo prints that reason in every normal run --
+so a CI log says "ignored, needs a llama-server build with --spec-type
+draft-dflash2 and the DFlash2 drafter GGUF" without anyone passing a flag, and
+a fresh checkout cannot go red for a missing artifact. Neither embeds a model
+path: the baseline reads `NEWTON_BASELINE_MODEL` and asserts the file exists
+before running, the DFlash2 check reads `NEWTON_DFLASH2_TARGET` and
+`NEWTON_DFLASH2_DRAFTER`, and the build path is `NEWTON_LLAMA_SERVER` with the
+`spark-x25` binary only as a fallback. The dynamic detail -- which build was
+found and which `--spec-type` values it accepts -- is produced by the trigger
+and is visible on `--ignored` or `--nocapture` runs, not in a normal one.
+
 **The determinism baseline is measured, and it is engine-specific.** A separate
 `#[ignore]`d test, `llama_cpp_temp_zero_baseline_is_three_identical_runs`, needs
 only a GGUF and was run here against build 10872 with
