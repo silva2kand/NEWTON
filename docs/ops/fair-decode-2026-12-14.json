@@ -163,19 +163,60 @@
       ]
     }
   ],
-  "decode_tok_s": [
-    null,
-    null
-  ],
-  "expert_residency_share": [
-    0.9103,
-    0.9031
-  ],
-  "layers_offloaded": [
-    20726,
-    19341
-  ],
   "decode_tok_s_ids_run": 1.51,
-  "restart_verified": "the launcher (strata_control.runtime --host launch-compact-long, socket 127.0.0.1:57932) fronts a serve.server API on 127.0.0.1:18080 that loads the engine on demand; a direct strata-q4-lite start is an orphan (no socket wiring) and was removed. Verified serving with a 29-token request: 'the engine is running again', 17 completion tokens at 29.6 tok/s.",
-  "decode_band_note": "decode estimated from engine_decode_ms at MAX_NEW 64: run 1 63/24.58 s = 2.6 tok/s (residency 0.91), run 2 63/28.82 s = 2.2 tok/s (residency 0.90), run 3 with collected ids 63/41.85 s = 1.51 tok/s (residency 0.81). Band 1.5-2.6 tok/s at 0.81-0.91 residency vs 1.34 tok/s at 0/40 -- the tier roughly doubles decode on this machine, it does not reach the 10-30 tok/s band."
+  "restart_verified": "the engine is a child of the launcher's serve.server (socket 127.0.0.1:57932, API 127.0.0.1:18080); a direct strata-q4-lite start is an orphan with no socket wiring and was removed. The model reloaded on demand and answered a 29-token request ('the engine is running again', 17 tokens at 29.6 tok/s). That 29.6 tok/s is DSH's strata-q4-lite serving qwen4-35b-a3b-compact, a different engine from the Newton probe, and is not a Newton decode figure.",
+  "what": "fair-decode attempt: three runs on the real pack with strata-q4-lite stopped in a DSH-idle window. Recorded as a measurement of a different configuration than the 1.34 tok/s all-RAM run, not as an isolated resident-tier measurement -- the layer split was never recorded, so the comparison is confounded.",
+  "vram_reconciliation": {
+    "measured_before_stop_mib": 11048,
+    "measured_after_stop_mib": 11271,
+    "freed_by_stop_mib": 223,
+    "the_three_readings_that_disagree": {
+      "phase_1_era_free_mib": 2826,
+      "before_stop_free_mib": 11048,
+      "after_reload_free_mib": 2891,
+      "phase_1_rerun_free_mib": 2826,
+      "phase_1_4_probe_free_mib": 29
+    },
+    "engine_log_evidence": "strata's engine log (launch/compact-long.engine.log) records its last start before the reload at 2026-12-14 02:02:57, and that start claims 'experts: 10240 in VRAM (8.00 GiB) ... card free before 10.11 GiB (elastic)'. From 02:02 it therefore held 8 GiB, which cannot be reconciled with a machine-wide 5.1 GiB in use at 10:38 unless that allocation was no longer resident. There is no shutdown or release line between 02:02:57 and the 10:45:16 reload.",
+    "what_released_the_8_3_gib": "unresolved",
+    "candidates": [
+      "the six Phase 1.4 probe engines, each claiming the card elastically, all exiting 09:00-09:09",
+      "WDDM paging of strata's idle allocation to host memory when other CUDA contexts wanted the card"
+    ],
+    "why_unresolved": "no artifact timestamp separates the two; the earlier claim that it 'is not a third process' was not supported and is withdrawn.",
+    "what_the_measurement_does_rest_on": "nvidia-smi read 11048 MiB free before the runs and 11271 MiB after the stop, so the card was free when the engine loaded. The 223 MiB is what killing strata added; it is not what the runs had available.",
+    "layer_count_note": "strata's own log for its model reads 'trunk 2.11 GiB, experts 8.00 GiB, 40 layers' -- the 40 in 33/40 and 0/40 is a model property, while which layers are offloaded is newtond's plan decision. The probe never records it."
+  },
+  "engine_startup_line_is_identical_across_regimes": "all nine runs in the RFC's records (six Phase 1.4 runs and these three) print expert_slots=10496 expert_cache_mib=10184 vram_free_mib=0. The engine's own startup line does not distinguish the held card from the freed card; the OS-level nvidia-smi reading does (29 MiB free in the Phase 1.4 runs, 11048-11271 MiB free here). The residency share moved with it (0.69-0.78 -> 0.81-0.91) -- a correlation; the exact semantics of experts_from_vram after an elastic claim are not established by any artifact.",
+  "layer_split": {
+    "recorded": false,
+    "why": "the probe reports expert counts (experts_from_vram/experts_total), not layers. The 33/40 figure is newtond's plan string from the live registration and 0/40 is the fit verdict's resident-layer count for the all-RAM profile; neither is a probe counter.",
+    "consequence": "the decode comparison against the 1.34 tok/s baseline is confounded: the two configurations differ in VRAM availability, expert residency, and possibly layer placement. The improvement cannot be attributed to the resident tier alone."
+  },
+  "decode": {
+    "per_run_tok_s": [
+      2.56,
+      2.19,
+      1.51
+    ],
+    "source": "engine_decode_ms at MAX_NEW 64, 63 intervals",
+    "median_tok_s": 2.19,
+    "median_ratio_vs_baseline": 1.63,
+    "ratio_range": [
+      1.13,
+      1.91
+    ],
+    "honest_statement": "median 2.19 tok/s, 1.63x the 1.34 tok/s all-RAM baseline, range 1.13-1.91x across three runs. Three runs show the configuration helps; they do not quantify by how much."
+  },
+  "prefill_tok_s": [
+    383.7,
+    460.4,
+    413.8
+  ],
+  "ttft_ms": [
+    5438,
+    4516,
+    5017
+  ],
+  "band_reference": "the 10-30 tok/s band comes from the Strata paper: a different model, a different quantization, 82-86 GiB total memory at 45-60% residency. It is a different-configuration reference, not a prediction for this machine."
 }

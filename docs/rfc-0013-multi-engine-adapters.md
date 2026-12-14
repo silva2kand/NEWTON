@@ -1416,9 +1416,11 @@ layout (STRA magic), not what this engine serves.
   layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
   1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The
-  fair high-offload decode number was later measured in the DSH-idle
-  window (docs/ops/fair-decode-2026-12-14.json): ~2 tok/s at 0.9
-  residency, roughly double the 0/40 lower bound.
+  fair-decode attempt was later run in the DSH-idle window
+  (docs/ops/fair-decode-2026-12-14.json): median 2.19 tok/s at
+  0.81-0.91 expert residency, 1.63x the 1.34 tok/s baseline with a
+  1.13-1.91x range over three runs. That comparison is confounded by an
+  unrecorded layer split; see the fair-decode entry above.
 - **The cold-vs-warm TTFT measurement landed, under its honest name:
   Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
   evidence: the only strata-poly build is the Windows binary (no Linux
@@ -1441,10 +1443,14 @@ layout (STRA magic), not what this engine serves.
   is: with 45 GiB free after every purge, the OS cache holds the model
   with room to spare, so this measures cold first-read vs warm
   cached-read on a cache-capable machine -- the same regime as the
-  127 GiB run, with a purge that makes the first read real. And the
-  engine ran 0/40 GPU layers on an empty resident tier: a criterion
-  about the resident tier cannot be closed by an engine with no
-  resident tier. That is why this is Phase 1.4. The finding it does
+  127 GiB run, with a purge that makes the first read real. The tier
+  claim that originally made this look like a Phase 1.5 close does not
+  survive the counters: the fit verdict ran the all-RAM profile at
+  resident 0, while the six runs' own expert residency read 0.69-0.78,
+  and nothing recorded the layer split -- so the measurement cannot
+  speak to the resident tier in either direction. The RAM condition
+  alone is decisive: free RAM exceeded the artifact on every cold run.
+  That is why this is Phase 1.4. The finding it does
   establish: on a CPU-only engine on a cache-capable machine, a
   purge-verified cold read adds ~0.4 s to a ~6 s TTFT and IO is not
   the bottleneck at this configuration -- the explicit tier is
@@ -1456,27 +1462,83 @@ layout (STRA magic), not what this engine serves.
   warm on a machine where total free RAM < artifact size AND the
   engine has a non-empty resident tier* -- neither condition is
   achievable on this hardware today.
-- **The fair high-offload decode landed in the DSH-idle window.**
+- **The fair-decode attempt ran in the DSH-idle window, and its
+  attribution is weaker than the first draft of this entry claimed.**
   launch-compact-long.server.log was quiet for 95 minutes (last write
   09:00:01Z) and no timer-based watchdog restarts strata-q4-lite, so
-  the stop was taken: PID 34088 killed, VRAM 11048 -> 11271 MiB free,
-  and three clean runs on the real pack with the tier non-empty --
-  expert residency 0.903-0.910 on runs 1-2 and 0.81 on the
-  ids-collected run (the engine's own residency share jumped from the
-  held-card 0.69-0.78, the real evidence the card was freed). Decode,
-  from `engine_decode_ms` at MAX_NEW 64: 2.6 tok/s at 0.91 residency,
-  2.2 tok/s at 0.90, 1.51 tok/s with collected ids at 0.81 -- against
-  the 1.34 tok/s lower bound at 0/40. Prefill 390-460 tok/s
-  (2048-token prompt in 4.4-5.3 s), in the earlier probe's band. The
-  honest result: a non-empty resident tier roughly doubles decode on
-  this machine (1.34 -> ~2 tok/s); it does not reach the 10-30 tok/s
-  band. Record: docs/ops/fair-decode-2026-12-14.json. Restart verified
-  the right way: the engine is a child of the launcher's serve.server
-  (socket 127.0.0.1:57932, API 127.0.0.1:18080) and a direct
-  strata-q4-lite start is an orphan with no socket wiring -- the
-  orphan was removed and the model reloaded on demand, verified with a
-  29-token request ("the engine is running again", 17 tokens at
-  29.6 tok/s).
+  PID 34088 was stopped and three runs were taken on the real pack.
+  What the numbers are: decode from `engine_decode_ms` at MAX_NEW 64
+  (63 intervals) 2.56, 2.19 and 1.51 tok/s at expert residency 0.910,
+  0.903 and 0.81; TTFT 5438/4516/5017 ms; prefill 384/460/414 tok/s.
+  Median 2.19 tok/s, which is 1.63x the 1.34 tok/s baseline of the
+  all-RAM run and spans 1.13-1.91x across three runs -- wide enough
+  that three runs show *the configuration helps*, not *by how much*;
+  more runs would be needed for a quantified factor.
+- **The VRAM arithmetic does not reconcile, and the artifact that
+  comes closest to explaining it also rules out the attribution the
+  first draft made.** The stop freed 223 MiB (11048 -> 11271 MiB
+  free). Three readings stand against each other: 2.76 GiB free at the Phase 1
+  rerun (~08:56, alongside the ~13 GiB holder claim), 29 MiB free at
+  the Phase 1.4 probe (09:00), 11048 MiB free at 10:38, and 2891 MiB
+  free after the reload. Strata's own engine log
+  pins its state: its last start before the reload was 02:02:57, and
+  that start claims "10240 in VRAM (8.00 GiB) ... card free before
+  10.11 GiB (elastic)" -- so from 02:02 it held 8 GiB, which
+  contradicts a machine-wide 5.1 GiB in use at 10:38 unless that
+  allocation was no longer resident. There is no shutdown or release
+  line in the log between 02:02:57 and the 10:45:16 reload. What
+  actually released ~8.3 GiB between 08:56 and 10:38 is therefore
+  *unresolved*: the candidates are the six Phase 1.4 probe engines
+  (each claiming the card elastically, all exiting 09:00-09:09) and
+  WDDM paging of strata's idle allocation to host memory, and nothing
+  in the artifacts separates them. What the fair-decode premise does
+  rest on is measured directly and is independent of that question:
+  nvidia-smi read 11048 and 11271 MiB free around the runs, so the
+  card was free when the engine loaded. The 223 MiB is what killing
+  strata added -- not what the runs had available.
+- **The engine's own startup line does not distinguish the two
+  regimes, so the residency delta is not proof the card was freed.**
+  All nine runs in this RFC's records -- six Phase 1.4 runs and the
+  three fair-decode runs -- print the identical line
+  (expert_slots=10496, expert_cache_mib=10184, vram_free_mib=0). The
+  OS-level reading is the discriminator: 29 MiB free across the Phase
+  1.4 runs against 11048-11271 MiB free at the fair-decode runs. The
+  residency share moved with it (0.69-0.78 -> 0.81-0.91), which is
+  consistent with more cache fitting on a freer card, but the engine
+  counter's exact semantics (`experts_from_vram` with
+  `vram_free_mib=0` after an elastic claim) are not established by any
+  artifact here, so it is evidence of a correlation, not a mechanism.
+- **The layer split was never recorded, and it is the confound.** The
+  probe reports expert counts (experts_from_vram/experts_total), not
+  layers. The 33/40 figure elsewhere in this RFC is newtond's plan
+  string from the live registration, and the 0/40 figure is the fit
+  verdict's resident-layer count for the all-RAM profile -- neither is
+  a counter read from the probe engine. The fair-decode runs' layer
+  split is therefore unknown, and the 1.34 -> 2.19 tok/s comparison
+  cannot be attributed to the resident tier alone: it compares two
+  configurations that differ in VRAM availability, expert residency,
+  and possibly layer placement. A clean tier measurement needs the
+  layer split recorded per run, which the harness does not have.
+  Corollary, and a correction to the Phase 1.4 entry: "an empty
+  resident tier" was the fit verdict's 0/40 restated, while the six
+  Phase 1.4 runs' own counters read residency 0.69-0.78. Both cannot
+  describe the same tier, and nothing here resolves which. The Phase
+  1.4 rename stands on the RAM condition alone (45 GiB free after
+  every purge > the 24.5 GB artifact), not on the tier claim.
+- **The 10-30 tok/s band is not a prediction for this machine.** Those
+  figures come from the Strata paper, measured on a different model, a
+  different quantization, and 82-86 GiB of total memory at 45-60%
+  residency. This machine's measured fair decode is a median 2.19
+  tok/s, and the paper's numbers are a different-configuration
+  reference, not a target it failed to reach.
+- **Restart verified the right way.** The engine is a child of the
+  launcher's serve.server (socket 127.0.0.1:57932, API
+  127.0.0.1:18080) and a direct strata-q4-lite start is an orphan with
+  no socket wiring; the orphan was removed and the model reloaded on
+  demand, verified with a 29-token request ("the engine is running
+  again", 17 tokens at 29.6 tok/s). That 29.6 tok/s is DSH's
+  strata-q4-lite serving qwen4-35b-a3b-compact -- a different engine
+  from the Newton probe, and it says nothing about Newton's decode.
 
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
@@ -1568,9 +1630,11 @@ layout (STRA magic), not what this engine serves.
   layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
   1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
   TTFT improved on the warm OS cache, decode stayed CPU-bound. The
-  fair high-offload decode number was later measured in the DSH-idle
-  window (docs/ops/fair-decode-2026-12-14.json): ~2 tok/s at 0.9
-  residency, roughly double the 0/40 lower bound.
+  fair-decode attempt was later run in the DSH-idle window
+  (docs/ops/fair-decode-2026-12-14.json): median 2.19 tok/s at
+  0.81-0.91 expert residency, 1.63x the 1.34 tok/s baseline with a
+  1.13-1.91x range over three runs. That comparison is confounded by an
+  unrecorded layer split; see the fair-decode entry above.
 - **The cold-vs-warm TTFT measurement landed, under its honest name:
   Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
   evidence: the only strata-poly build is the Windows binary (no Linux
@@ -1593,10 +1657,14 @@ layout (STRA magic), not what this engine serves.
   is: with 45 GiB free after every purge, the OS cache holds the model
   with room to spare, so this measures cold first-read vs warm
   cached-read on a cache-capable machine -- the same regime as the
-  127 GiB run, with a purge that makes the first read real. And the
-  engine ran 0/40 GPU layers on an empty resident tier: a criterion
-  about the resident tier cannot be closed by an engine with no
-  resident tier. That is why this is Phase 1.4. The finding it does
+  127 GiB run, with a purge that makes the first read real. The tier
+  claim that originally made this look like a Phase 1.5 close does not
+  survive the counters: the fit verdict ran the all-RAM profile at
+  resident 0, while the six runs' own expert residency read 0.69-0.78,
+  and nothing recorded the layer split -- so the measurement cannot
+  speak to the resident tier in either direction. The RAM condition
+  alone is decisive: free RAM exceeded the artifact on every cold run.
+  That is why this is Phase 1.4. The finding it does
   establish: on a CPU-only engine on a cache-capable machine, a
   purge-verified cold read adds ~0.4 s to a ~6 s TTFT and IO is not
   the bottleneck at this configuration -- the explicit tier is
@@ -1608,24 +1676,80 @@ layout (STRA magic), not what this engine serves.
   warm on a machine where total free RAM < artifact size AND the
   engine has a non-empty resident tier* -- neither condition is
   achievable on this hardware today.
-- **The fair high-offload decode landed in the DSH-idle window.**
+- **The fair-decode attempt ran in the DSH-idle window, and its
+  attribution is weaker than the first draft of this entry claimed.**
   launch-compact-long.server.log was quiet for 95 minutes (last write
   09:00:01Z) and no timer-based watchdog restarts strata-q4-lite, so
-  the stop was taken: PID 34088 killed, VRAM 11048 -> 11271 MiB free,
-  and three clean runs on the real pack with the tier non-empty --
-  expert residency 0.903-0.910 on runs 1-2 and 0.81 on the
-  ids-collected run (the engine's own residency share jumped from the
-  held-card 0.69-0.78, the real evidence the card was freed). Decode,
-  from `engine_decode_ms` at MAX_NEW 64: 2.6 tok/s at 0.91 residency,
-  2.2 tok/s at 0.90, 1.51 tok/s with collected ids at 0.81 -- against
-  the 1.34 tok/s lower bound at 0/40. Prefill 390-460 tok/s
-  (2048-token prompt in 4.4-5.3 s), in the earlier probe's band. The
-  honest result: a non-empty resident tier roughly doubles decode on
-  this machine (1.34 -> ~2 tok/s); it does not reach the 10-30 tok/s
-  band. Record: docs/ops/fair-decode-2026-12-14.json. Restart verified
-  the right way: the engine is a child of the launcher's serve.server
-  (socket 127.0.0.1:57932, API 127.0.0.1:18080) and a direct
-  strata-q4-lite start is an orphan with no socket wiring -- the
-  orphan was removed and the model reloaded on demand, verified with a
-  29-token request ("the engine is running again", 17 tokens at
-  29.6 tok/s).
+  PID 34088 was stopped and three runs were taken on the real pack.
+  What the numbers are: decode from `engine_decode_ms` at MAX_NEW 64
+  (63 intervals) 2.56, 2.19 and 1.51 tok/s at expert residency 0.910,
+  0.903 and 0.81; TTFT 5438/4516/5017 ms; prefill 384/460/414 tok/s.
+  Median 2.19 tok/s, which is 1.63x the 1.34 tok/s baseline of the
+  all-RAM run and spans 1.13-1.91x across three runs -- wide enough
+  that three runs show *the configuration helps*, not *by how much*;
+  more runs would be needed for a quantified factor.
+- **The VRAM arithmetic does not reconcile, and the artifact that
+  comes closest to explaining it also rules out the attribution the
+  first draft made.** The stop freed 223 MiB (11048 -> 11271 MiB
+  free). Three readings stand against each other: 2.76 GiB free at the Phase 1
+  rerun (~08:56, alongside the ~13 GiB holder claim), 29 MiB free at
+  the Phase 1.4 probe (09:00), 11048 MiB free at 10:38, and 2891 MiB
+  free after the reload. Strata's own engine log
+  pins its state: its last start before the reload was 02:02:57, and
+  that start claims "10240 in VRAM (8.00 GiB) ... card free before
+  10.11 GiB (elastic)" -- so from 02:02 it held 8 GiB, which
+  contradicts a machine-wide 5.1 GiB in use at 10:38 unless that
+  allocation was no longer resident. There is no shutdown or release
+  line in the log between 02:02:57 and the 10:45:16 reload. What
+  actually released ~8.3 GiB between 08:56 and 10:38 is therefore
+  *unresolved*: the candidates are the six Phase 1.4 probe engines
+  (each claiming the card elastically, all exiting 09:00-09:09) and
+  WDDM paging of strata's idle allocation to host memory, and nothing
+  in the artifacts separates them. What the fair-decode premise does
+  rest on is measured directly and is independent of that question:
+  nvidia-smi read 11048 and 11271 MiB free around the runs, so the
+  card was free when the engine loaded. The 223 MiB is what killing
+  strata added -- not what the runs had available.
+- **The engine's own startup line does not distinguish the two
+  regimes, so the residency delta is not proof the card was freed.**
+  All nine runs in this RFC's records -- six Phase 1.4 runs and the
+  three fair-decode runs -- print the identical line
+  (expert_slots=10496, expert_cache_mib=10184, vram_free_mib=0). The
+  OS-level reading is the discriminator: 29 MiB free across the Phase
+  1.4 runs against 11048-11271 MiB free at the fair-decode runs. The
+  residency share moved with it (0.69-0.78 -> 0.81-0.91), which is
+  consistent with more cache fitting on a freer card, but the engine
+  counter's exact semantics (`experts_from_vram` with
+  `vram_free_mib=0` after an elastic claim) are not established by any
+  artifact here, so it is evidence of a correlation, not a mechanism.
+- **The layer split was never recorded, and it is the confound.** The
+  probe reports expert counts (experts_from_vram/experts_total), not
+  layers. The 33/40 figure elsewhere in this RFC is newtond's plan
+  string from the live registration, and the 0/40 figure is the fit
+  verdict's resident-layer count for the all-RAM profile -- neither is
+  a counter read from the probe engine. The fair-decode runs' layer
+  split is therefore unknown, and the 1.34 -> 2.19 tok/s comparison
+  cannot be attributed to the resident tier alone: it compares two
+  configurations that differ in VRAM availability, expert residency,
+  and possibly layer placement. A clean tier measurement needs the
+  layer split recorded per run, which the harness does not have.
+  Corollary, and a correction to the Phase 1.4 entry: "an empty
+  resident tier" was the fit verdict's 0/40 restated, while the six
+  Phase 1.4 runs' own counters read residency 0.69-0.78. Both cannot
+  describe the same tier, and nothing here resolves which. The Phase
+  1.4 rename stands on the RAM condition alone (45 GiB free after
+  every purge > the 24.5 GB artifact), not on the tier claim.
+- **The 10-30 tok/s band is not a prediction for this machine.** Those
+  figures come from the Strata paper, measured on a different model, a
+  different quantization, and 82-86 GiB of total memory at 45-60%
+  residency. This machine's measured fair decode is a median 2.19
+  tok/s, and the paper's numbers are a different-configuration
+  reference, not a target it failed to reach.
+- **Restart verified the right way.** The engine is a child of the
+  launcher's serve.server (socket 127.0.0.1:57932, API
+  127.0.0.1:18080) and a direct strata-q4-lite start is an orphan with
+  no socket wiring; the orphan was removed and the model reloaded on
+  demand, verified with a 29-token request ("the engine is running
+  again", 17 tokens at 29.6 tok/s). That 29.6 tok/s is DSH's
+  strata-q4-lite serving qwen4-35b-a3b-compact -- a different engine
+  from the Newton probe, and it says nothing about Newton's decode.
