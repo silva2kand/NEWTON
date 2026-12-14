@@ -1525,6 +1525,56 @@ layout (STRA magic), not what this engine serves.
   describe the same tier, and nothing here resolves which. The Phase
   1.4 rename stands on the RAM condition alone (45 GiB free after
   every purge > the 24.5 GB artifact), not on the tier claim.
+- **The clean paired experiment ran, and it withdraws the decode claim
+  outright.** Same probe engine, same flags, same prompt; card state the
+  only variable: three runs with strata's model evicted (nvidia-smi used
+  2555 MiB at spawn) and three with it resident (used 13610-13622 MiB).
+  Decode: free 1.25/2.07/2.00 (median 2.00), held 1.53/1.56/1.64 (median
+  1.56) -- the within-state range is wider than the between-state
+  difference, so decode does not move beyond run-to-run noise. What the
+  card state does change is load and first token, reproducibly across all
+  three runs of each state: READY 9.8-10.6 s free vs 15.4-19.4 s held
+  (~1.7x), TTFT 5784-6628 ms free vs 6821-9396 ms held (~1.3x). The
+  reason decode is insensitive is visible in the engine's own numbers:
+  peak used is 15915-16143 MiB in every run, so the engine reclaims the
+  whole card in both states (WDDM eviction of the foreign holder) and
+  steady-state occupancy is identical. The 2.19 tok/s reported for the
+  fair-decode runs is one draw from this distribution, and the 1.34 tok/s
+  baseline is a newtond run (plan `layers0/40`, ctx 8192) against probe
+  runs (no plan, ctx 4096) -- different harness, different context. The
+  1.63x ratio is withdrawn: there is no measured decode difference to
+  attribute to the resident tier on this machine. Record:
+  docs/ops/paired-card-experiment-2026-12-14.json.
+- **The `wddm_spill_detected` check cannot answer the paging question, and
+  the paging question is now answered a different way.** The three
+  fair-decode runs produced no `plan_outcomes` rows at all (probe engine,
+  not newtond); the live database holds two rows, both `layers0/40`; and
+  the check is gated on `plan.claim.vram_bytes > 0`, so an all-RAM plan
+  could never trip it. It has never fired on this path. The measurement
+  that does answer it: one probe run sampled end to end reached 16140 MiB
+  used (36 MiB free) and on exit dropped the machine's use to 2555 MiB,
+  with strata's 13.3 GiB never returning. Both earlier candidates were the
+  same event -- the probe's elastic claim evicted strata's pages under WDDM
+  and Windows did not refault them -- and the engine says so in its own
+  stderr ("VRAM pressure guard: dxgi=12944/4176 MiB cuda_free=0 MiB ->
+  arena=384 MiB"). That is also why killing strata freed only 223 MiB: its
+  residency was already gone.
+- **Terminology, corrected by measurement: there is one tier, and it is
+  VRAM.** The engine exposes a single expert tier (VRAM) plus pinned host
+  memory; it has no RAM-tier counter, so 0.69-0.78 was never "RAM
+  residency". It is a VRAM cache-hit share of the experts the token stream
+  touched -- and it reads 0.766-0.804 in *both* card states of the paired
+  experiment while the fair-decode runs read 0.90, so it moves with the
+  token stream and cache warm-up, not with the card. Comparing shares
+  across runs is comparing routing patterns, not tier occupancy.
+- **Harness fields added, and the one that cannot be added.**
+  `tools/exit_probe.py` now records `vram_arena_mib` and the full guard
+  line from the engine's stderr (the engine's own numbers, not derived),
+  `vram_peak_used_mib`/`vram_min_free_mib` sampled through the run,
+  `expert_residency_basis: vram`, and `gpu_layers_actual: null` with a note
+  that the engine emits no layer-offload field -- a layer split exists only
+  in the adapter's plan signature, never in the probe's engine output.
+  `--self-test` still passes both probes.
 - **The 10-30 tok/s band is not a prediction for this machine.** Those
   figures come from the Strata paper, measured on a different model, a
   different quantization, and 82-86 GiB of total memory at 45-60%
@@ -1739,6 +1789,56 @@ layout (STRA magic), not what this engine serves.
   describe the same tier, and nothing here resolves which. The Phase
   1.4 rename stands on the RAM condition alone (45 GiB free after
   every purge > the 24.5 GB artifact), not on the tier claim.
+- **The clean paired experiment ran, and it withdraws the decode claim
+  outright.** Same probe engine, same flags, same prompt; card state the
+  only variable: three runs with strata's model evicted (nvidia-smi used
+  2555 MiB at spawn) and three with it resident (used 13610-13622 MiB).
+  Decode: free 1.25/2.07/2.00 (median 2.00), held 1.53/1.56/1.64 (median
+  1.56) -- the within-state range is wider than the between-state
+  difference, so decode does not move beyond run-to-run noise. What the
+  card state does change is load and first token, reproducibly across all
+  three runs of each state: READY 9.8-10.6 s free vs 15.4-19.4 s held
+  (~1.7x), TTFT 5784-6628 ms free vs 6821-9396 ms held (~1.3x). The
+  reason decode is insensitive is visible in the engine's own numbers:
+  peak used is 15915-16143 MiB in every run, so the engine reclaims the
+  whole card in both states (WDDM eviction of the foreign holder) and
+  steady-state occupancy is identical. The 2.19 tok/s reported for the
+  fair-decode runs is one draw from this distribution, and the 1.34 tok/s
+  baseline is a newtond run (plan `layers0/40`, ctx 8192) against probe
+  runs (no plan, ctx 4096) -- different harness, different context. The
+  1.63x ratio is withdrawn: there is no measured decode difference to
+  attribute to the resident tier on this machine. Record:
+  docs/ops/paired-card-experiment-2026-12-14.json.
+- **The `wddm_spill_detected` check cannot answer the paging question, and
+  the paging question is now answered a different way.** The three
+  fair-decode runs produced no `plan_outcomes` rows at all (probe engine,
+  not newtond); the live database holds two rows, both `layers0/40`; and
+  the check is gated on `plan.claim.vram_bytes > 0`, so an all-RAM plan
+  could never trip it. It has never fired on this path. The measurement
+  that does answer it: one probe run sampled end to end reached 16140 MiB
+  used (36 MiB free) and on exit dropped the machine's use to 2555 MiB,
+  with strata's 13.3 GiB never returning. Both earlier candidates were the
+  same event -- the probe's elastic claim evicted strata's pages under WDDM
+  and Windows did not refault them -- and the engine says so in its own
+  stderr ("VRAM pressure guard: dxgi=12944/4176 MiB cuda_free=0 MiB ->
+  arena=384 MiB"). That is also why killing strata freed only 223 MiB: its
+  residency was already gone.
+- **Terminology, corrected by measurement: there is one tier, and it is
+  VRAM.** The engine exposes a single expert tier (VRAM) plus pinned host
+  memory; it has no RAM-tier counter, so 0.69-0.78 was never "RAM
+  residency". It is a VRAM cache-hit share of the experts the token stream
+  touched -- and it reads 0.766-0.804 in *both* card states of the paired
+  experiment while the fair-decode runs read 0.90, so it moves with the
+  token stream and cache warm-up, not with the card. Comparing shares
+  across runs is comparing routing patterns, not tier occupancy.
+- **Harness fields added, and the one that cannot be added.**
+  `tools/exit_probe.py` now records `vram_arena_mib` and the full guard
+  line from the engine's stderr (the engine's own numbers, not derived),
+  `vram_peak_used_mib`/`vram_min_free_mib` sampled through the run,
+  `expert_residency_basis: vram`, and `gpu_layers_actual: null` with a note
+  that the engine emits no layer-offload field -- a layer split exists only
+  in the adapter's plan signature, never in the probe's engine output.
+  `--self-test` still passes both probes.
 - **The 10-30 tok/s band is not a prediction for this machine.** Those
   figures come from the Strata paper, measured on a different model, a
   different quantization, and 82-86 GiB of total memory at 45-60%

@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -108,6 +109,74 @@ def pump(pipe, sink, tag):
     sink.put((tag, None))
 
 
+GUARD_PATTERN = re.compile(
+    r"VRAM pressure guard: dxgi=(\d+)/(\d+) MiB cuda_free=(\d+) MiB "
+    r"-> arena=(\d+) MiB vpool=(\d+) MiB released=(\d+) MiB"
+)
+
+
+def parse_guard(stderr_text):
+    """The engine's own VRAM decision, from its stderr line. This is the
+    field that says how much of the card the engine took, in MiB, as the
+    engine itself measured it -- not derived from nvidia-smi deltas."""
+    matches = GUARD_PATTERN.findall(stderr_text or "")
+    if not matches:
+        return None
+    dxgi_used, dxgi_free, cuda_free, arena, vpool, released = matches[-1]
+    return {
+        "dxgi_used_mib": int(dxgi_used),
+        "dxgi_free_mib": int(dxgi_free),
+        "cuda_free_mib": int(cuda_free),
+        "arena_mib": int(arena),
+        "vpool_mib": int(vpool),
+        "released_mib": int(released),
+        "samples": len(matches),
+    }
+
+
+class VramSampler:
+    """nvidia-smi sampled through a run, so every record carries the card's
+    actual occupancy next to the engine's claim."""
+
+    def __init__(self, interval=1.5):
+        self.interval = interval
+        self.samples = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                line = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.used,memory.free",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=10,
+                ).stdout.strip().splitlines()[0]
+                used, free = (int(part) for part in line.split(","))
+                self.samples.append({"used_mib": used, "free_mib": free})
+            except Exception:
+                pass
+            self._stop.wait(self.interval)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        return self
+
+    def summary(self):
+        if not self.samples:
+            return {}
+        return {
+            "vram_peak_used_mib": max(s["used_mib"] for s in self.samples),
+            "vram_min_free_mib": min(s["free_mib"] for s in self.samples),
+            "vram_samples": len(self.samples),
+        }
+
+
 def spawn_engine(model_path, extra_args):
     env = dict(os.environ)
     env["PATH"] = str(DLL_DIR) + ";" + env.get("PATH", "")
@@ -148,6 +217,7 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
               "extra_args": extra_args, "sampling": sampling}
     log(f"{label}: spawning engine ({', '.join(extra_args) or 'default flags'})")
     started = time.time()
+    sampler = VramSampler().start()
     process, lines = (spawner or spawn_engine)(model_path, extra_args)
 
     info_line = None
@@ -305,6 +375,23 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
         process.wait(timeout=15)
     except Exception:
         process.kill()
+    record.update(sampler.stop().summary())
+    guard = parse_guard(stderr_tail)
+    if guard:
+        record["vram_guard"] = guard
+        record["vram_arena_mib"] = guard["arena_mib"]
+        record["vram_free_at_guard_mib"] = guard["dxgi_free_mib"]
+    # This engine has one expert tier, in VRAM: the DONE counter is a VRAM
+    # cache hit share. There is no RAM-tier counter to pair it with, and
+    # no layer field anywhere in the engine's output -- a layer split has
+    # to come from the adapter's plan, not from the probe.
+    record["expert_residency_basis"] = "vram"
+    record["gpu_layers_actual"] = None
+    record["gpu_layers_actual_note"] = (
+        "the engine emits no layer-offload field; a layer split exists only "
+        "in the adapter's plan signature (e.g. layers33/40), never in the "
+        "probe's engine output, so no layer count is claimed here"
+    )
     if "error" in record:
         record["stderr_tail"] = stderr_tail
         log(f"{label}: ERROR -- {record['error']}")
