@@ -1676,7 +1676,7 @@ to prose -- a docs write is not done until the written file is diffed, and
 a patch script is not trusted until its output is read. The tool that
 writes the record is itself a source of false records.
 
-## 17. Peer-engine yield (2026-12-14, corrected same day)
+## 17. Peer-engine yield (2026-12-14, corrected twice the same day)
 
 The measurement that asked for this: with another engine holding the card, a
 load's READY time ran ~1.7x and TTFT ~1.3x slower, and under WDDM the two
@@ -1692,86 +1692,111 @@ have helped.*
 sits in `load_model_inner` after the scheduler produces the plan and before
 `admit_replacing`: the claim is known, nothing is loaded, and a peer that
 releases changes what "available" means before the fit check rules on it. When
-a peer releases and the card's free count moves, the state re-probes and
-re-plans at the fresh reading, so the placement belongs to the card that is
-actually there. With no yielder configured the branch never runs.
+a peer releases what the claim needed, the state re-probes and re-plans at the
+fresh reading, so the placement belongs to the machine that is actually there.
+With no yielder configured the branch never runs.
 
 **A replacement is judged against the post-unload reading.** The gate uses
 `available_excluding(old)`, not raw `available`: replacing a 12 GB model with a
-15 GB one on a 16 GB card must not ask peers for the 11 GB that the old claim
-is about to release. The test `a_replacement_does_not_ask_for_the_old_models_memory`
-pins both sides -- the raw reading reports a shortfall, the excluding reading
+15 GB one on a 16 GB card must not ask peers for the 11 GB the old claim is
+about to release. `a_replacement_does_not_ask_for_the_old_models_memory` pins
+both sides -- the raw reading reports a shortfall, the excluding reading
 reports none.
 
-**Four outcomes, not two.** `Declined` (no method enabled; no unload
+**Both resources, and the release is measured on the one that was short.** A
+peer holds RAM as well as VRAM, and a RAM-short admission has the same reason
+to ask. Every event carries `vram_free_before/after`, `ram_free_before/after`,
+`vram_moved`, `ram_moved` and `bytes_freed_vram/ram`; the report carries a
+`resource` (`vram`, `ram` or `both`) and `released()` counts only events where
+the short resource moved -- both, when both were short. Without that, an
+Ollama unload that frees the RAM a claim needed and leaves the card untouched
+would be recorded as a non-release and the load refused anyway
+(`ram_shortfall_ollama_unload_releases_without_vram_moving`).
+
+**Five outcomes, one of them typed.** `Declined` (no method enabled; no unload
 attempted, though a reachability check may have run), `Unreachable`,
-`NothingToUnload` (the peer answered and had nothing loaded), `Unloaded`, and
-`Failed`. An `Unloaded` event also carries `bytes_freed`, both free readings,
-`vram_moved` and `timed_out`, because "the peer released" and "the card
-noticed" are different facts -- the same WDDM behaviour this document measured
-in section 15. `released()` counts only peers whose release actually moved the
-card; a release that left it cold is not reported as a yield.
+`NothingToUnload`, `Unloaded`, and `Failed` -- the last carrying a
+`PeerError { timeout | http_error{status} | cli_error{code} | process_not_found
+| identity_mismatch | other{detail} }`. Failed and Declined stay in separate
+buckets in the row and in the refusal, because a peer Newton tried and could
+not free is a different problem from one it was not allowed to ask
+(`failed_unload_is_not_released_and_not_declined`,
+`a_failed_process_stop_keeps_its_typed_reason`).
 
 **The settle bound, stated.** A peer's release path is given 30 s to take
-effect (a 35B unload is not instant) and the free-VRAM re-probe is retried
+effect (a 35B unload is not instant) and the free-memory re-probe is retried
 three times, half a second apart: WDDM does not necessarily return freed pages
-to the free count at once. A peer that hits the bound is recorded as
-`Unloaded` with `timed_out: true`, not as a decline. A card that never moves is
-recorded as never having moved, and the loop does not wait on it.
+to the free count at once. A peer that hits the bound records `timed_out: true`
+with `PeerError::Timeout`, not a decline; a machine that never moves is
+recorded as never having moved and the loop does not wait on it.
 
-**No magic margin.** Earlier drafts of this section had a 512 MiB reserve in
-the admission path with no provenance. It is gone: the scheduler's plan already
-carries its own headroom, so the claim the gate compares is post-headroom and
-any shortfall is real. The shortfall covers **both** resources -- peers hold
-RAM as well as VRAM, and an Ollama unload frees both -- so a RAM-short plan
-asks too (`a_shortfall_in_ram_asks_too`).
+**No magic margin.** An earlier draft had a 512 MiB reserve in the admission
+path with no provenance. It is gone: the scheduler's plan already carries its
+own headroom, so the claim the gate compares is post-headroom and any shortfall
+is real.
 
-**The refusal names the peer and the flag.** When the load still ends in
-`insufficient_vram` after a peer check, the error body carries
-`peer_yield_hints` (peer, port, and the flag that would let Newton ask) and the
-`peer_yield` report itself. A refusal without a next step is the same defect
-`refusal_policy_unverified_names_the_record_path` exists to prevent.
+**The refusal names the peer, the port, the flag and the resource.** Any
+admission refusal a peer check preceded -- `insufficient_vram`,
+`insufficient_ram`, or a memory-driven `context_exceeds_memory` -- carries
+`peer_yield_hints` and the report itself. A declined peer's hint names the flag
+that would have let Newton ask; a failed peer's hints say what went wrong; and
+a RAM shortfall says the peer may be *holding RAM*, not VRAM. A refusal without
+a next step is the defect `refusal_policy_unverified_names_the_record_path`
+exists to prevent.
 
-**The row is structured.** `peer_yield_json:{...}` holds the machine-readable
-report -- needed bytes on each resource, both free readings, `sufficient`,
-`released`, `declined`, and the full event array -- followed by one human line
-per peer. Autotune reads the JSON; a human reads the lines. A first-class
-column is *not* built: it would need a migration and a new writer on the load
-path, so today the value lives in `warnings_json` under a stable prefix. That
-is a deliberate deferral, recorded here so it is not mistaken for done.
+**The row is versioned, structured, and written once.** `peer_yield.v1:{...}`
+holds the resource, both readings, `sufficient`, `released`, `declined`,
+`failed` and the typed event array; human lines follow it. The prefix is
+versioned so a schema change is distinguishable from a parse failure, and the
+constant and the serializer live in this one module, so no second parser can
+drift from the writer. A first-class column is *not* built: it needs a
+migration and a new writer on the load path, so the value lives in
+`warnings_json` under that prefix. Deliberate deferral, recorded so it is not
+mistaken for done.
 
-**Configuration is per peer, validated, and persisted.** newtond takes
-`--yield-ollama <url>`, `--yield-lmstudio <url>`, `--yield-llama-server
-<url>`, `--yield-freetoken <url>`, and `--yield-allow-process-stop`. A flag
-that could never act is refused at startup rather than silently ignored: a
-process peer without `--yield-allow-process-stop` (its only release path
-disabled) and a process peer without an explicit port (identity is name *and*
-port, so there is no default to guess) both fail with a message naming the
-flag. The configured peers are written to the `settings` table under
-`peer_yield.peers`, and a run with no flags restores them -- otherwise a
-`deploy.cmd` restart would turn the feature off overnight. Flags win over the
-stored row.
+**Process stop takes the tree, not the child.** `llama-server` and FreeToken can
+spawn children that keep holding memory after the parent dies, so the stop runs
+`taskkill /T /F` on the PID that owns the configured port, after checking the
+image name -- and returns typed `process_not_found` or `identity_mismatch`
+rather than silently stopping somebody else's lane.
+
+**Configuration is per peer, validated, and persisted -- permissions
+included.** newtond takes `--yield-ollama <url>`, `--yield-lmstudio <url>`,
+`--yield-llama-server <url>`, `--yield-freetoken <url>`, and
+`--yield-allow-process-stop`. A flag that could never act is refused at startup
+rather than silently ignored: a process peer without
+`--yield-allow-process-stop`, or without an explicit port (identity is name
+*and* port), fails with a message naming the flag. The peers -- with
+`allow_unload` and `allow_process_stop` per peer -- are written to the
+`settings` table under `peer_yield.peers`, and a run with no flags restores
+them. Flags win over the stored row. Both the list and the permission are
+tested across a restart
+(`the_configured_peers_survive_a_restart_with_no_flags`,
+`process_stop_permission_survives_restart_without_flags`): otherwise a
+`deploy.cmd` restart would quietly turn the feature off, or turn a stop
+permission into a decline.
 
 **The four adapters.** Ollama: `GET /api/ps` lists what is loaded,
 `POST /api/chat` with an empty message list and `keep_alive: 0` releases each
 model, and the yielder waits for `/api/ps` to empty within the bound. LM
 Studio: `lms unload --all`, only when the endpoint answers and the CLI is on
 PATH. llama-server and FreeToken: no unload API, so they are `Declined` with a
-stated reason unless process stop is enabled, and then the stop requires both
-the configured port and the image name -- a `llama-server` on a different port
-is somebody else's lane and is not touched.
+stated reason unless process stop is enabled.
 
 **What it never does.** It does not read per-process VRAM to decide who holds
-the card. Under WDDM those readings return N/A or zero for processes that
-genuinely hold memory, which is the blind spot section 16 documents for
+the memory. Under WDDM those readings return N/A or zero for processes that
+genuinely hold it, which is the blind spot section 16 documents for
 `wddm_spill_detected`. A peer is whatever answers on its configured endpoint.
 
-**Tests.** Ten in `peer_yield` (replacement over-ask, RAM shortfall, the Ollama
-unload sequence with a moving reading, idle peer as `NothingToUnload`, release
-without movement as `vram_moved: false`, declined peer untouched with its flag
-named, enabled stop carrying name and port, unreachable recorded not fatal,
-sufficient reading asks nobody, and the structured row parsing back) plus three
-in newtond (both startup refusals, and the settings row surviving a restart).
+**Tests.** Fourteen in `peer_yield` and six in newtond: the replacement
+over-ask, the RAM shortfall and its release-without-vram-movement, the Ollama
+unload sequence with both readings, an idle peer as `NothingToUnload`, a
+release that moves nothing, a failed unload kept out of `released` and
+`declined`, a declined peer never asked with its flag named, a RAM refusal
+saying RAM, an enabled stop carrying name and port, a failed stop keeping its
+typed reason, an unreachable peer recorded not fatal, a sufficient reading
+asking nobody, the versioned row parsing back, both startup refusals, and both
+restart persistences.
 
 **Still open.** The per-peer settings panel is not built -- today the daemon
 flags and the settings row are the interface. Nothing observes a peer

@@ -703,6 +703,33 @@ mod peer_yield_args {
     }
 
     #[test]
+    fn process_stop_permission_survives_restart_without_flags() {
+        // The permission is per peer in the persisted row, not a daemon-only
+        // flag: after a deploy restart with no flags a llama-server peer must
+        // still be stoppable, or the user's choice silently reverted.
+        let path = db_path("newton-yield-args-4.db");
+        let _ = std::fs::remove_file(&path);
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        {
+            let store = ModelStore::open(&path).unwrap();
+            let mut configured = args();
+            configured.yield_llama_server = Some("http://127.0.0.1:8423".into());
+            configured.yield_allow_process_stop = true;
+            assert!(peer_yielder(&configured, &store, probe.clone()).unwrap().is_some());
+        }
+        let store = ModelStore::open(&path).unwrap();
+        let yielder = peer_yielder(&args(), &store, probe)
+            .unwrap()
+            .expect("the setting survives the restart");
+        assert_eq!(yielder.peers().len(), 1);
+        assert!(
+            yielder.peers()[0].allow_process_stop,
+            "the stop permission must survive as well as the peer"
+        );
+    }
+
+    #[test]
     fn the_configured_peers_survive_a_restart_with_no_flags() {
         // First run: flags configure Ollama and write the settings row.
         let path = db_path("newton-yield-args-3.db");

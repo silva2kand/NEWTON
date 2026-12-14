@@ -3224,13 +3224,10 @@ impl AppState {
             if shortfall.needs_yield() {
                 let report = yielder.yield_for(shortfall).await;
                 peer_yield_lines = report.row_warnings();
-                let freed = report
-                    .events
-                    .iter()
-                    .any(|event| {
-                        event.outcome == crate::peer_yield::YieldOutcome::Unloaded
-                            && event.vram_moved
-                    });
+                // A release counts when the resource the claim was short of
+                // moved: a RAM-short admission is helped by an unload that
+                // leaves the card alone.
+                let freed = !report.released().is_empty();
                 peer_yield_report = Some(report);
                 if freed {
                     // Re-probe and re-plan at the freed reading: the plan's
@@ -3247,7 +3244,10 @@ impl AppState {
                                 planning_snapshot = fresh;
                             }
                             Err(error) => {
-                                let api_error = ApiError::from(error);
+                                let api_error = with_peer_yield_hints(
+                                    ApiError::from(error),
+                                    &peer_yield_report,
+                                );
                                 attempt.reject(
                                     scheduler_failure_kind(&api_error),
                                     OutcomeStage::Admission,

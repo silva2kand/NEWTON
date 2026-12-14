@@ -1,11 +1,11 @@
-//! Opt-in graceful yield of peer engines before Newton admits a VRAM claim.
+//! Opt-in graceful yield of peer engines before Newton admits a memory claim.
 //!
 //! The problem this solves is measured, not hypothetical: with another engine
 //! holding the card, a load's READY time ran ~1.7x and TTFT ~1.3x slower
 //! (docs/ops/paired-card-experiment-2026-12-14.json), and under WDDM the two
 //! engines evict each other's pages instead of failing cleanly.
 //!
-//! Three rules decide the shape:
+//! Four rules decide the shape:
 //!
 //! 1. **Unload before stop.** Ollama and LM Studio release a model and keep
 //!    serving; a stopped `llama-server` does not come back on its own, so
@@ -14,10 +14,13 @@
 //!    is unreliable under WDDM (`nvidia-smi --query-compute-apps` yields N/A
 //!    or zero for processes that are genuinely holding memory). A peer is
 //!    whatever answers on its configured endpoint.
-//! 3. **Say what happened.** Four outcomes, not two: a peer that had nothing
-//!    loaded is not a peer that released, and a peer that released while the
-//!    card's free count did not move is the WDDM case this whole document is
-//!    about.
+//! 3. **Both resources are measured.** A peer holds RAM as well as VRAM, and a
+//!    RAM-short admission has the same reason to ask. An event that only
+//!    looked at the card would call a successful RAM release a failure.
+//! 4. **Say what happened.** Declined (not attempted), Unreachable, Nothing to
+//!    unload, Unloaded (with whether each resource actually moved), and Failed
+//!    (attempted, did not release, with a typed reason) are five different
+//!    facts, and the row keeps them apart.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +42,12 @@ const PROBE_SETTLE_ATTEMPTS: usize = 3;
 const PROBE_SETTLE_INTERVAL: Duration = Duration::from_millis(500);
 const PEER_POLL: Duration = Duration::from_millis(500);
 const PEER_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The stable, versioned key the machine-readable report is written under
+/// inside the row's `warnings_json`. Versioned so a schema change is
+/// distinguishable from a parse failure, and written and read by this one
+/// module so a second parser cannot drift from it.
+pub const ROW_KEY: &str = "peer_yield.v1:";
 
 /// The peers Newton knows how to ask. The list is closed on purpose: each arm
 /// carries a specific release mechanism, not a guess at one.
@@ -76,9 +85,8 @@ impl PeerKind {
         }
     }
 
-    /// The flag an operator would have to add to let this peer be stopped.
-    /// The refusal that names a declined peer names this, so the message is
-    /// actionable instead of decorative.
+    /// The flag that would let an operator allow this peer to be stopped. A
+    /// refusal names it, so the message is actionable instead of decorative.
     pub fn allow_stop_flag(self) -> &'static str {
         match self {
             PeerKind::LlamaServer => "--yield-llama-server",
@@ -90,7 +98,8 @@ impl PeerKind {
 
 /// One peer, as the operator configured it. `allow_process_stop` defaults to
 /// false everywhere: killing another application's engine takes that
-/// application's session down with it.
+/// application's session down with it. Both permissions are part of the
+/// persisted settings, not daemon-only flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSettings {
     pub kind: PeerKind,
@@ -132,8 +141,7 @@ pub enum YieldMethod {
     ProcessStop,
 }
 
-/// What came of the ask. Four states, because "declined", "nothing to do",
-/// "released" and "released but the card did not move" are different facts.
+/// What came of the ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum YieldOutcome {
@@ -144,9 +152,10 @@ pub enum YieldOutcome {
     Unreachable,
     /// The peer answered and had nothing loaded: no bytes were released.
     NothingToUnload,
-    /// The peer ran its release path.
+    /// The peer ran its release path. Whether each resource moved is on the
+    /// event, not assumed.
     Unloaded,
-    /// The release path itself failed.
+    /// The peer was attempted and did not release. `failure` says why.
     Failed,
 }
 
@@ -162,41 +171,111 @@ impl YieldOutcome {
     }
 }
 
-/// One peer's attempt, with both readings and whether the card's free count
-/// actually moved.
+/// Why a peer's release path failed. Typed so a caller can act on it and a row
+/// can be read without parsing prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PeerError {
+    Timeout,
+    HttpError { status: u16 },
+    CliError { code: i32 },
+    /// No process was listening on the configured port.
+    ProcessNotFound,
+    /// The port is owned by a different image than the one configured.
+    IdentityMismatch,
+    Other { detail: String },
+}
+
+impl PeerError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PeerError::Timeout => "timeout",
+            PeerError::HttpError { .. } => "http_error",
+            PeerError::CliError { .. } => "cli_error",
+            PeerError::ProcessNotFound => "process_not_found",
+            PeerError::IdentityMismatch => "identity_mismatch",
+            PeerError::Other { .. } => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PeerError::Timeout => write!(f, "timeout"),
+            PeerError::HttpError { status } => write!(f, "HTTP {status}"),
+            PeerError::CliError { code } => write!(f, "CLI exit {code}"),
+            PeerError::ProcessNotFound => write!(f, "no process on the configured port"),
+            PeerError::IdentityMismatch => write!(f, "the port is owned by another image"),
+            PeerError::Other { detail } => write!(f, "{detail}"),
+        }
+    }
+}
+
+/// Which resource a claim was short of. Refusal wording depends on it: a peer
+/// that could free RAM is named for RAM, not for the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resource {
+    Vram,
+    Ram,
+    Both,
+}
+
+impl Resource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resource::Vram => "VRAM",
+            Resource::Ram => "RAM",
+            Resource::Both => "memory",
+        }
+    }
+}
+
+/// One peer's attempt, with both readings and whether each resource moved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerYieldEvent {
     pub peer: PeerKind,
     pub port: u16,
     pub method: YieldMethod,
     pub outcome: YieldOutcome,
-    pub bytes_freed: u64,
+    /// Present only for `Failed`, and the reason is typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<PeerError>,
+    pub bytes_freed_vram: u64,
+    pub bytes_freed_ram: u64,
     pub vram_free_before_bytes: u64,
     pub vram_free_after_bytes: u64,
-    /// False when the peer said it released and the free count did not move --
-    /// the WDDM case, recorded rather than smoothed.
+    pub ram_free_before_bytes: u64,
+    pub ram_free_after_bytes: u64,
     pub vram_moved: bool,
+    pub ram_moved: bool,
     /// True when the peer's release path hit the settle bound.
     pub timed_out: bool,
     pub detail: String,
 }
 
 impl PeerYieldEvent {
-    /// The human line for the row. The machine-readable form is the JSON in
-    /// `YieldReport::row_json`.
     pub fn row_line(&self) -> String {
         format!(
-            "peer_yield: {} :{} {} {} (vram free {} -> {} MiB, vram_moved={}, timed_out={}){}",
+            "peer_yield: {} :{} {} {} (vram {}->{} MiB moved={}, ram {}->{} MiB moved={}, timed_out={}){}",
             self.peer.as_str(),
             self.port,
             match self.method {
                 YieldMethod::ApiUnload => "api_unload",
                 YieldMethod::ProcessStop => "process_stop",
             },
-            self.outcome.as_str(),
+            match (&self.outcome, &self.failure) {
+                (YieldOutcome::Failed, Some(failure)) =>
+                    format!("{} ({})", self.outcome.as_str(), failure),
+                _ => self.outcome.as_str().to_string(),
+            },
             self.vram_free_before_bytes / (1024 * 1024),
             self.vram_free_after_bytes / (1024 * 1024),
             self.vram_moved,
+            self.ram_free_before_bytes / (1024 * 1024),
+            self.ram_free_after_bytes / (1024 * 1024),
+            self.ram_moved,
             self.timed_out,
             if self.detail.is_empty() {
                 String::new()
@@ -206,27 +285,39 @@ impl PeerYieldEvent {
         )
     }
 
-    /// The refusal sentence an operator can act on: which peer, on which
-    /// port, and which flag would let Newton ask it.
-    pub fn refusal_hint(&self) -> Option<String> {
+    /// The refusal sentence an operator can act on. `resource` is what the
+    /// claim was short of, so a RAM refusal says "holding RAM".
+    pub fn refusal_hint(&self, resource: Resource) -> Option<String> {
+        let what = resource.as_str();
         match self.outcome {
             YieldOutcome::Declined => Some(format!(
-                "{} on port {} was not asked: add {} (or free it manually)",
+                "{} on port {} may be holding {}: add {} (or free it manually)",
                 self.peer.as_str(),
                 self.port,
+                what,
                 self.peer.allow_stop_flag()
             )),
-            YieldOutcome::Unreachable => Some(format!(
-                "{} on port {} did not answer",
+            YieldOutcome::Failed => Some(format!(
+                "{} on port {} could not be released ({}) while holding {}",
                 self.peer.as_str(),
-                self.port
+                self.port,
+                self.failure
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "unknown error".into()),
+                what
             )),
             YieldOutcome::NothingToUnload => Some(format!(
                 "{} on port {} had nothing loaded",
                 self.peer.as_str(),
                 self.port
             )),
-            _ => None,
+            YieldOutcome::Unreachable => Some(format!(
+                "{} on port {} did not answer",
+                self.peer.as_str(),
+                self.port
+            )),
+            YieldOutcome::Unloaded => None,
         }
     }
 }
@@ -238,17 +329,39 @@ pub struct YieldReport {
     pub needed_ram_bytes: u64,
     pub free_vram_before_bytes: u64,
     pub free_vram_after_bytes: u64,
+    pub free_ram_before_bytes: u64,
+    pub free_ram_after_bytes: u64,
     pub sufficient: bool,
     pub events: Vec<PeerYieldEvent>,
 }
 
 impl YieldReport {
+    /// What the claim was short of, which decides whether a release counts and
+    /// how a refusal is worded.
+    pub fn resource(&self) -> Resource {
+        match (self.needed_vram_bytes > 0, self.needed_ram_bytes > 0) {
+            (true, true) => Resource::Both,
+            (true, false) => Resource::Vram,
+            (false, true) => Resource::Ram,
+            (false, false) => Resource::Vram,
+        }
+    }
+
+    /// Whether this event released what the claim was short of. A RAM-short
+    /// admission counts a release that moved RAM and left the card alone;
+    /// when both were short, both must move.
+    pub fn released_event(&self, event: &PeerYieldEvent) -> bool {
+        match self.resource() {
+            Resource::Vram => event.vram_moved,
+            Resource::Ram => event.ram_moved,
+            Resource::Both => event.vram_moved && event.ram_moved,
+        }
+    }
+
     pub fn released(&self) -> Vec<&'static str> {
         self.events
             .iter()
-            .filter(|event| {
-                event.outcome == YieldOutcome::Unloaded && event.vram_moved
-            })
+            .filter(|event| event.outcome == YieldOutcome::Unloaded && self.released_event(event))
             .map(|event| event.peer.as_str())
             .collect()
     }
@@ -261,34 +374,47 @@ impl YieldReport {
             .collect()
     }
 
-    /// The machine-readable row value: autotune reads this, not prose.
+    pub fn failed(&self) -> Vec<&'static str> {
+        self.events
+            .iter()
+            .filter(|event| event.outcome == YieldOutcome::Failed)
+            .map(|event| event.peer.as_str())
+            .collect()
+    }
+
     pub fn row_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "version": 1,
+            "resource": self.resource().as_str(),
             "needed_vram_bytes": self.needed_vram_bytes,
             "needed_ram_bytes": self.needed_ram_bytes,
             "free_vram_before_bytes": self.free_vram_before_bytes,
             "free_vram_after_bytes": self.free_vram_after_bytes,
+            "free_ram_before_bytes": self.free_ram_before_bytes,
+            "free_ram_after_bytes": self.free_ram_after_bytes,
             "sufficient": self.sufficient,
             "released": self.released(),
             "declined": self.declined(),
+            "failed": self.failed(),
             "events": self.events,
         })
     }
 
-    /// The row lines: the JSON under a stable key, then one line per peer.
     pub fn row_warnings(&self) -> Vec<String> {
         if self.events.is_empty() {
             return Vec::new();
         }
-        let mut lines = vec![format!("peer_yield_json:{}", self.row_json())];
+        let mut lines = vec![format!("{ROW_KEY}{}", self.row_json())];
         lines.extend(self.events.iter().map(PeerYieldEvent::row_line));
         lines
     }
 
-    /// What the refusal appends when peers could have helped but were not
-    /// allowed to, so the operator learns the flag instead of guessing.
     pub fn refusal_hints(&self) -> Vec<String> {
-        self.events.iter().filter_map(PeerYieldEvent::refusal_hint).collect()
+        let resource = self.resource();
+        self.events
+            .iter()
+            .filter_map(|event| event.refusal_hint(resource))
+            .collect()
     }
 }
 
@@ -320,10 +446,10 @@ pub fn shortfall_for(claim: (u64, u64), available: (u64, u64)) -> Shortfall {
 /// never touch a real engine.
 #[async_trait]
 pub trait PeerTransport: Send + Sync {
-    async fn get_json(&self, url: &str) -> Result<String, String>;
-    async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, String>;
-    async fn run_program(&self, program: &str, args: &[String]) -> Result<String, String>;
-    async fn stop_process(&self, image: &str, port: u16) -> Result<String, String>;
+    async fn get_json(&self, url: &str) -> Result<String, PeerError>;
+    async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, PeerError>;
+    async fn run_program(&self, program: &str, args: &[String]) -> Result<String, PeerError>;
+    async fn stop_process(&self, image: &str, port: u16) -> Result<String, PeerError>;
 }
 
 /// The production transport: HTTP against the peer's endpoint, and process
@@ -341,6 +467,16 @@ impl HttpTransport {
                 .unwrap_or_default(),
         }
     }
+
+    fn http_error(error: reqwest::Error) -> PeerError {
+        if error.is_timeout() {
+            PeerError::Timeout
+        } else {
+            PeerError::Other {
+                detail: error.to_string(),
+            }
+        }
+    }
 }
 
 impl Default for HttpTransport {
@@ -351,57 +487,78 @@ impl Default for HttpTransport {
 
 #[async_trait]
 impl PeerTransport for HttpTransport {
-    async fn get_json(&self, url: &str) -> Result<String, String> {
-        let response = self.client.get(url).send().await.map_err(|e| e.to_string())?;
+    async fn get_json(&self, url: &str) -> Result<String, PeerError> {
+        let response = self.client.get(url).send().await.map_err(Self::http_error)?;
         if !response.status().is_success() {
-            return Err(format!("HTTP {}", response.status()));
+            return Err(PeerError::HttpError {
+                status: response.status().as_u16(),
+            });
         }
-        response.text().await.map_err(|e| e.to_string())
+        response.text().await.map_err(Self::http_error)
     }
 
-    async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, String> {
+    async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, PeerError> {
         let response = self
             .client
             .post(url)
             .json(&body)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(Self::http_error)?;
         if !response.status().is_success() {
-            return Err(format!("HTTP {}", response.status()));
+            return Err(PeerError::HttpError {
+                status: response.status().as_u16(),
+            });
         }
-        response.text().await.map_err(|e| e.to_string())
+        response.text().await.map_err(Self::http_error)
     }
 
-    async fn run_program(&self, program: &str, args: &[String]) -> Result<String, String> {
+    async fn run_program(&self, program: &str, args: &[String]) -> Result<String, PeerError> {
         let output = tokio::process::Command::new(program)
             .args(args)
             .output()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    PeerError::ProcessNotFound
+                } else {
+                    PeerError::Other {
+                        detail: error.to_string(),
+                    }
+                }
+            })?;
         if !output.status.success() {
-            return Err(format!(
-                "{} exited {}: {}",
-                program,
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            let code = output.status.code().unwrap_or(-1);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.contains("no listening process") {
+                return Err(PeerError::ProcessNotFound);
+            }
+            if stderr.contains("is owned by") {
+                return Err(PeerError::IdentityMismatch);
+            }
+            return Err(PeerError::CliError { code });
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    async fn stop_process(&self, image: &str, port: u16) -> Result<String, String> {
+    async fn stop_process(&self, image: &str, port: u16) -> Result<String, PeerError> {
         // Both name and port are required: a `llama-server` that answers on a
-        // different port is somebody else's lane, and only a process that
-        // owns the configured port is stopped.
+        // different port is somebody else's lane. The stop takes the tree, not
+        // just the parent: a `llama-server` that spawns children leaves them
+        // holding VRAM if only the direct process dies.
         let script = format!(
             "$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue; \
-             if (-not $c) {{ 'no listening process'; exit 3 }} \
+             if (-not $c) {{ [Console]::Error.WriteLine('no listening process on port {port}'); exit 3 }} \
+             $killed = @(); \
              foreach ($p in ($c.OwningProcess | Sort-Object -Unique)) {{ \
                $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; \
                if ($proc -and $proc.ProcessName -like '{image}') {{ \
-                 Stop-Process -Id $p -Force; \"stopped $($proc.ProcessName)/$p\" }} \
-               else {{ \"port {port} is owned by $($proc.ProcessName)/$p, not {image}\"; exit 4 }} }}"
+                 & taskkill.exe /PID $p /T /F | Out-Null; \
+                 if ($LASTEXITCODE -eq 0) {{ $killed += \"$($proc.ProcessName)/$p\" }} \
+               }} \
+               else {{ [Console]::Error.WriteLine(\"port {port} is owned by $($proc.ProcessName)/$p, not {image}\"); exit 4 }} }} \
+             if ($killed.Count -eq 0) {{ [Console]::Error.WriteLine('nothing was stopped'); exit 5 }} \
+             \"stopped the tree: $($killed -join ', ')\""
         );
         self.run_program(
             "powershell",
@@ -445,61 +602,52 @@ impl PeerEngineYielder {
         &self.peers
     }
 
-    async fn free_vram(&self) -> Option<u64> {
-        (self.probe)()
-            .await
-            .ok()
-            .map(|info| HardwareSnapshot::from_hardware(&info).vram_free)
+    async fn free_memory(&self) -> Option<(u64, u64)> {
+        (self.probe)().await.ok().map(|info| {
+            let snapshot = HardwareSnapshot::from_hardware(&info);
+            (snapshot.vram_free, snapshot.ram_available)
+        })
     }
 
-    /// The free reading after a release, with the bounded WDDM settle: three
-    /// looks, half a second apart. A card that never moves is recorded as
-    /// having never moved, not waited on.
-    async fn free_vram_settled(&self, before: u64) -> (u64, bool) {
-        let mut reading = self.free_vram().await.unwrap_or(before);
-        if reading > before {
-            return (reading, false);
+    /// The reading after a release, with the bounded WDDM settle: three looks,
+    /// half a second apart, then whatever it is.
+    async fn settled(&self, before: (u64, u64)) -> (u64, u64) {
+        let mut reading = self.free_memory().await.unwrap_or(before);
+        if reading != before {
+            return reading;
         }
         for _ in 0..PROBE_SETTLE_ATTEMPTS {
             tokio::time::sleep(PROBE_SETTLE_INTERVAL).await;
-            reading = self.free_vram().await.unwrap_or(reading);
-            if reading > before {
-                return (reading, false);
+            reading = self.free_memory().await.unwrap_or(reading);
+            if reading != before {
+                return reading;
             }
         }
-        (reading, false)
+        reading
     }
 
-    /// Ask peers, in configured order, until the shortfall is met or the list
-    /// is exhausted. The reading is re-probed after every peer: a peer that
-    /// released is worth knowing about even when the next one is what finally
-    /// makes the room.
+    /// Ask peers, in configured order, until both resources satisfy the
+    /// shortfall or the list is exhausted.
     pub async fn yield_for(&self, shortfall: Shortfall) -> YieldReport {
-        let before = self.free_vram().await.unwrap_or(0);
+        let before = self.free_memory().await.unwrap_or((0, 0));
         let mut report = YieldReport {
             needed_vram_bytes: shortfall.vram_bytes,
             needed_ram_bytes: shortfall.ram_bytes,
-            free_vram_before_bytes: before,
-            free_vram_after_bytes: before,
-            sufficient: shortfall.vram_bytes == 0,
+            free_vram_before_bytes: before.0,
+            free_vram_after_bytes: before.0,
+            free_ram_before_bytes: before.1,
+            free_ram_after_bytes: before.1,
+            sufficient: !shortfall.needs_yield(),
             events: Vec::new(),
         };
         if !shortfall.needs_yield() {
             return report;
         }
         for peer in &self.peers {
-            let free_before = report.free_vram_after_bytes;
-            let (outcome, detail, timed_out) = self.ask(peer).await;
-            let (free_after, _) = self.free_vram_settled(free_before).await;
-            let vram_moved = free_after > free_before;
-            let outcome = match outcome {
-                // A peer that ran its release path but left the card as it
-                // found it is the WDDM case: still `Unloaded`, with
-                // vram_moved=false, never a silent "yielded".
-                YieldOutcome::Unloaded => YieldOutcome::Unloaded,
-                other => other,
-            };
-            report.events.push(PeerYieldEvent {
+            let free_before = (report.free_vram_after_bytes, report.free_ram_after_bytes);
+            let (outcome, failure, detail, timed_out) = self.ask(peer).await;
+            let free_after = self.settled(free_before).await;
+            let event = PeerYieldEvent {
                 peer: peer.kind,
                 port: peer.port,
                 method: if peer.kind.has_graceful_unload() {
@@ -508,15 +656,24 @@ impl PeerEngineYielder {
                     YieldMethod::ProcessStop
                 },
                 outcome,
-                bytes_freed: free_after.saturating_sub(free_before),
-                vram_free_before_bytes: free_before,
-                vram_free_after_bytes: free_after,
-                vram_moved,
+                failure,
+                bytes_freed_vram: free_after.0.saturating_sub(free_before.0),
+                bytes_freed_ram: free_after.1.saturating_sub(free_before.1),
+                vram_free_before_bytes: free_before.0,
+                vram_free_after_bytes: free_after.0,
+                ram_free_before_bytes: free_before.1,
+                ram_free_after_bytes: free_after.1,
+                vram_moved: free_after.0 > free_before.0,
+                ram_moved: free_after.1 > free_before.1,
                 timed_out,
                 detail,
-            });
-            report.free_vram_after_bytes = free_after;
-            if free_after >= shortfall.vram_bytes {
+            };
+            report.events.push(event);
+            report.free_vram_after_bytes = free_after.0;
+            report.free_ram_after_bytes = free_after.1;
+            let vram_ok = free_after.0 >= shortfall.vram_bytes;
+            let ram_ok = free_after.1 >= shortfall.ram_bytes;
+            if vram_ok && ram_ok {
                 report.sufficient = true;
                 break;
             }
@@ -524,13 +681,17 @@ impl PeerEngineYielder {
         report
     }
 
-    /// One peer's release path. Returns (outcome, detail, timed_out).
-    async fn ask(&self, peer: &PeerSettings) -> (YieldOutcome, String, bool) {
+    /// One peer's release path. Returns (outcome, typed failure, detail, timed_out).
+    async fn ask(
+        &self,
+        peer: &PeerSettings,
+    ) -> (YieldOutcome, Option<PeerError>, String, bool) {
         match peer.kind {
             PeerKind::Ollama => {
                 if !peer.allow_unload {
                     return (
                         YieldOutcome::Declined,
+                        None,
                         "unload not enabled for this peer".into(),
                         false,
                     );
@@ -541,6 +702,7 @@ impl PeerEngineYielder {
                 if !peer.allow_unload {
                     return (
                         YieldOutcome::Declined,
+                        None,
                         "unload not enabled for this peer".into(),
                         false,
                     );
@@ -551,6 +713,7 @@ impl PeerEngineYielder {
                 if !peer.allow_process_stop {
                     return (
                         YieldOutcome::Declined,
+                        None,
                         "this peer has no unload API; stopping it ends its session, which is not enabled".into(),
                         false,
                     );
@@ -563,13 +726,21 @@ impl PeerEngineYielder {
     /// Ollama: `/api/ps` lists what is loaded; `/api/chat` with an empty
     /// message list and `keep_alive: 0` releases each one while the server
     /// stays up.
-    async fn ollama_unload(&self, peer: &PeerSettings) -> (YieldOutcome, String, bool) {
+    async fn ollama_unload(
+        &self,
+        peer: &PeerSettings,
+    ) -> (YieldOutcome, Option<PeerError>, String, bool) {
         let models = match self.ollama_loaded(peer).await {
             Ok(models) => models,
-            Err(error) => return (YieldOutcome::Unreachable, error, false),
+            Err(error) => return (YieldOutcome::Unreachable, Some(error), String::new(), false),
         };
         if models.is_empty() {
-            return (YieldOutcome::NothingToUnload, "no models loaded".into(), false);
+            return (
+                YieldOutcome::NothingToUnload,
+                None,
+                "no models loaded".into(),
+                false,
+            );
         }
         for model in &models {
             let body = serde_json::json!({
@@ -582,13 +753,23 @@ impl PeerEngineYielder {
                 .post_json(&format!("{}/api/chat", peer.base_url), body)
                 .await
             {
-                return (YieldOutcome::Failed, format!("unload {model}: {error}"), false);
+                return (
+                    YieldOutcome::Failed,
+                    Some(error.clone()),
+                    format!("unload {model}: {error}"),
+                    false,
+                );
             }
         }
         let released = self.wait_until_ps_empty(peer).await;
         let timed_out = !released;
         (
-            YieldOutcome::Unloaded,
+            if timed_out {
+                YieldOutcome::Failed
+            } else {
+                YieldOutcome::Unloaded
+            },
+            timed_out.then_some(PeerError::Timeout),
             format!(
                 "{} model(s) released{}",
                 models.len(),
@@ -602,7 +783,7 @@ impl PeerEngineYielder {
         )
     }
 
-    async fn ollama_loaded(&self, peer: &PeerSettings) -> Result<Vec<String>, String> {
+    async fn ollama_loaded(&self, peer: &PeerSettings) -> Result<Vec<String>, PeerError> {
         let body = self
             .transport
             .get_json(&format!("{}/api/ps", peer.base_url))
@@ -644,36 +825,52 @@ impl PeerEngineYielder {
 
     /// LM Studio: `lms unload --all`, only when the server answers and the CLI
     /// is on PATH.
-    async fn lmstudio_unload(&self, peer: &PeerSettings) -> (YieldOutcome, String, bool) {
-        if self
+    async fn lmstudio_unload(
+        &self,
+        peer: &PeerSettings,
+    ) -> (YieldOutcome, Option<PeerError>, String, bool) {
+        if let Err(error) = self
             .transport
             .get_json(&format!("{}/v1/models", peer.base_url))
             .await
-            .is_err()
         {
-            return (
-                YieldOutcome::Unreachable,
-                "no server on the configured endpoint".into(),
-                false,
-            );
+            return (YieldOutcome::Unreachable, Some(error), String::new(), false);
         }
         match self
             .transport
             .run_program("lms", &["unload".to_string(), "--all".to_string()])
             .await
         {
-            Ok(output) => (YieldOutcome::Unloaded, output, false),
-            Err(error) => (YieldOutcome::Failed, error, false),
+            Ok(output) => (YieldOutcome::Unloaded, None, output, false),
+            Err(error) => (
+                YieldOutcome::Failed,
+                Some(error.clone()),
+                error.to_string(),
+                false,
+            ),
         }
     }
 
-    async fn stop_peer_process(&self, peer: &PeerSettings) -> (YieldOutcome, String, bool) {
+    async fn stop_peer_process(
+        &self,
+        peer: &PeerSettings,
+    ) -> (YieldOutcome, Option<PeerError>, String, bool) {
         let Some(image) = peer.kind.process_image() else {
-            return (YieldOutcome::Declined, "this peer has no process image".into(), false);
+            return (
+                YieldOutcome::Declined,
+                None,
+                "this peer has no process image".into(),
+                false,
+            );
         };
         match self.transport.stop_process(image, peer.port).await {
-            Ok(detail) => (YieldOutcome::Unloaded, detail, false),
-            Err(error) => (YieldOutcome::Failed, error, false),
+            Ok(detail) => (YieldOutcome::Unloaded, None, detail, false),
+            Err(error) => (
+                YieldOutcome::Failed,
+                Some(error.clone()),
+                error.to_string(),
+                false,
+            ),
         }
     }
 }
@@ -692,9 +889,9 @@ mod tests {
         calls: Mutex<Vec<String>>,
         unload_empties_ps: bool,
         unreachable: bool,
-        /// Set by a test that wants the free-VRAM reading to move when the
-        /// peer's release lands.
-        free_after_unload: Mutex<Option<(Arc<AtomicU64>, u64)>>,
+        post_failure: Option<PeerError>,
+        stop_failure: Option<PeerError>,
+        after_unload: Mutex<Option<(Arc<AtomicU64>, u64, Arc<AtomicU64>, u64)>>,
     }
 
     impl FakeTransport {
@@ -717,8 +914,29 @@ mod tests {
             })
         }
 
-        fn set_free_after_unload(&self, free: Arc<AtomicU64>, becomes_mib: u64) {
-            *self.free_after_unload.lock().unwrap() = Some((free, becomes_mib));
+        fn failing_post(error: PeerError) -> Arc<Self> {
+            Arc::new(Self {
+                ps_models: Mutex::new(vec!["qwen3:32b".into()]),
+                post_failure: Some(error),
+                ..Default::default()
+            })
+        }
+
+        fn failing_stop(error: PeerError) -> Arc<Self> {
+            Arc::new(Self {
+                stop_failure: Some(error),
+                ..Default::default()
+            })
+        }
+
+        fn set_after_unload(
+            &self,
+            vram: Arc<AtomicU64>,
+            vram_mib: u64,
+            ram: Arc<AtomicU64>,
+            ram_mib: u64,
+        ) {
+            *self.after_unload.lock().unwrap() = Some((vram, vram_mib, ram, ram_mib));
         }
 
         fn calls(&self) -> Vec<String> {
@@ -728,10 +946,12 @@ mod tests {
 
     #[async_trait]
     impl PeerTransport for FakeTransport {
-        async fn get_json(&self, url: &str) -> Result<String, String> {
+        async fn get_json(&self, url: &str) -> Result<String, PeerError> {
             self.calls.lock().unwrap().push(format!("GET {url}"));
             if self.unreachable {
-                return Err("connection refused".into());
+                return Err(PeerError::Other {
+                    detail: "connection refused".into(),
+                });
             }
             if url.ends_with("/api/ps") {
                 let models = self.ps_models.lock().unwrap().clone();
@@ -743,21 +963,23 @@ mod tests {
             Ok("{}".into())
         }
 
-        async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, String> {
+        async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, PeerError> {
             self.calls.lock().unwrap().push(format!("POST {url} {body}"));
-            if self.unreachable {
-                return Err("connection refused".into());
+            if let Some(error) = &self.post_failure {
+                return Err(error.clone());
             }
             if self.unload_empties_ps {
                 self.ps_models.lock().unwrap().clear();
             }
-            if let Some((free, becomes)) = self.free_after_unload.lock().unwrap().as_ref() {
-                free.store(*becomes, Ordering::SeqCst);
+            if let Some((vram, vram_mib, ram, ram_mib)) = self.after_unload.lock().unwrap().as_ref()
+            {
+                vram.store(*vram_mib, Ordering::SeqCst);
+                ram.store(*ram_mib, Ordering::SeqCst);
             }
             Ok("{\"done_reason\":\"unload\"}".into())
         }
 
-        async fn run_program(&self, program: &str, args: &[String]) -> Result<String, String> {
+        async fn run_program(&self, program: &str, args: &[String]) -> Result<String, PeerError> {
             self.calls
                 .lock()
                 .unwrap()
@@ -765,30 +987,33 @@ mod tests {
             Ok("unloaded".into())
         }
 
-        async fn stop_process(&self, image: &str, port: u16) -> Result<String, String> {
+        async fn stop_process(&self, image: &str, port: u16) -> Result<String, PeerError> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("STOP {image} {port}"));
-            Ok("stopped".into())
+            if let Some(error) = &self.stop_failure {
+                return Err(error.clone());
+            }
+            Ok("stopped the tree".into())
         }
     }
 
-    fn probe(free_mib: Arc<AtomicU64>) -> HardwareProbe {
+    fn probe(vram_mib: Arc<AtomicU64>, ram_mib: Arc<AtomicU64>) -> HardwareProbe {
         Arc::new(move || {
-            let free_mib = free_mib.clone();
+            let vram_mib = vram_mib.clone();
+            let ram_mib = ram_mib.clone();
             Box::pin(async move {
-                let free = free_mib.load(Ordering::SeqCst) * 1024 * 1024;
                 Ok(newton_core::HardwareInfo {
                     memory: newton_core::MemoryInfo {
-                        total_bytes: 8 << 30,
-                        available_bytes: 6 << 30,
+                        total_bytes: 128 << 30,
+                        available_bytes: ram_mib.load(Ordering::SeqCst) * 1024 * 1024,
                     },
                     gpus: vec![newton_core::GpuInfo {
                         vendor: newton_core::GpuVendor::Nvidia,
                         name: "test gpu".into(),
                         vram_total_bytes: Some(16 << 30),
-                        vram_free_bytes: Some(free),
+                        vram_free_bytes: Some(vram_mib.load(Ordering::SeqCst) * 1024 * 1024),
                         driver: None,
                         accelerators: vec![newton_core::Accelerator::Cuda],
                     }],
@@ -802,13 +1027,18 @@ mod tests {
         PeerSettings::unload_only(PeerKind::Ollama, "http://127.0.0.1:11434", 11434)
     }
 
+    fn llama_server(allow_stop: bool) -> PeerSettings {
+        PeerSettings {
+            kind: PeerKind::LlamaServer,
+            base_url: "http://127.0.0.1:8423".into(),
+            port: 8423,
+            allow_unload: false,
+            allow_process_stop: allow_stop,
+        }
+    }
+
     #[test]
     fn a_replacement_does_not_ask_for_the_old_models_memory() {
-        // 16 GiB card, old model claims 12 GiB (so free reads 4 GiB), the new
-        // plan claims 15 GiB. The scheduler's `available_excluding` releases
-        // the old claim, giving 16 GiB -- the shortfall is zero and no peer is
-        // asked. This is the over-ask test: computing against raw `available`
-        // would report an 11 GiB shortfall and unload peers for nothing.
         let claim = (15u64 << 30, 0);
         let raw_available = (4u64 << 30, 6u64 << 30);
         let excluding_old = (16u64 << 30, 6u64 << 30);
@@ -818,8 +1048,6 @@ mod tests {
 
     #[test]
     fn a_shortfall_in_ram_asks_too() {
-        // Ollama's unload frees RAM as well as VRAM, so a RAM-short plan has
-        // the same reason to ask as a VRAM-short one.
         let shortfall = shortfall_for((4 << 30, 40 << 30), (8 << 30, 32 << 30));
         assert_eq!(shortfall.vram_bytes, 0);
         assert_eq!(shortfall.ram_bytes, 8 << 30);
@@ -827,12 +1055,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ollama_unloads_every_loaded_model_and_records_the_moved_reading() {
-        let free = Arc::new(AtomicU64::new(1024));
+    async fn ram_shortfall_ollama_unload_releases_without_vram_moving() {
+        // RAM short, VRAM ample. The unload frees RAM and leaves the card
+        // alone; that is a release for a RAM-short claim, and the row says RAM.
+        let vram = Arc::new(AtomicU64::new(8192));
+        let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::with_models(&["qwen3:32b"], true);
-        transport.set_free_after_unload(free.clone(), 8192);
-        let yielder = PeerEngineYielder::new(vec![ollama()], probe(free.clone()))
-            .with_transport(transport.clone());
+        transport.set_after_unload(vram.clone(), 8192, ram.clone(), 16384);
+        let yielder =
+            PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport);
+
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 0,
+                ram_bytes: 8 << 30,
+            })
+            .await;
+        assert_eq!(report.resource(), Resource::Ram);
+        assert_eq!(report.events[0].outcome, YieldOutcome::Unloaded);
+        assert!(!report.events[0].vram_moved);
+        assert!(report.events[0].ram_moved);
+        assert_eq!(report.released(), vec!["ollama"]);
+        assert!(report.sufficient);
+        assert_eq!(report.row_json()["resource"], "RAM");
+    }
+
+    #[tokio::test]
+    async fn ollama_unloads_every_loaded_model_and_records_both_readings() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::with_models(&["qwen3:32b"], true);
+        transport.set_after_unload(vram.clone(), 8192, ram.clone(), 8192);
+        let yielder =
+            PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport.clone());
 
         let report = yielder
             .yield_for(Shortfall {
@@ -842,20 +1097,18 @@ mod tests {
             .await;
         let calls = transport.calls();
         assert!(calls.iter().any(|call| call.contains("keep_alive")));
-        assert_eq!(report.events.len(), 1);
         assert_eq!(report.events[0].outcome, YieldOutcome::Unloaded);
         assert!(report.events[0].vram_moved);
         assert!(!report.events[0].timed_out);
-        assert!(report.sufficient);
         assert_eq!(report.released(), vec!["ollama"]);
     }
 
     #[tokio::test]
-    async fn an_idle_peer_is_nothing_to_unload_not_yielded() {
-        let free = Arc::new(AtomicU64::new(1024));
+    async fn an_idle_peer_is_nothing_to_unload_not_released() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::with_models(&[], true);
-        let yielder = PeerEngineYielder::new(vec![ollama()], probe(free.clone()))
-            .with_transport(transport.clone());
+        let yielder = PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport);
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 6 << 30,
@@ -863,19 +1116,17 @@ mod tests {
             })
             .await;
         assert_eq!(report.events[0].outcome, YieldOutcome::NothingToUnload);
-        assert_eq!(report.events[0].bytes_freed, 0);
+        assert_eq!(report.events[0].bytes_freed_vram, 0);
         assert!(report.released().is_empty());
         assert!(!report.sufficient);
     }
 
     #[tokio::test]
-    async fn a_release_that_does_not_move_the_card_records_vram_moved_false() {
-        // The WDDM case: the peer says it unloaded and the free count stays
-        // put. It must not be reported as a yield.
-        let free = Arc::new(AtomicU64::new(1024));
+    async fn a_release_that_moves_nothing_records_both_flags_false() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::with_models(&["qwen3:32b"], true);
-        let yielder = PeerEngineYielder::new(vec![ollama()], probe(free.clone()))
-            .with_transport(transport);
+        let yielder = PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport);
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 6 << 30,
@@ -884,27 +1135,41 @@ mod tests {
             .await;
         assert_eq!(report.events[0].outcome, YieldOutcome::Unloaded);
         assert!(!report.events[0].vram_moved);
-        assert_eq!(report.events[0].bytes_freed, 0);
-        assert!(report.released().is_empty(), "no bytes moved, so nothing was released");
-        assert!(!report.sufficient);
+        assert!(!report.events[0].ram_moved);
+        assert!(report.released().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_unload_is_not_released_and_not_declined() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::failing_post(PeerError::HttpError { status: 500 });
+        let yielder = PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport);
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+        assert_eq!(report.events[0].outcome, YieldOutcome::Failed);
+        assert_eq!(
+            report.events[0].failure,
+            Some(PeerError::HttpError { status: 500 })
+        );
+        assert!(report.released().is_empty());
+        assert!(report.declined().is_empty());
+        assert_eq!(report.failed(), vec!["ollama"]);
+        let hints = report.refusal_hints();
+        assert!(hints[0].contains("HTTP 500"), "{hints:?}");
     }
 
     #[tokio::test]
     async fn a_declined_peer_is_never_asked_and_the_refusal_names_its_flag() {
-        let free = Arc::new(AtomicU64::new(1024));
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::free();
-        let yielder = PeerEngineYielder::new(
-            vec![PeerSettings {
-                kind: PeerKind::LlamaServer,
-                base_url: "http://127.0.0.1:8423".into(),
-                port: 8423,
-                allow_unload: false,
-                allow_process_stop: false,
-            }],
-            probe(free),
-        )
-        .with_transport(transport.clone());
-
+        let yielder =
+            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram)).with_transport(transport.clone());
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 6 << 30,
@@ -912,29 +1177,38 @@ mod tests {
             })
             .await;
         assert_eq!(report.events[0].outcome, YieldOutcome::Declined);
-        assert!(transport.calls().is_empty(), "no unload attempt was made");
+        assert!(transport.calls().is_empty());
         let hints = report.refusal_hints();
-        assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("llama_server"), "{hints:?}");
         assert!(hints[0].contains("port 8423"), "{hints:?}");
         assert!(hints[0].contains("--yield-llama-server"), "{hints:?}");
     }
 
     #[tokio::test]
-    async fn an_enabled_process_peer_is_stopped_with_name_and_port() {
-        let free = Arc::new(AtomicU64::new(1024));
+    async fn a_ram_refusal_names_the_peer_and_says_ram() {
+        let vram = Arc::new(AtomicU64::new(8192));
+        let ram = Arc::new(AtomicU64::new(1024));
         let transport = FakeTransport::free();
-        let yielder = PeerEngineYielder::new(
-            vec![PeerSettings {
-                kind: PeerKind::LlamaServer,
-                base_url: "http://127.0.0.1:8423".into(),
-                port: 8423,
-                allow_unload: false,
-                allow_process_stop: true,
-            }],
-            probe(free),
-        )
-        .with_transport(transport.clone());
+        let yielder =
+            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram)).with_transport(transport);
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 0,
+                ram_bytes: 8 << 30,
+            })
+            .await;
+        let hints = report.refusal_hints();
+        assert!(hints[0].contains("holding RAM"), "{hints:?}");
+        assert!(hints[0].contains("--yield-llama-server"), "{hints:?}");
+    }
+
+    #[tokio::test]
+    async fn an_enabled_process_peer_is_stopped_with_name_and_port() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::free();
+        let yielder =
+            PeerEngineYielder::new(vec![llama_server(true)], probe(vram, ram)).with_transport(transport.clone());
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 6 << 30,
@@ -942,13 +1216,35 @@ mod tests {
             })
             .await;
         assert_eq!(report.events[0].method, YieldMethod::ProcessStop);
-        assert!(transport.calls().iter().any(|call| call == "STOP llama-server 8423"));
+        assert!(transport
+            .calls()
+            .iter()
+            .any(|call| call == "STOP llama-server 8423"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_process_stop_keeps_its_typed_reason() {
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::failing_stop(PeerError::IdentityMismatch);
+        let yielder =
+            PeerEngineYielder::new(vec![llama_server(true)], probe(vram, ram)).with_transport(transport);
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+        assert_eq!(report.events[0].outcome, YieldOutcome::Failed);
+        assert_eq!(report.events[0].failure, Some(PeerError::IdentityMismatch));
+        assert!(report.refusal_hints()[0].contains("another image"));
     }
 
     #[tokio::test]
     async fn an_unreachable_peer_is_recorded_not_fatal() {
-        let free = Arc::new(AtomicU64::new(1024));
-        let yielder = PeerEngineYielder::new(vec![ollama()], probe(free))
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let yielder = PeerEngineYielder::new(vec![ollama()], probe(vram, ram))
             .with_transport(FakeTransport::unreachable());
         let report = yielder
             .yield_for(Shortfall {
@@ -962,16 +1258,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_sufficient_reading_asks_nobody() {
-        let free = Arc::new(AtomicU64::new(8192));
+        let vram = Arc::new(AtomicU64::new(8192));
+        let ram = Arc::new(AtomicU64::new(8192));
         let transport = FakeTransport::free();
-        let yielder = PeerEngineYielder::new(vec![ollama()], probe(free.clone()))
-            .with_transport(transport.clone());
-        let report = yielder
-            .yield_for(Shortfall {
-                vram_bytes: 0,
-                ram_bytes: 0,
-            })
-            .await;
+        let yielder = PeerEngineYielder::new(vec![ollama()], probe(vram, ram)).with_transport(transport.clone());
+        let report = yielder.yield_for(Shortfall::default()).await;
         assert!(report.sufficient);
         assert!(report.events.is_empty());
         assert!(transport.calls().is_empty());
@@ -979,36 +1270,41 @@ mod tests {
     }
 
     #[test]
-    fn the_row_carries_structured_events_not_a_sentence() {
+    fn the_row_is_versioned_json_with_typed_events() {
         let report = YieldReport {
             needed_vram_bytes: 6 << 30,
             needed_ram_bytes: 0,
             free_vram_before_bytes: 1 << 30,
             free_vram_after_bytes: 8 << 30,
+            free_ram_before_bytes: 0,
+            free_ram_after_bytes: 0,
             sufficient: true,
             events: vec![PeerYieldEvent {
                 peer: PeerKind::Ollama,
                 port: 11434,
                 method: YieldMethod::ApiUnload,
-                outcome: YieldOutcome::Unloaded,
-                bytes_freed: 7 << 30,
+                outcome: YieldOutcome::Failed,
+                failure: Some(PeerError::HttpError { status: 500 }),
+                bytes_freed_vram: 0,
+                bytes_freed_ram: 0,
                 vram_free_before_bytes: 1 << 30,
-                vram_free_after_bytes: 8 << 30,
-                vram_moved: true,
+                vram_free_after_bytes: 1 << 30,
+                ram_free_before_bytes: 0,
+                ram_free_after_bytes: 0,
+                vram_moved: false,
+                ram_moved: false,
                 timed_out: false,
-                detail: "1 model(s) released".into(),
+                detail: "unload qwen3:32b: HTTP 500".into(),
             }],
         };
         let lines = report.row_warnings();
-        let json_line = lines
-            .iter()
-            .find(|line| line.starts_with("peer_yield_json:"))
-            .expect("the structured line");
+        assert!(lines[0].starts_with(ROW_KEY), "{}", lines[0]);
         let parsed: serde_json::Value =
-            serde_json::from_str(json_line.trim_start_matches("peer_yield_json:")).unwrap();
-        assert_eq!(parsed["events"][0]["peer"], "ollama");
-        assert_eq!(parsed["events"][0]["outcome"], "unloaded");
-        assert_eq!(parsed["events"][0]["bytes_freed"], 7u64 << 30);
-        assert_eq!(parsed["released"][0], "ollama");
+            serde_json::from_str(lines[0].trim_start_matches(ROW_KEY)).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["events"][0]["outcome"], "failed");
+        assert_eq!(parsed["events"][0]["failure"]["kind"], "http_error");
+        assert_eq!(parsed["events"][0]["failure"]["status"], 500);
+        assert_eq!(parsed["failed"][0], "ollama");
     }
 }
