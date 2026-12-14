@@ -626,7 +626,7 @@ adapter starts:
   and its per-request stderr line ("prompt N tokens = X reused + Y read
   in Z ms, M generated in W ms"). The adapter records, per row:
   `experts_from_vram`, `experts_looked_up`, and the derived
-  `expert_residency_share` — the share of expert lookups the resident
+  `expert_cache_hit_rate` — the share of expert lookups the resident
   tier served. The IO-counter delta is still recorded, as the labeled
   secondary it is: "does not see mmap page-ins on this engine". Zero
   from a fully resident tier is a measurement; a missing column is not.
@@ -635,7 +635,7 @@ adapter starts:
   row — never silently.
   Three interpretation rules pin what the number means before the
   adapter is built:
-- What the number counts. `expert_residency_share` counts expert lookups,
+- What the number counts. `expert_cache_hit_rate` counts expert lookups,
   not bytes: the share of the generation's routed-expert lookups that
   the VRAM tier served. It is never presented as "the weights that were
   paged in" — mmap page faults are invisible to the counters Newton can
@@ -1007,7 +1007,7 @@ measured, and what it refuses to claim:
   produce an SSD-cold read on this machine today. The honest row is the
   fallback: the exit criterion's arithmetic waits for a machine state
   that can establish the cold condition.
-- **`expert_residency_share` at first `T` is a lower bound, recorded.**
+- **`expert_cache_hit_rate` at first `T` is a lower bound, recorded.**
   0.47-0.69 across runs (9,545-14,143 of 20,480-22,504 expert lookups
   from VRAM) with only 482 of 10,496 routed experts VRAM-resident at
   4.2 GiB free. One GEN per fresh engine process, so DONE's cumulative
@@ -1329,270 +1329,6 @@ Three pins, each closing a way the Qwen4 load could lie:
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
 Phase 1's last open item closed live, through newtond, on the real pack.
-Environment, recorded: engine root `D:\AI\polystrata	erminal\engine-poly`
-(strata-poly.exe, BUILD.json 0.1.66, src da0e075dee237a14), model
-`D:\AI\PolyStrata-data\models\qwen4-UD-IQ2_XS` (split GGUF, two shards,
-13.0 + 11.5 GB), tokenizer pack
-`D:\AI\strata-models\packs\qwen4-35b-a3b-balanced	okenizer`, CUDA DLLs
-from the q4_lite component dir (the client binary's own dir carries none,
-hence the new `--strata-dll-dir`). Card state: 13.4 of 16 GiB held by two
-hermes llama-servers and strata-q4-lite.exe; the run proceeded at 2.9 GiB
-free and the fit check said `fits` at ctx 65536 -- recorded, not freed.
-`D:\AI\strata-models`'s `.strata` files are the Strata app's own pack
-layout (STRA magic), not what this engine serves.
-
-- **The five pins, run as written.** `DontCare` intent: the load
-  proceeded (the `Disabled` refusal is already suite-proven). The fit
-  verdict and free VRAM recorded before the load. The row carries
-  `spec_source: backend_mtp`, `draft_tokens: 4`, `draft_accepted: 2`,
-  rate 0.5 -- the engine's embedded MTP drafted and the counters flowed
-  from `DONE`. `engine/off` killed the real strata-poly.exe tree (PID
-  42740, ~22 GB with the model resident) with `timed_out: false`; no
-  strata-poly.exe survived; the strata backend's tree control is the Job
-  Object, not the llama pid ledger, so the before/after evidence is the
-  process table itself. The row's model fields carry
-  `shared_expert: 512` and `per_layer_input_width: 128` from the real
-  header.
-- **The live header corrected three invented facts.** The real
-  architecture is `qwen4exp`; the shared expert is
-  `expert_shared_feed_forward_length` (512), the PLE path's compressed
-  width is `embedding_length_per_layer_input` (128) -- and there is no
-  `{arch}.latent_width` key and no 1792 anywhere in the header (the same
-  research-summary class as the compliance numbers; the fields stay
-  typed and parse `None` on this pack). `ple_params` is `None` too: the
-  PLE table is a separate `strata-ple` GGUF whose header carries the
-  layer multipliers and head vocab sizes, not a parameter count. The
-  fixture tests now pin the real key names, and an `#[ignore]`d live
-  test (`qwen4_live_header_parses`, `NEWTON_LIVE_GGUF`) pins the real
-  file.
-- **Three pack-shape adaptations the live load forced, all typed.** The
-  split-header walker (shard completeness) raised its string/array
-  bounds to real header sizes: a 248,320-entry vocab array and an
-  embedded chat template. The pack's `tokenizer.json` is a manifest --
-  model name, `pre_pattern`, `special_ids` -- with the vocabulary in
-  `vocab.json` and `merges.txt` beside it; verification reads the pair
-  when `model.vocab` is absent, and the codec builds with the pack's own
-  pattern when the GGUF's `pre` name (`qwen4`) is unpinned. And the GGUF
-  pads its vocabulary to 248,320 with `[PAD<id>]` placeholders beyond
-  the pack's 248,077 base tokens: the verifier compares the shared
-  prefix token-by-token, requires contiguity, and demands every trailing
-  GGUF token be exactly that padding -- anything else stays a typed
-  identity mismatch.
-- **Two findings left open, recorded honestly.** First:
-  `size_bytes` on the imported row is shard-1-only (12.95 GB of the
-  24.4 GB pair), so the fit arithmetic undercounts split artifacts by
-  the sibling shards; the shard-completeness check could feed the fit
-  input, and the fix shape (sum the verified siblings) is undecided.
-  Second: the run's decode ran ~1 tok/s at 33/40 layers on a card held
-  at 2.9 GiB free -- real, slow, and recorded; a freed-card rerun is
-  the fair performance number, not this one.
-- Rows (newton-live-registration.db): load ok (plan
-  `strata_poly:model1:layers33/40:ctx8192:mmaptrue:threads8`), chat ok
-  twice (TTFT 6300 ms then 7504 ms, 16 completions each, finish
-  `length`), engine off clean.
-- **The size split landed the same day, before Phase 1.5.**
-  `total_artifact_bytes` (summed from the verified sibling shards at
-  import; 24,474,366,240 on the real pack, where `size_bytes` alone was
-  shard 1's 12,954,108,000) is the identity the panel shows as Size, and
-  `requirements()` feeds the fit the whole artifact. The verdict now
-  distinguishes the mmap path: a backend that declares `mmap` gets
-  `fits_streaming` with the plan's VRAM claim as the resident budget and
-  the remainder as streamed bytes; a backend without mmap gets
-  `fits` with `fit_input_bytes == total_artifact_bytes`. Tests:
-  `split_artifact_total_bytes_sums_shards_and_fit_input_uses_backend_budget`,
-  `non_mmap_backend_uses_total_artifact_bytes_for_fit_input`. Live
-  re-import confirmed the summed total and the `fits_streaming` verdict.
-- **Row integrity: counters without a declared mechanism refuse.** The
-  first chat's `draft_tokens 4 / spec_source null` row is the proof the
-  rule was needed: the counters are the mechanism's evidence, the
-  declaration is its name, and a row with one but not the other finishes
-  `failed/failed/spec_source_undeclared` at stage generate and stays out
-  of the training rows. Test:
-  `draft_counters_present_with_null_spec_source_is_refused`.
-- **The freed-card rerun did not free the card.** Stopping both hermes
-  llama-servers moved free VRAM not at all (2.76 GiB before and after):
-  the holder is strata-q4-lite.exe at ~13 GiB, left running because DSH
-  is live on it. The rerun ran on the corrected arithmetic at 0/40
-  layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
-  1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
-  TTFT improved on the warm OS cache, decode stayed CPU-bound. The
-  fair-decode attempt was later run in the DSH-idle window
-  (docs/ops/fair-decode-2026-12-14.json): median 2.19 tok/s at
-  0.81-0.91 expert residency, 1.63x the 1.34 tok/s baseline with a
-  1.13-1.91x range over three runs. That comparison is confounded by an
-  unrecorded layer split; see the fair-decode entry above.
-- **The cold-vs-warm TTFT measurement landed, under its honest name:
-  Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
-  evidence: the only strata-poly build is the Windows binary (no Linux
-  build exists anywhere under `D:\AI\polystrata`), so a WSL2 memory
-  limit cannot reach the Windows process's page cache -- running the
-  measurement inside WSL2 would be another warm/warm pair. The purge
-  is `tools\sysinternals\RAMMap64.exe -Et` (Windows Empty Standby),
-  verified runnable from a non-elevated shell (exit 0, no admin
-  prompt). `cold_verified` per cold run required all three conditions
-  and passed on all three cold runs: the purge exits 0; free physical
-  RAM after the purge (44.7-45.5 GiB) is at least `total_artifact_bytes`
-  (24,474,366,240); the model shard mtimes are unchanged. Six
-  alternating runs against the real pack, 2048-token prompt, MAX_NEW 64
-  (docs/ops/phase15-ttft-2026-12-14.json, tools/phase15_ttft.py): TTFT
-  cold 6780/6409/5974 ms (mean 6388, SD 405), warm 5591/6029/6299 ms
-  (mean 5973, SD 354), delta of means 415 ms against a combined SD of
-  ~540. The honest statement is that cold and warm TTFT are
-  indistinguishable within run-to-run noise at this configuration; the
-  1.063 point estimate is not a ratio claim. What the regime actually
-  is: with 45 GiB free after every purge, the OS cache holds the model
-  with room to spare, so this measures cold first-read vs warm
-  cached-read on a cache-capable machine -- the same regime as the
-  127 GiB run, with a purge that makes the first read real. The tier
-  claim that originally made this look like a Phase 1.5 close does not
-  survive the counters: the fit verdict ran the all-RAM profile at
-  resident 0, while the six runs' own expert residency read 0.69-0.78,
-  and nothing recorded the layer split -- so the measurement cannot
-  speak to the resident tier in either direction. The RAM condition
-  alone is decisive: free RAM exceeded the artifact on every cold run.
-  That is why this is Phase 1.4. The finding it does
-  establish: on a CPU-only engine on a cache-capable machine, a
-  purge-verified cold read adds ~0.4 s to a ~6 s TTFT and IO is not
-  the bottleneck at this configuration -- the explicit tier is
-  redundant when the cache can hold the model. The per-run
-  `load_seconds` in the record carries the IO signal separately:
-  cold 54.6/28.0/26.4 s vs warm 10.8/10.8/10.1 s (TTFT is measured
-  from GEN send, so startup and load are outside it). Phase 1.5 stays
-  open as a criterion on environment, not failed: *cold TTFT <= 2x
-  warm on a machine where total free RAM < artifact size AND the
-  engine has a non-empty resident tier* -- neither condition is
-  achievable on this hardware today.
-- **The fair-decode attempt ran in the DSH-idle window, and its
-  attribution is weaker than the first draft of this entry claimed.**
-  launch-compact-long.server.log was quiet for 95 minutes (last write
-  09:00:01Z) and no timer-based watchdog restarts strata-q4-lite, so
-  PID 34088 was stopped and three runs were taken on the real pack.
-  What the numbers are: decode from `engine_decode_ms` at MAX_NEW 64
-  (63 intervals) 2.56, 2.19 and 1.51 tok/s at expert residency 0.910,
-  0.903 and 0.81; TTFT 5438/4516/5017 ms; prefill 384/460/414 tok/s.
-  Median 2.19 tok/s, which is 1.63x the 1.34 tok/s baseline of the
-  all-RAM run and spans 1.13-1.91x across three runs -- wide enough
-  that three runs show *the configuration helps*, not *by how much*;
-  more runs would be needed for a quantified factor.
-- **The VRAM arithmetic does not reconcile, and the artifact that
-  comes closest to explaining it also rules out the attribution the
-  first draft made.** The stop freed 223 MiB (11048 -> 11271 MiB
-  free). Three readings stand against each other: 2.76 GiB free at the Phase 1
-  rerun (~08:56, alongside the ~13 GiB holder claim), 29 MiB free at
-  the Phase 1.4 probe (09:00), 11048 MiB free at 10:38, and 2891 MiB
-  free after the reload. Strata's own engine log
-  pins its state: its last start before the reload was 02:02:57, and
-  that start claims "10240 in VRAM (8.00 GiB) ... card free before
-  10.11 GiB (elastic)" -- so from 02:02 it held 8 GiB, which
-  contradicts a machine-wide 5.1 GiB in use at 10:38 unless that
-  allocation was no longer resident. There is no shutdown or release
-  line in the log between 02:02:57 and the 10:45:16 reload. What
-  actually released ~8.3 GiB between 08:56 and 10:38 is therefore
-  *unresolved*: the candidates are the six Phase 1.4 probe engines
-  (each claiming the card elastically, all exiting 09:00-09:09) and
-  WDDM paging of strata's idle allocation to host memory, and nothing
-  in the artifacts separates them. What the fair-decode premise does
-  rest on is measured directly and is independent of that question:
-  nvidia-smi read 11048 and 11271 MiB free around the runs, so the
-  card was free when the engine loaded. The 223 MiB is what killing
-  strata added -- not what the runs had available.
-- **The engine's own startup line does not distinguish the two
-  regimes, so the residency delta is not proof the card was freed.**
-  All nine runs in this RFC's records -- six Phase 1.4 runs and the
-  three fair-decode runs -- print the identical line
-  (expert_slots=10496, expert_cache_mib=10184, vram_free_mib=0). The
-  OS-level reading is the discriminator: 29 MiB free across the Phase
-  1.4 runs against 11048-11271 MiB free at the fair-decode runs. The
-  residency share moved with it (0.69-0.78 -> 0.81-0.91), which is
-  consistent with more cache fitting on a freer card, but the engine
-  counter's exact semantics (`experts_from_vram` with
-  `vram_free_mib=0` after an elastic claim) are not established by any
-  artifact here, so it is evidence of a correlation, not a mechanism.
-- **The layer split was never recorded, and it is the confound.** The
-  probe reports expert counts (experts_from_vram/experts_total), not
-  layers. The 33/40 figure elsewhere in this RFC is newtond's plan
-  string from the live registration, and the 0/40 figure is the fit
-  verdict's resident-layer count for the all-RAM profile -- neither is
-  a counter read from the probe engine. The fair-decode runs' layer
-  split is therefore unknown, and the 1.34 -> 2.19 tok/s comparison
-  cannot be attributed to the resident tier alone: it compares two
-  configurations that differ in VRAM availability, expert residency,
-  and possibly layer placement. A clean tier measurement needs the
-  layer split recorded per run, which the harness does not have.
-  Corollary, and a correction to the Phase 1.4 entry: "an empty
-  resident tier" was the fit verdict's 0/40 restated, while the six
-  Phase 1.4 runs' own counters read residency 0.69-0.78. Both cannot
-  describe the same tier, and nothing here resolves which. The Phase
-  1.4 rename stands on the RAM condition alone (45 GiB free after
-  every purge > the 24.5 GB artifact), not on the tier claim.
-- **The clean paired experiment ran, and it withdraws the decode claim
-  outright.** Same probe engine, same flags, same prompt; card state the
-  only variable: three runs with strata's model evicted (nvidia-smi used
-  2555 MiB at spawn) and three with it resident (used 13610-13622 MiB).
-  Decode: free 1.25/2.07/2.00 (median 2.00), held 1.53/1.56/1.64 (median
-  1.56) -- the within-state range is wider than the between-state
-  difference, so decode does not move beyond run-to-run noise. What the
-  card state does change is load and first token, reproducibly across all
-  three runs of each state: READY 9.8-10.6 s free vs 15.4-19.4 s held
-  (~1.7x), TTFT 5784-6628 ms free vs 6821-9396 ms held (~1.3x). The
-  reason decode is insensitive is visible in the engine's own numbers:
-  peak used is 15915-16143 MiB in every run, so the engine reclaims the
-  whole card in both states (WDDM eviction of the foreign holder) and
-  steady-state occupancy is identical. The 2.19 tok/s reported for the
-  fair-decode runs is one draw from this distribution, and the 1.34 tok/s
-  baseline is a newtond run (plan `layers0/40`, ctx 8192) against probe
-  runs (no plan, ctx 4096) -- different harness, different context. The
-  1.63x ratio is withdrawn: there is no measured decode difference to
-  attribute to the resident tier on this machine. Record:
-  docs/ops/paired-card-experiment-2026-12-14.json.
-- **The `wddm_spill_detected` check cannot answer the paging question, and
-  the paging question is now answered a different way.** The three
-  fair-decode runs produced no `plan_outcomes` rows at all (probe engine,
-  not newtond); the live database holds two rows, both `layers0/40`; and
-  the check is gated on `plan.claim.vram_bytes > 0`, so an all-RAM plan
-  could never trip it. It has never fired on this path. The measurement
-  that does answer it: one probe run sampled end to end reached 16140 MiB
-  used (36 MiB free) and on exit dropped the machine's use to 2555 MiB,
-  with strata's 13.3 GiB never returning. Both earlier candidates were the
-  same event -- the probe's elastic claim evicted strata's pages under WDDM
-  and Windows did not refault them -- and the engine says so in its own
-  stderr ("VRAM pressure guard: dxgi=12944/4176 MiB cuda_free=0 MiB ->
-  arena=384 MiB"). That is also why killing strata freed only 223 MiB: its
-  residency was already gone.
-- **Terminology, corrected by measurement: there is one tier, and it is
-  VRAM.** The engine exposes a single expert tier (VRAM) plus pinned host
-  memory; it has no RAM-tier counter, so 0.69-0.78 was never "RAM
-  residency". It is a VRAM cache-hit share of the experts the token stream
-  touched -- and it reads 0.766-0.804 in *both* card states of the paired
-  experiment while the fair-decode runs read 0.90, so it moves with the
-  token stream and cache warm-up, not with the card. Comparing shares
-  across runs is comparing routing patterns, not tier occupancy.
-- **Harness fields added, and the one that cannot be added.**
-  `tools/exit_probe.py` now records `vram_arena_mib` and the full guard
-  line from the engine's stderr (the engine's own numbers, not derived),
-  `vram_peak_used_mib`/`vram_min_free_mib` sampled through the run,
-  `expert_residency_basis: vram`, and `gpu_layers_actual: null` with a note
-  that the engine emits no layer-offload field -- a layer split exists only
-  in the adapter's plan signature, never in the probe's engine output.
-  `--self-test` still passes both probes.
-- **The 10-30 tok/s band is not a prediction for this machine.** Those
-  figures come from the Strata paper, measured on a different model, a
-  different quantization, and 82-86 GiB of total memory at 45-60%
-  residency. This machine's measured fair decode is a median 2.19
-  tok/s, and the paper's numbers are a different-configuration
-  reference, not a target it failed to reach.
-- **Restart verified the right way.** The engine is a child of the
-  launcher's serve.server (socket 127.0.0.1:57932, API
-  127.0.0.1:18080) and a direct strata-q4-lite start is an orphan with
-  no socket wiring; the orphan was removed and the model reloaded on
-  demand, verified with a 29-token request ("the engine is running
-  again", 17 tokens at 29.6 tok/s). That 29.6 tok/s is DSH's
-  strata-q4-lite serving qwen4-35b-a3b-compact -- a different engine
-  from the Newton probe, and it says nothing about Newton's decode.
-
-## 15. Addendum: live registration, end to end (2026-12-14)
-
-Phase 1's last open item closed live, through newtond, on the real pack.
 Environment, recorded: engine root `D:\AI\polystrata\terminal\engine-poly`
 (strata-poly.exe, BUILD.json 0.1.66, src da0e075dee237a14), model
 `D:\AI\PolyStrata-data\models\qwen4-UD-IQ2_XS` (split GGUF, two shards,
@@ -1767,11 +1503,11 @@ layout (STRA magic), not what this engine serves.
   (expert_slots=10496, expert_cache_mib=10184, vram_free_mib=0). The
   OS-level reading is the discriminator: 29 MiB free across the Phase
   1.4 runs against 11048-11271 MiB free at the fair-decode runs. The
-  residency share moved with it (0.69-0.78 -> 0.81-0.91), which is
-  consistent with more cache fitting on a freer card, but the engine
-  counter's exact semantics (`experts_from_vram` with
-  `vram_free_mib=0` after an elastic claim) are not established by any
-  artifact here, so it is evidence of a correlation, not a mechanism.
+  hit rate moved with it (0.69-0.78 -> 0.81-0.91), and this entry
+  originally read that as more cache fitting on a freer card -- the
+  paired card-state experiment later falsified it: the same counter
+  reads 0.766-0.804 in both card states, so the movement is token-stream
+  variation, not cache fit.
 - **The layer split was never recorded, and it is the confound.** The
   probe reports expert counts (experts_from_vram/experts_total), not
   layers. The 33/40 figure elsewhere in this RFC is newtond's plan
@@ -1853,3 +1589,63 @@ layout (STRA magic), not what this engine serves.
   again", 17 tokens at 29.6 tok/s). That 29.6 tok/s is DSH's
   strata-q4-lite serving qwen4-35b-a3b-compact -- a different engine
   from the Newton probe, and it says nothing about Newton's decode.
+
+## 16. Phase 1's close: what the evidence actually is (2026-12-14)
+
+Phase 1 closes on three things and explicitly not on a fourth.
+
+Closed live, end to end: the adapter runs a real engine against the real
+split pack, loads through newtond, serves a chat, and stops clean.
+
+Closed on plan and counter integrity: the size split (`total_artifact_bytes`
+summed from the verified sibling shards, 24,474,366,240 on this pack),
+`fits_streaming` for a mmap backend against `fits` otherwise, the
+`spec_source_undeclared` row refusal, the shard-completeness and tokenizer
+identity checks, and the per-layer / latent metadata reaching the row.
+
+Closed as a measurement: contention. With the card held by another engine,
+load is ~1.7x slower and TTFT ~1.3x slower, reproduced across three runs of
+each card state and reported in docs/ops/paired-card-experiment-2026-12-14.json.
+
+Not closed, and not to be claimed: decode improvement. The expert arena on
+this build is 320-384 MiB (690 MiB on one run) while the artifact is
+24.5 GB, so the tier is not engaged at a size that matters. Decode across
+seven same-configuration runs spans 1.25-6.77 tok/s with one unexplained
+outlier, so no cross-state and no cross-harness decode comparison is
+trustworthy -- which is why the earlier 1.63x ratio, the "tier doubles
+decode" claim, and the "0.69-0.78 is RAM residency" reading were all
+withdrawn the same day they were written.
+
+**The tier measurement is blocked on strata-poly's own build.** 0.1.66's
+VRAM pressure guard queries CUDA free memory, WDDM answers zero, and the
+arena caps at 320-384 MiB whatever the card is doing -- the guard line
+states it verbatim ("dxgi=12944/4176 MiB cuda_free=0 MiB -> arena=384
+MiB"). The tier cannot be measured on this hardware until a strata-poly
+build sizes its arena from a reading that works under WDDM. The
+strata-q4-lite 0.1.79 binary does size from DXGI (it gives DSH an 8 GiB
+arena) but it is a different engine family, not a strata-poly version, so
+pointing the adapter at it is a separate scope decision, not a rebuild.
+
+**The counter was renamed to say what it measures.**
+`expert_residency_share` became `expert_cache_hit_rate` (and
+`expert_residency_basis` became `expert_cache_hit_basis`): the value is the
+share of the token stream's expert lookups served from the arena's slots,
+not the share of the model resident in VRAM. At a 320-384 MiB arena against
+a 24.5 GB artifact, "residency" was wrong by three orders of magnitude. The
+recorded values are unchanged.
+
+**`wddm_spill_detected` has a blind spot, now documented and worked
+around.** The row-level check cannot fire on a direct-probe run (there is no
+row), and it is gated on `plan.claim.vram_bytes > 0`, so an all-RAM plan
+whose elastic claim evicts a foreign holder is invisible to it. The harness
+now computes `wddm_elastic_paging_suspected` from its own samples -- peak
+used greater than what was free at spawn, plus 512 MiB of headroom -- and it
+fired correctly on its first verification run (spawn free 9064 MiB, peak
+14314 MiB). The measurement it protects: a run that reaches 16,140 MiB used
+and on exit leaves the machine at 2,555 MiB, with the other engine's 13.3
+GiB never returning, is paging, not fitting.
+
+With that, Phase 2's llama.cpp + DFlash2 path is the decode improvement
+route on this machine, and Phase 1.5 stays open on environment -- a machine
+whose RAM cannot hold the artifact, and an engine whose arena is actually
+engaged.

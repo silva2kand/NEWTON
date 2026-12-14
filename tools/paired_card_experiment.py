@@ -98,7 +98,7 @@ def main():
         record["runs"].append(run)
         RECORD.write_text(json.dumps(record, indent=2))
         log(f"{kind}-{index}: decode {run.get('decode_tok_s')} tok/s, "
-            f"residency {run.get('expert_residency_share')}, "
+            f"residency {run.get('expert_cache_hit_rate')}, "
             f"arena {run.get('vram_arena_mib')} MiB, "
             f"peak used {run.get('vram_peak_used_mib')} MiB, "
             f"ttft {run.get('ttft_ms')} ms, err {run.get('error')}")
@@ -111,7 +111,7 @@ def main():
                 "decode_tok_s": values,
                 "median": round(sorted(values)[len(values) // 2], 2) if len(values) % 2 else
                           round(sum(sorted(values)[len(values) // 2 - 1:len(values) // 2 + 1]) / 2, 2),
-                "residency": [r.get("expert_residency_share") for r in good
+                "residency": [r.get("expert_cache_hit_rate") for r in good
                               if r["card_state"] == kind],
                 "arena_mib": [r.get("vram_arena_mib") for r in good
                               if r["card_state"] == kind],

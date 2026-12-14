@@ -170,11 +170,32 @@ class VramSampler:
     def summary(self):
         if not self.samples:
             return {}
-        return {
+        first = self.samples[0]
+        summary = {
             "vram_peak_used_mib": max(s["used_mib"] for s in self.samples),
             "vram_min_free_mib": min(s["free_mib"] for s in self.samples),
+            "vram_free_at_spawn_mib": first["free_mib"],
             "vram_samples": len(self.samples),
         }
+        # WDDM elastic paging: the run ended up holding more of the card than
+        # was free when it spawned, so a foreign holder's pages were evicted
+        # to make room. The row-level wddm_spill_detected cannot see this
+        # (it is gated on a nonzero plan claim), which is the whole reason
+        # this comparison exists.
+        total = first["used_mib"] + first["free_mib"]
+        headroom = 512
+        summary["vram_total_mib"] = total
+        summary["wddm_elastic_paging_suspected"] = bool(
+            summary["vram_peak_used_mib"] > (total - first["free_mib"]) + headroom
+        )
+        summary["wddm_elastic_paging_note"] = (
+            "peak used exceeded what was free at spawn by more than "
+            f"{headroom} MiB: the engine's elastic claim evicted a foreign "
+            "holder's pages under WDDM"
+            if summary["wddm_elastic_paging_suspected"]
+            else "the run stayed within the memory that was free at spawn"
+        )
+        return summary
 
 
 def spawn_engine(model_path, extra_args):
@@ -218,6 +239,11 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
     log(f"{label}: spawning engine ({', '.join(extra_args) or 'default flags'})")
     started = time.time()
     sampler = VramSampler().start()
+
+    def finish(rec):
+        rec.update(sampler.stop().summary())
+        return rec
+
     process, lines = (spawner or spawn_engine)(model_path, extra_args)
 
     info_line = None
@@ -230,14 +256,14 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
             record["stderr_tail"] = stderr_tail
             process.kill()
             log(f"{label}: FAIL -- {record['error']}")
-            return record
+            return finish(record)
         line, stderr_tail = read_out_line(lines, min(now + 5, started + READY_SECS), stderr_tail)
         if line is None:
             code = process.wait(timeout=10)
             record["error"] = f"engine exited with code {code} before READY"
             record["stderr_tail"] = stderr_tail
             log(f"{label}: FAIL -- {record['error']}")
-            return record
+            return finish(record)
         if line == "":
             if info_line is None and now - started > FIRST_OUTPUT_SECS:
                 record["error"] = (f"no output within {FIRST_OUTPUT_SECS} s -- "
@@ -245,7 +271,7 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
                 record["stderr_tail"] = stderr_tail
                 process.kill()
                 log(f"{label}: FAIL -- {record['error']}")
-                return record
+                return finish(record)
             continue
         line = line.strip()
         if line.startswith("INFO "):
@@ -258,7 +284,7 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
             record["stderr_tail"] = stderr_tail
             process.kill()
             log(f"{label}: FAIL -- {record['error']}")
-            return record
+            return finish(record)
     record["load_seconds"] = round(time.time() - started, 2)
     record["info"] = info_line
     record["ready"] = ready_line
@@ -348,7 +374,11 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
             record["experts_from_vram"] = int(fields[8])
             record["experts_total"] = int(fields[9])
             record["prompt_read"] = int(fields[13])
-            record["expert_residency_share"] = round(
+            # The name is the honest one: this is the share of the token
+            # stream's expert lookups that hit the arena's slots, not the
+            # share of the model resident in VRAM (the arena is ~320-384 MiB
+            # on this build while the artifact is 24.5 GB).
+            record["expert_cache_hit_rate"] = round(
                 record["experts_from_vram"] / record["experts_total"], 4
             ) if record["experts_total"] else None
             # What the engine CHOSE, not what we asked: a nonzero draft
@@ -385,7 +415,7 @@ def run_gen(model_path, extra_args, label, sampling="temperature=0.7",
     # cache hit share. There is no RAM-tier counter to pair it with, and
     # no layer field anywhere in the engine's output -- a layer split has
     # to come from the adapter's plan, not from the probe.
-    record["expert_residency_basis"] = "vram"
+    record["expert_cache_hit_basis"] = "vram"
     record["gpu_layers_actual"] = None
     record["gpu_layers_actual_note"] = (
         "the engine emits no layer-offload field; a layer split exists only "

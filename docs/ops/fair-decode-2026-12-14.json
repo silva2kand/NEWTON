@@ -27,7 +27,7 @@
       "experts_from_vram": 20726,
       "experts_total": 22768,
       "prompt_read": 2048,
-      "expert_residency_share": 0.9103,
+      "expert_cache_hit_rate": 0.9103,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1497 2048 2079 720.1",
@@ -57,7 +57,7 @@
       "experts_from_vram": 19341,
       "experts_total": 21416,
       "prompt_read": 2048,
-      "expert_residency_share": 0.9031,
+      "expert_cache_hit_rate": 0.9031,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1348 2048 1582 852.1",
@@ -87,7 +87,7 @@
       "experts_from_vram": 18928,
       "experts_total": 23368,
       "prompt_read": 2048,
-      "expert_residency_share": 0.81,
+      "expert_cache_hit_rate": 0.81,
       "spec_source_observed": "backend_mtp",
       "token_ids": [
         "13",
@@ -221,5 +221,6 @@
     5017
   ],
   "band_reference": "the 10-30 tok/s band comes from the Strata paper: a different model, a different quantization, 82-86 GiB total memory at 45-60% residency. It is a different-configuration reference, not a prediction for this machine.",
-  "superseded_by": "docs/ops/paired-card-experiment-2026-12-14.json. The paired experiment (same probe engine, card free vs card held, three runs each) shows decode 1.25-2.07 tok/s with no difference beyond run-to-run noise, so the median 2.19 tok/s below is one draw from that distribution and the 1.63x ratio is withdrawn: the 1.34 tok/s baseline is a newtond run (plan layers0/40, ctx 8192) and these runs are probe runs (no plan, ctx 4096)."
+  "superseded_by": "docs/ops/paired-card-experiment-2026-12-14.json. The paired experiment (same probe engine, card free vs card held, three runs each) shows decode 1.25-2.07 tok/s with no difference beyond run-to-run noise, so the median 2.19 tok/s below is one draw from that distribution and the 1.63x ratio is withdrawn: the 1.34 tok/s baseline is a newtond run (plan layers0/40, ctx 8192) and these runs are probe runs (no plan, ctx 4096).",
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
 }

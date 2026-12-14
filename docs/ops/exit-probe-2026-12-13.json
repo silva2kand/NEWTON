@@ -67,7 +67,7 @@
       "experts_from_vram": 14143,
       "experts_total": 20480,
       "prompt_read": 2048,
-      "expert_residency_share": 0.6906,
+      "expert_cache_hit_rate": 0.6906,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1739 2048 2835 613.4",
@@ -98,7 +98,7 @@
       "experts_from_vram": 9545,
       "experts_total": 20480,
       "prompt_read": 2048,
-      "expert_residency_share": 0.4661,
+      "expert_cache_hit_rate": 0.4661,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1739 2048 3307 525.8",
@@ -127,7 +127,7 @@
       "experts_from_vram": 13190,
       "experts_total": 20864,
       "prompt_read": 2048,
-      "expert_residency_share": 0.6322,
+      "expert_cache_hit_rate": 0.6322,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1597 2048 3197 499.6",
@@ -158,7 +158,7 @@
       "experts_from_vram": 10687,
       "experts_total": 22400,
       "prompt_read": 2048,
-      "expert_residency_share": 0.4771,
+      "expert_cache_hit_rate": 0.4771,
       "spec_source_observed": "backend_mtp",
       "token_ids": [
         "4790",
@@ -254,7 +254,7 @@
       "experts_from_vram": 10830,
       "experts_total": 22504,
       "prompt_read": 2048,
-      "expert_residency_share": 0.4812,
+      "expert_cache_hit_rate": 0.4812,
       "spec_source_observed": "backend_mtp",
       "token_ids": [
         "62",
@@ -355,5 +355,6 @@
     "dflash2": "not supported on 0.1.66 ('unknown option --drafter'); secondary axis not measurable",
     "context_rule": "typed ERR: 'prompt (4096 tokens) + max_new (8) exceeds the context (4096)' -- the engine requires prompt + max_new <= context; the adapter's gen_with must respect this or map the ERR",
     "probe_prompt": "2048 tokens at --max-context 4096 (4096 impossible under the context rule)"
-  }
+  },
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
 }

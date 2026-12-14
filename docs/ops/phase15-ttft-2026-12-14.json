@@ -33,7 +33,7 @@
       "experts_from_vram": 16169,
       "experts_total": 20776,
       "prompt_read": 2048,
-      "expert_residency_share": 0.7783,
+      "expert_cache_hit_rate": 0.7783,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1397 2048 2090 668.4",
@@ -67,7 +67,7 @@
       "experts_from_vram": 17449,
       "experts_total": 22432,
       "prompt_read": 2048,
-      "expert_residency_share": 0.7779,
+      "expert_cache_hit_rate": 0.7779,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1547 2048 2086 741.6",
@@ -97,7 +97,7 @@
       "experts_from_vram": 16931,
       "experts_total": 21720,
       "prompt_read": 2048,
-      "expert_residency_share": 0.7795,
+      "expert_cache_hit_rate": 0.7795,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1447 2048 2176 664.9",
@@ -131,7 +131,7 @@
       "experts_from_vram": 15278,
       "experts_total": 21592,
       "prompt_read": 2048,
-      "expert_residency_share": 0.7076,
+      "expert_cache_hit_rate": 0.7076,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1447 2048 2053 704.8",
@@ -161,7 +161,7 @@
       "experts_from_vram": 16021,
       "experts_total": 21160,
       "prompt_read": 2048,
-      "expert_residency_share": 0.7571,
+      "expert_cache_hit_rate": 0.7571,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1447 2048 2120 682.5",
@@ -195,7 +195,7 @@
       "experts_from_vram": 15521,
       "experts_total": 22544,
       "prompt_read": 2048,
-      "expert_residency_share": 0.6885,
+      "expert_cache_hit_rate": 0.6885,
       "spec_source_observed": "backend_mtp",
       "prefill_progress_tail": [
         "PP 1547 2048 2165 714.6",
@@ -241,5 +241,6 @@
     "honest_statement": "cold and warm TTFT are indistinguishable within run-to-run noise at this configuration; the 1.063 point estimate is not a ratio claim. IO is not the bottleneck at this configuration."
   },
   "io_signal_note": "TTFT is measured from GEN send, so engine startup and model load are outside it. The cold-read cost shows in load_seconds instead: cold 54.56/27.99/26.38 s vs warm 10.78/10.78/10.11 s.",
-  "driver_criterion_output_kept": "median(cold) 6409 ms <= 2 x median(warm) 6029 ms = 12058 ms: PASS (driver output; superseded by the regime mismatch above)"
+  "driver_criterion_output_kept": "median(cold) 6409 ms <= 2 x median(warm) 6029 ms = 12058 ms: PASS (driver output; superseded by the regime mismatch above)",
+  "field_rename_note": "expert_residency_share was renamed expert_cache_hit_rate: on this build the engine's expert arena is ~320-384 MiB while the artifact is 24.5 GB, so the counter is the share of the token stream's expert lookups served from the arena's slots, not the share of the model resident in VRAM. Values are unchanged."
 }
