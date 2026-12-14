@@ -1415,9 +1415,10 @@ layout (STRA magic), not what this engine serves.
   is live on it. The rerun ran on the corrected arithmetic at 0/40
   layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
   1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
-  TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
-  high-offload decode number needs strata-q4-lite stopped, which is the
-  operator's call while DSH lives on it.
+  TTFT improved on the warm OS cache, decode stayed CPU-bound. The
+  fair high-offload decode number was later measured in the DSH-idle
+  window (docs/ops/fair-decode-2026-12-14.json): ~2 tok/s at 0.9
+  residency, roughly double the 0/40 lower bound.
 - **The cold-vs-warm TTFT measurement landed, under its honest name:
   Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
   evidence: the only strata-poly build is the Windows binary (no Linux
@@ -1454,9 +1455,28 @@ layout (STRA magic), not what this engine serves.
   open as a criterion on environment, not failed: *cold TTFT <= 2x
   warm on a machine where total free RAM < artifact size AND the
   engine has a non-empty resident tier* -- neither condition is
-  achievable on this hardware today. The fair high-offload decode
-  number still waits on strata-q4-lite stopping in a DSH-idle window,
-  with 0/40 at 1.34 tok/s standing as the honest lower bound.
+  achievable on this hardware today.
+- **The fair high-offload decode landed in the DSH-idle window.**
+  launch-compact-long.server.log was quiet for 95 minutes (last write
+  09:00:01Z) and no timer-based watchdog restarts strata-q4-lite, so
+  the stop was taken: PID 34088 killed, VRAM 11048 -> 11271 MiB free,
+  and three clean runs on the real pack with the tier non-empty --
+  expert residency 0.903-0.910 on runs 1-2 and 0.81 on the
+  ids-collected run (the engine's own residency share jumped from the
+  held-card 0.69-0.78, the real evidence the card was freed). Decode,
+  from `engine_decode_ms` at MAX_NEW 64: 2.6 tok/s at 0.91 residency,
+  2.2 tok/s at 0.90, 1.51 tok/s with collected ids at 0.81 -- against
+  the 1.34 tok/s lower bound at 0/40. Prefill 390-460 tok/s
+  (2048-token prompt in 4.4-5.3 s), in the earlier probe's band. The
+  honest result: a non-empty resident tier roughly doubles decode on
+  this machine (1.34 -> ~2 tok/s); it does not reach the 10-30 tok/s
+  band. Record: docs/ops/fair-decode-2026-12-14.json. Restart verified
+  the right way: the engine is a child of the launcher's serve.server
+  (socket 127.0.0.1:57932, API 127.0.0.1:18080) and a direct
+  strata-q4-lite start is an orphan with no socket wiring -- the
+  orphan was removed and the model reloaded on demand, verified with a
+  29-token request ("the engine is running again", 17 tokens at
+  29.6 tok/s).
 
 ## 15. Addendum: live registration, end to end (2026-12-14)
 
@@ -1547,9 +1567,10 @@ layout (STRA magic), not what this engine serves.
   is live on it. The rerun ran on the corrected arithmetic at 0/40
   layers (all-RAM claim 26.9 GB, `fits_streaming`, resident 0): TTFT
   1435 ms, decode 1.34 tok/s, draft 8/2, `spec_source: backend_mtp` --
-  TTFT improved on the warm OS cache, decode stayed CPU-bound. The fair
-  high-offload decode number needs strata-q4-lite stopped, which is the
-  operator's call while DSH lives on it.
+  TTFT improved on the warm OS cache, decode stayed CPU-bound. The
+  fair high-offload decode number was later measured in the DSH-idle
+  window (docs/ops/fair-decode-2026-12-14.json): ~2 tok/s at 0.9
+  residency, roughly double the 0/40 lower bound.
 - **The cold-vs-warm TTFT measurement landed, under its honest name:
   Phase 1.4, not Phase 1.5.** The earlier WSL2 plan was wrong on the
   evidence: the only strata-poly build is the Windows binary (no Linux
@@ -1586,6 +1607,25 @@ layout (STRA magic), not what this engine serves.
   open as a criterion on environment, not failed: *cold TTFT <= 2x
   warm on a machine where total free RAM < artifact size AND the
   engine has a non-empty resident tier* -- neither condition is
-  achievable on this hardware today. The fair high-offload decode
-  number still waits on strata-q4-lite stopping in a DSH-idle window,
-  with 0/40 at 1.34 tok/s standing as the honest lower bound.
+  achievable on this hardware today.
+- **The fair high-offload decode landed in the DSH-idle window.**
+  launch-compact-long.server.log was quiet for 95 minutes (last write
+  09:00:01Z) and no timer-based watchdog restarts strata-q4-lite, so
+  the stop was taken: PID 34088 killed, VRAM 11048 -> 11271 MiB free,
+  and three clean runs on the real pack with the tier non-empty --
+  expert residency 0.903-0.910 on runs 1-2 and 0.81 on the
+  ids-collected run (the engine's own residency share jumped from the
+  held-card 0.69-0.78, the real evidence the card was freed). Decode,
+  from `engine_decode_ms` at MAX_NEW 64: 2.6 tok/s at 0.91 residency,
+  2.2 tok/s at 0.90, 1.51 tok/s with collected ids at 0.81 -- against
+  the 1.34 tok/s lower bound at 0/40. Prefill 390-460 tok/s
+  (2048-token prompt in 4.4-5.3 s), in the earlier probe's band. The
+  honest result: a non-empty resident tier roughly doubles decode on
+  this machine (1.34 -> ~2 tok/s); it does not reach the 10-30 tok/s
+  band. Record: docs/ops/fair-decode-2026-12-14.json. Restart verified
+  the right way: the engine is a child of the launcher's serve.server
+  (socket 127.0.0.1:57932, API 127.0.0.1:18080) and a direct
+  strata-q4-lite start is an orphan with no socket wiring -- the
+  orphan was removed and the model reloaded on demand, verified with a
+  29-token request ("the engine is running again", 17 tokens at
+  29.6 tok/s).
