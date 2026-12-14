@@ -1614,6 +1614,44 @@ expert_cache_mib=1000 expert_cache_full_mib=2000 vram_free_mib=3000 prompt_chunk
     }
 
     #[tokio::test]
+    async fn probe_harness_stall_returns_prefill_stalled() {
+        // The Rust-side pin of the measurement-harness rule: the engine
+        // completes its load (READY) and then goes silent on the GEN. The
+        // harness must return within the stall cap -- never hang -- and
+        // the adapter maps the connection's typed stall to the row's
+        // `prefill_stalled` reason itself, not the engine's prose.
+        let (mut client, mut engine) = pair().await;
+        let handle = tokio::spawn(async move {
+            let mut engine = engine;
+            engine.write_line("READY 32768 stop").await;
+            // The GEN arrives; the engine answers nothing, ever.
+            let _gen = engine.read_line().await;
+            engine
+        });
+        let ctx = wait_ready(&mut client)
+            .await
+            .expect("the scripted engine completes its load");
+        assert_eq!(ctx, 32768);
+        let started = std::time::Instant::now();
+        let error = client
+            .gen(4, &Sampling::default(), &[1], &CancellationToken::new())
+            .await
+            .expect_err("silence after a completed load must stall, not hang");
+        handle.await.unwrap();
+        assert!(
+            matches!(error, ClientError::Stall { stage: "prefill", .. }),
+            "the stalled stage is prefill: {error}"
+        );
+        let mapped = map_client_error(error);
+        assert_eq!(mapped.code, "prefill_stalled");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the stall must be bounded by the (shrunk) cap, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn a_silent_engine_stalls_instead_of_hanging() {
         // The engine stays open and writes nothing: the read hits the
         // (shrunk) prefill deadline and comes back typed, not hung.

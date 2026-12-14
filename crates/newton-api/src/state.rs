@@ -9,9 +9,9 @@ use newton_core::{
     ArtifactId, BackendCandidate, BackendError, BackendFailure, ClaimInput,
     DraftIncompatibilityReason, HardwareInfo, HardwareSnapshot, InferenceBackend, KvCacheType,
     ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance,
-    PlacementPlan, PlacementRequest, RegisteredModel, ResourceScheduler, RuntimeResourceDelta,
-    ScheduleRequest, SpeculativeClaimInput, SpeculativeIntent, SpeculativePlan, TargetClaimInput,
-    TokenizerWarning,
+    PlacementPlan, PlacementRequest, RefusalPolicy, RegisteredModel, ResourceScheduler,
+    RuntimeResourceDelta, ScheduleRequest, SpeculativeClaimInput, SpeculativeIntent,
+    SpeculativePlan, TargetClaimInput, TokenizerWarning,
 };
 use newton_models::{
     draft_kv_per_token_bytes_from_info, read_gguf_info, requirements, ArchiveReason, ArtifactRecord,
@@ -2433,6 +2433,7 @@ impl AppState {
                 required_context_tokens: Some(required_context_tokens),
                 ..PlacementRequest::default()
             },
+            None,
         )
         .await
     }
@@ -2455,6 +2456,7 @@ impl AppState {
             strict_verify,
             speculative,
             PlacementRequest::default(),
+            None,
         )
         .await
     }
@@ -2469,6 +2471,12 @@ impl AppState {
         strict_verify: bool,
         speculative: Option<SpeculativePlan>,
         placement: PlacementRequest,
+        // The profile's declared refusal posture, when the caller resolved
+        // a profile. Admission checks it against facts: the artifact's
+        // measurements for `Abliterated`, the backend's declared
+        // `refusal_control` for `RuntimeSteering`. Named apart from the
+        // variant's descriptive `refusal_policy` string below.
+        profile_refusal_policy: Option<RefusalPolicy>,
     ) -> Result<LoadedModel, ApiError> {
         let _guard = self.load_lock.lock().await;
         // Re-read the archive flag: a caller holding a pre-archive record
@@ -2536,6 +2544,7 @@ impl AppState {
                 strict_verify,
                 speculative,
                 placement,
+                profile_refusal_policy,
                 &startup,
             )
             .await;
@@ -2667,6 +2676,7 @@ impl AppState {
         strict_verify: bool,
         speculative: Option<SpeculativePlan>,
         placement: PlacementRequest,
+        profile_refusal_policy: Option<RefusalPolicy>,
         startup: &CancellationToken,
     ) -> Result<LoadedModel, ApiError> {
         // One fresh probe feeds both the row and the decision: the same
@@ -2877,6 +2887,84 @@ impl AppState {
 
         let requirements = requirements(&record, profile);
         attempt.set_stage(OutcomeStage::Admission);
+
+        // The declared refusal posture is checked against facts before any
+        // claim or reservation. A profile that declares abliterated weights
+        // needs an abliterated measurement on the exact artifact; a profile
+        // that declares runtime steering needs a backend that declares
+        // refusal_control. Without these checks the UI's selection is a
+        // label the load silently contradicts -- the silent-fallback class,
+        // in the refusal layer.
+        if let Some(policy) = &profile_refusal_policy {
+            match policy {
+                RefusalPolicy::RuntimeSteering { strength } => {
+                    if !backend.capabilities().refusal_control {
+                        attempt.reject(
+                            PlanErrorKind::RefusalSteeringNotSupported,
+                            OutcomeStage::Admission,
+                            None,
+                        );
+                        return Err(ApiError::new(
+                            axum::http::StatusCode::CONFLICT,
+                            "refusal_steering_not_supported",
+                            format!(
+                                "backend '{}' does not declare refusal_control; runtime \
+                                 steering at strength {strength} cannot be honored",
+                                backend.name()
+                            ),
+                        ));
+                    }
+                }
+                RefusalPolicy::Abliterated => {
+                    let measurements = self.models.refusal_measurements(&artifact_id)?;
+                    if !self.models.has_abliterated_measurement(&artifact_id)? {
+                        attempt.reject(
+                            PlanErrorKind::RefusalPolicyUnverified,
+                            OutcomeStage::Admission,
+                            None,
+                        );
+                        let listed = measurements
+                            .iter()
+                            .map(|measurement| {
+                                format!(
+                                    "{} {}",
+                                    measurement.variant,
+                                    measurement
+                                        .compliance_rate
+                                        .map(|rate| rate.to_string())
+                                        .unwrap_or_else(|| "unmeasured".to_string())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let on_record = if listed.is_empty() {
+                            "no measurement".to_string()
+                        } else {
+                            listed
+                        };
+                        let mut error = ApiError::new(
+                            axum::http::StatusCode::CONFLICT,
+                            "refusal_policy_unverified",
+                            format!(
+                                "profile declares an abliterated refusal policy but artifact \
+                                 {} has no abliterated measurement on record ({}); record one \
+                                 or load the native policy",
+                                record.sha256, on_record
+                            ),
+                        );
+                        error
+                            .details
+                            .insert("artifact_sha256".into(), json!(record.sha256));
+                        error
+                            .details
+                            .insert("refusal_policy".into(), json!("abliterated"));
+                        error.details.insert("measurements".into(), json!(&measurements));
+                        return Err(error);
+                    }
+                }
+                RefusalPolicy::Native | RefusalPolicy::Softened => {}
+            }
+        }
 
         // The speculative plan resolves against the backend's declared
         // capabilities: an in-target source replaces any draft artifact, an
@@ -5204,6 +5292,7 @@ mod tests {
                     kv_offload: Some(KvOffload::Auto),
                     ..PlacementRequest::default()
                 },
+                None,
             )
             .await
             .unwrap();

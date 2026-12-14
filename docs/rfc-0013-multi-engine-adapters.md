@@ -1140,38 +1140,90 @@ because the engine's flags do not mean what they say:
   emits `READY` then silence; the harness returns `prefill_stalled`
   within the 120 s cap, never hangs).
 
-## 13. Addendum: refusal policy and refusal measurement (2026-12-14)
+## 13. Addendum: refusal policy and refusal measurement (2026-12-14, amended same day)
 
 RFC 0005 section 2 already fixed the principle: no global refusal switch,
 because a refusal is a property of weights, template, runtime steering or
 model variant, and a fake toggle would lie. This commit gives that
 principle its two data shapes, and they live on different objects on
-purpose:
+purpose -- and then ties them, because a declared posture with no fact
+behind it is the silent-fallback class in the refusal layer:
 
 - **`RefusalPolicy` is on the profile, and it is declared posture.**
   `Native` (the weights answer as trained), `Softened` (prompt or template
   work on native weights), `Abliterated` (the profile runs abliterated
-  weights), `RuntimeSteering` (deferred until a backend declares support).
-  Stored in `profiles.refusal_policy` (`snake_case`, default `native`), so
-  existing profiles read back as `Native`. It is descriptive intent, in
-  the same class as `metadata`: Newton never treats it as an engine
-  switch, and enforcement still rides on a backend's declared
-  capabilities.
+  weights), `RuntimeSteering { strength: f32 }` (refusal behaviour steered
+  at runtime by a backend that declares `refusal_control`; the strength is
+  the recorded knob -- a unit variant would drop the dial and leave a
+  future backend nothing to honor). Stored in `profiles.refusal_policy`
+  as JSON (`"native"`, `{"runtime_steering":{"strength":0.7}}`), default
+  `native`, with a legacy plain-name fallback for rows written before the
+  payload existed. It is descriptive intent, in the same class as
+  `metadata`: Newton never treats it as an engine switch.
 - **`RefusalMeasurement` is on the artifact, and it is a measured record.**
   `{ variant, compliance_rate: Option<f32>, benchmark: Option<String>,
   measured_at }`, stored in `refusal_measurements` keyed by artifact id,
-  written only against a registered artifact
-  (`record_refusal_measurement`), read back as an append log
-  (`refusal_measurements`) because a range is several rows. A profile
-  never serializes a compliance number; the test pins the separation:
+  written only against a registered artifact (the store API and
+  `POST /v1/newton/refusal-measurements`), read back as an append log
+  because a range is several rows. A profile never serializes a compliance
+  number; the test pins the separation:
   `refusal_measurement_is_on_the_artifact_not_the_profile`.
-- **`compliance_rate: None` renders "unmeasured", never "0% compliant".**
-  A patch-only variant with no benchmark run is not a perfect model; it
-  is an unmeasured one, and the UI must not turn an absence into a
-  perfect score.
-- **The measured records from this phase** (each an artifact record, not
-  prose): Heretic 0.29-0.30 on `jailbreakbench_100`; Unbound 0.00 on
-  `nsfw`; Huihui -- patch-only, unmeasured (`None`); AtomicChat v6 0.00.
-  They are recorded against their artifacts when those artifacts are
-  registered; the store test carries the numbers as its fixtures so the
-  shapes cannot drift from the facts.
+- **The declared posture is checked against facts at admission.**
+  An `Abliterated` profile loading an artifact with no abliterated-family
+  measurement on record refuses with typed `refusal_policy_unverified`,
+  stage admission, no reservation, the artifact hash and the measurements
+  on record in the body. A `native` or `softened` measurement does not
+  verify an abliterated policy -- an artifact that measured as native is
+  exactly what the check exists to catch. A `RuntimeSteering` profile
+  against a backend that does not declare `refusal_control` refuses with
+  typed `refusal_steering_not_supported`, the backend and the strength
+  named; `refusal_control` defaults false like every capability, and
+  llama.cpp declares false (refusal behaviour comes from the weights, not
+  a runtime switch). The chat path runs the same check against the loaded
+  artifact, because the Hermes router inherits profiles: without it, a
+  rule that routes uncensored requests to the Abliterated profile silently
+  serves native weights under the profile's name.
+  Tests: `abliterated_policy_with_no_matching_measurement_refuses_at_admission`
+  (including the positive direction: the Heretic record on the artifact
+  lets the same load proceed),
+  `runtime_steering_policy_against_backend_without_refusal_control_refuses_at_admission`.
+- **`compliance_rate: None` renders "unmeasured", never "0% compliant";
+  a missing row renders "no measurement on record".** The two states are
+  different: a persisted `None` means a benchmark ran and did not produce
+  a scalar; no row means never measured. Huihui is patch-only -- no full
+  weights to measure -- so it records NO row. The fixture row with `None`
+  was removed;
+  `huihui_artifact_has_no_measurement_row` pins the absence and the
+  policy refusal that follows from it.
+- **On first deploy no measurements exist, so every `Abliterated` profile
+  refuses with `refusal_policy_unverified` until an operator records
+  one.** That is the honest state, and the refusal says how to resolve it.
+  The four phase records (Heretic 0.29-0.30 on `jailbreakbench_100`;
+  Unbound 0.00 on `nsfw`; Huihui -- no row; AtomicChat v6 0.00) are to be
+  recorded against their artifacts at registration, per
+  `docs/ops/refusal-measurements-2026-12-14.md`, which carries an
+  artifact-hash column to fill from the registered bytes -- a seed that
+  names a hash nobody verified is the fiction this RFC kills. The store
+  test carries the numbers as fixtures so the shapes cannot drift from
+  the facts.
+- **Provenance is part of the record.** Each recorded measurement must
+  name the benchmark it ran on and the source of the number (a run on
+  this machine, or a cited community measurement). If a number turns out
+  to be a model card's claim rather than a measurement, the field is a
+  declared compliance rate, not a measured one, and the UI renders
+  "claimed by author" -- the same distinction as `lossless_claimed`
+  versus `lossless_verified`. The four numbers above entered this plan as
+  directive-stated measurements; their per-record sources are to be
+  attached at registration time.
+- **The parity pin and the stall pin.**
+  `newtond_config_fields_match_capability_flags` reads the sources as
+  text and demands every `BackendCapabilities` bool is wired in the llama
+  adapter, and that the DFlash2 capability/attestation flag pair exists
+  in newtond -- two missed config fields in a row (d121a77, 925b3ef)
+  means the process keeps missing it. newtond also refuses at startup
+  when `--llama-speculative-dflash2` is set without
+  `--llama-min-dflash2-build`: the safe default, not the lenient one.
+  `probe_harness_stall_returns_prefill_stalled` now also exists on the
+  Rust side (a scripted engine completes its load, then goes silent on
+  the GEN; the harness returns within the stall cap and the adapter maps
+  it to the row's `prefill_stalled`, not the engine's prose).

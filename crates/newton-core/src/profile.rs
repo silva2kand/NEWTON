@@ -38,7 +38,7 @@ pub enum ModelVariant {
 /// an engine switch and never a measured fact: enforcement rides on a
 /// backend's declared capabilities, and the compliance numbers live on the
 /// artifact as `RefusalMeasurement` records, not here.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalPolicy {
     /// The weights answer as they were trained.
@@ -48,27 +48,24 @@ pub enum RefusalPolicy {
     Softened,
     /// The profile runs abliterated weights.
     Abliterated,
-    /// Refusal behaviour is steered at runtime; deferred until a backend
-    /// declares support for it.
-    RuntimeSteering,
+    /// Refusal behaviour is steered at runtime by a backend that declares
+    /// `refusal_control`. The strength is the recorded knob: a future
+    /// backend that honors steering reads it, and the profile round-trips
+    /// it -- a unit variant would drop the dial and leave nothing to honor.
+    RuntimeSteering {
+        /// 0.0 (no steering) ..= 1.0 (maximum steering).
+        strength: f32,
+    },
 }
 
 impl RefusalPolicy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Softened => "softened",
-            Self::Abliterated => "abliterated",
-            Self::RuntimeSteering => "runtime_steering",
-        }
-    }
-
+    /// The plain names for the unit variants, as stored in the profile
+    /// column's legacy rows and in error text.
     pub fn from_str(value: &str) -> Option<Self> {
         match value {
             "native" => Some(Self::Native),
             "softened" => Some(Self::Softened),
             "abliterated" => Some(Self::Abliterated),
-            "runtime_steering" => Some(Self::RuntimeSteering),
             _ => None,
         }
     }

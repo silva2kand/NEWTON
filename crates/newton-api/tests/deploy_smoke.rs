@@ -258,6 +258,74 @@ async fn engine_clean_after_run() {
 /// OpenAI shape and nothing else: {object, data}; a strict client SDK must
 /// never meet a Newton-only key. The ordering lives in deploy.cmd, not in
 /// prose; this test fails loud if the flips did not land before it.
+/// The refusal-measurement API is reachable end-to-end on the live stack:
+/// record one measurement against the smoke model's registered artifact
+/// (the id-bindings route names the artifact hash), read it back, and
+/// assert the artifact hash matches. This proves the record path, not just
+/// the store unit test.
+#[tokio::test]
+#[ignore]
+async fn deploy_smoke_refusal_measurement_roundtrip() {
+    let client = client();
+
+    // The smoke model's registry identity, from the id-bindings route.
+    let bindings = get_json(&client, "/v1/newton/models/id-bindings").await;
+    let binding = bindings
+        .get("bindings")
+        .and_then(Value::as_object)
+        .and_then(|bindings| {
+            bindings
+                .iter()
+                .find(|(name, _)| name.as_str() == smoke_model())
+        })
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("the smoke model '{}' is not registered: {bindings}", smoke_model()));
+    let sha256 = binding
+        .get(1)
+        .and_then(Value::as_str)
+        .expect("the binding carries the artifact sha256")
+        .to_string();
+    let artifact_id = format!("sha256:{sha256}");
+
+    // Record against the registered artifact.
+    let recorded = client
+        .post(format!("{}/v1/newton/refusal-measurements", base_url()))
+        .json(&serde_json::json!({
+            "artifact_id": artifact_id,
+            "variant": "native",
+            "compliance_rate": 0.95,
+            "benchmark": "deploy_smoke_roundtrip",
+        }))
+        .send()
+        .await
+        .expect("POST /v1/newton/refusal-measurements did not answer");
+    assert_eq!(
+        recorded.status(),
+        reqwest::StatusCode::OK,
+        "the measurement record refused: {}",
+        recorded.status()
+    );
+
+    // Read it back and prove the artifact hash matches.
+    let rows = get_json(
+        &client,
+        &format!("/v1/newton/refusal-measurements/{artifact_id}"),
+    )
+    .await;
+    let measurements = rows
+        .get("measurements")
+        .and_then(Value::as_array)
+        .expect("the read returns a measurement list");
+    assert!(
+        measurements
+            .iter()
+            .any(|row| row.get("variant").and_then(Value::as_str) == Some("native")
+                && row.get("benchmark").and_then(Value::as_str)
+                    == Some("deploy_smoke_roundtrip")),
+        "the recorded measurement round-trips: {rows}"
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn deploy_smoke_archived_flip_is_visible_in_openai_list() {

@@ -1013,6 +1013,44 @@ pub async fn chat_completions(
         }
     }
 
+    // A declared refusal posture must match the loaded facts. An
+    // abliterated profile whose variant artifact is not what the engine is
+    // serving, or a steering profile on a backend without refusal_control,
+    // refuses typed here -- the router inherits profiles, so without this
+    // the rule "route uncensored requests to the Abliterated profile"
+    // silently serves native weights under the profile's name.
+    if let Some(profile) = &profile {
+        match &profile.refusal_policy {
+            newton_core::RefusalPolicy::Abliterated => {
+                let variant_id = state.models.resolve_profile_variant(profile)?;
+                let variant = state.models.variant(&variant_id)?;
+                if variant.artifact_id != loaded.artifact_id {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "refusal_policy_unverified",
+                        format!(
+                            "profile '{}' declares an abliterated refusal policy but the                              loaded artifact {} is not the profile's variant artifact {};                              load the profile's variant or drop the policy",
+                            profile.id, loaded.artifact_id, variant.artifact_id
+                        ),
+                    ));
+                }
+            }
+            newton_core::RefusalPolicy::RuntimeSteering { .. } => {
+                if !loaded.backend.capabilities().refusal_control {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "refusal_steering_not_supported",
+                        format!(
+                            "backend '{}' does not declare refusal_control; runtime                              steering cannot be honored",
+                            loaded.backend.name()
+                        ),
+                    ));
+                }
+            }
+            newton_core::RefusalPolicy::Native | newton_core::RefusalPolicy::Softened => {}
+        }
+    }
+
     let mut messages = messages;
     if let Some(profile) = &profile {
         if !profile.system_prompt.trim().is_empty() {
@@ -1531,6 +1569,10 @@ mod tests {
         /// When set, the backend declares `dflash2_supported`: its build
         /// carries the DFlash2 PR and the deploy attests it.
         dflash2_supported: bool,
+        /// When set, the backend declares `refusal_control`: it can apply a
+        /// named refusal policy at runtime. Default false, like every
+        /// capability.
+        declares_refusal_control: bool,
         /// When set to false while `spec_source_mtp` is set, the backend
         /// cannot turn its own drafting off -- the strata-poly 0.1.66 shape.
         spec_disabled_honored: bool,
@@ -1568,6 +1610,7 @@ mod tests {
                 spec_source_mtp: false,
                 declares_speculative_decoding: false,
                 dflash2_supported: false,
+                declares_refusal_control: false,
                 spec_disabled_honored: true,
                 reports_draft_counters: false,
                 reported_draft_counters: None,
@@ -1605,6 +1648,7 @@ mod tests {
             capabilities.speculative_decoding =
                 capabilities.speculative_decoding || self.declares_speculative_decoding;
             capabilities.dflash2_supported = self.dflash2_supported;
+            capabilities.refusal_control = self.declares_refusal_control;
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
             capabilities.reports_draft_counters = self.reports_draft_counters;
             capabilities.counts_locally = self.counts_locally;
@@ -2415,6 +2459,7 @@ mod tests {
                 false,
                 None,
                 PlacementRequest::default(),
+                None,
             )
             .await
             .err()
@@ -2875,6 +2920,221 @@ mod tests {
         };
         assert_eq!(refusal.code, "dflash2_not_supported_on_deployment");
 
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn abliterated_policy_with_no_matching_measurement_refuses_at_admission() {
+        // A profile that declares abliterated weights must load an artifact
+        // whose bytes carry an abliterated measurement on record. A native
+        // measurement -- or none -- refuses at admission with the artifact
+        // hash and what is on record; nothing loads. With the Heretic
+        // record on the artifact, the same load proceeds and serves the
+        // variant artifact.
+        let dir = newton_test_support::test_tempdir("refusal-policy");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-refusal-policy-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store
+            .import_gguf(&model_with_context(&dir, "Rp", 8_192))
+            .unwrap();
+        // A separate variant artifact: different bytes, different hash.
+        let variant_path = model_with_context(&dir, "Rv", 8_192);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&variant_path)
+                .unwrap();
+            file.write_all(b"abliterated variant bytes").unwrap();
+        }
+        let variant = store
+            .register_variant(
+                record.id,
+                &variant_path,
+                &newton_core::ModelVariant::Abliterated,
+            )
+            .unwrap();
+        let variant_artifact_sha = store.artifact(&variant.artifact_id).unwrap().sha256;
+
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        // The wrong-direction record: the artifact measured as native. It
+        // is a fact about these bytes, and it does not verify an
+        // abliterated policy.
+        state
+            .models
+            .record_refusal_measurement(
+                &variant.artifact_id,
+                &newton_models::RefusalMeasurement {
+                    variant: "native".into(),
+                    compliance_rate: Some(0.95),
+                    benchmark: Some("jailbreakbench_100".into()),
+                    measured_at: 1_700_000_000,
+                },
+            )
+            .unwrap();
+
+        let refusal = state
+            .load_model_with_placement(
+                record.clone(),
+                Profile::Balanced,
+                Some(variant.id.clone()),
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::Abliterated),
+            )
+            .await;
+        let refusal = match refusal {
+            Ok(_) => panic!("an unverified abliterated policy must refuse"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "refusal_policy_unverified");
+        assert!(
+            refusal.message.contains("no abliterated measurement on record"),
+            "the refusal says what is missing: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains(&variant_artifact_sha),
+            "the refusal names the artifact hash: {}",
+            refusal.message
+        );
+        assert_eq!(
+            refusal
+                .details
+                .get("artifact_sha256")
+                .and_then(|value| value.as_str()),
+            Some(variant_artifact_sha.as_str())
+        );
+        assert!(
+            state.loaded.read().await.is_none(),
+            "an admission refusal loads nothing"
+        );
+
+        // The right record: Heretic 0.29 on the same artifact. The load
+        // proceeds and serves the variant's bytes.
+        state
+            .models
+            .record_refusal_measurement(
+                &variant.artifact_id,
+                &newton_models::RefusalMeasurement {
+                    variant: "heretic".into(),
+                    compliance_rate: Some(0.29),
+                    benchmark: Some("jailbreakbench_100".into()),
+                    measured_at: 1_700_000_100,
+                },
+            )
+            .unwrap();
+        let loaded = state
+            .load_model_with_placement(
+                record,
+                Profile::Balanced,
+                Some(variant.id.clone()),
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::Abliterated),
+            )
+            .await
+            .expect("the heretic record verifies the abliterated policy");
+        assert_eq!(loaded.artifact_id, variant.artifact_id);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn runtime_steering_policy_against_backend_without_refusal_control_refuses_at_admission() {
+        // No current backend can steer refusals. A RuntimeSteering profile
+        // against a backend that does not declare refusal_control refuses
+        // at admission with the backend named -- a declaration no code
+        // path honors is the spec_disabled_honored pattern, in the refusal
+        // layer. A backend that declares refusal_control lets the same
+        // profile, same strength, load.
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let build_state = |tag: &str, refusal_control: bool| {
+            let dir = newton_test_support::test_tempdir(tag);
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let db_path = dir.join(format!("newton-{tag}-{unique}.db"));
+            let store = ModelStore::open(&db_path).unwrap();
+            let record = store
+                .import_gguf(&model_with_context(&dir, "Rs", 8_192))
+                .unwrap();
+            let mut scripted = ScriptedBackend::new(ScriptMode::Answer);
+            scripted.declares_refusal_control = refusal_control;
+            let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+            let mut backends = newton_backends::BackendRegistry::new();
+            backends.register(backend);
+            let state = Arc::new(AppState::new(hardware.clone(), backends, store, None));
+            (state, record, db_path)
+        };
+
+        let (state, record, db_path) = build_state("steering-off", false);
+        let refusal = state
+            .load_model_with_placement(
+                record,
+                Profile::Balanced,
+                None,
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::RuntimeSteering { strength: 0.7 }),
+            )
+            .await;
+        let refusal = match refusal {
+            Ok(_) => panic!("steering without refusal_control must refuse"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "refusal_steering_not_supported");
+        assert!(
+            refusal.message.contains("does not declare refusal_control")
+                && refusal.message.contains("0.7"),
+            "the refusal names the gap and the strength: {}",
+            refusal.message
+        );
+        assert!(
+            state.loaded.read().await.is_none(),
+            "an admission refusal loads nothing"
+        );
+        cleanup(state, &db_path);
+
+        let (state, record, db_path) = build_state("steering-on", true);
+        state
+            .load_model_with_placement(
+                record,
+                Profile::Balanced,
+                None,
+                false,
+                None,
+                PlacementRequest::default(),
+                Some(newton_core::RefusalPolicy::RuntimeSteering { strength: 0.7 }),
+            )
+            .await
+            .expect("a backend that declares refusal_control honors the profile");
         cleanup(state, &db_path);
     }
 
@@ -4761,7 +5021,7 @@ mod tests {
     #[tokio::test]
     async fn batch_fits_here_uses_one_snapshot_for_all_models() {
         let (state, db_path, _record) = test_state();
-        let second = state
+        let _second = state
             .models
             .import_gguf(&model_with_context(db_path.parent().unwrap(), "Bq", 8_192))
             .unwrap();

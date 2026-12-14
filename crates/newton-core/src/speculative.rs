@@ -301,8 +301,13 @@ impl SpeculativePlan {
                     if !capabilities.dflash2_supported {
                         return Err(SpeculativeReject {
                             kind: "dflash2_not_supported_on_deployment",
-                            message: "this deployment's llama-server build does not carry the                                       DFlash2 PR; set --llama-speculative-dflash2 with a build                                       that does, or drop the draft"
-                                .to_string(),
+                            message: [
+                                "this deployment's llama-server build does not carry the ",
+                                "DFlash2 PR; set --llama-speculative-dflash2 with a build ",
+                                "that does, or drop the draft",
+                            ]
+                            .concat()
+                            .to_string(),
                         });
                     }
                 }

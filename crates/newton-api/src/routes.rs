@@ -16,10 +16,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use newton_core::{
-    RefusalPolicy,
     resolve_binding, Capability, ExpertRoutingPolicy, HardwareInfo, KvOffload, ModelProfile,
-    ModelVariant, PlacementPlan, PlacementRequest, ResolvedBinding, SpeculativePlan, VirtualModel,
-    PROTOCOL_VERSION,
+    ModelVariant, PlacementPlan, PlacementRequest, RefusalPolicy, ResolvedBinding,
+    SpeculativePlan, VirtualModel, PROTOCOL_VERSION,
 };
 use newton_model_catalog::StoreStatus;
 use newton_models::{
@@ -126,6 +125,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/v1/newton/moe/routes", post(record_moe_route))
         .route("/v1/newton/resource-delta", get(resource_delta))
         .route("/v1/newton/benchmarks", get(list_benchmarks))
+        .route(
+            "/v1/newton/refusal-measurements",
+            post(record_refusal_measurement),
+        )
+        .route(
+            "/v1/newton/refusal-measurements/:artifact_id",
+            get(list_refusal_measurements),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1670,6 +1677,7 @@ async fn load_model(
     Json(body): Json<LoadModelRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let record = state.models.get(body.model_id)?;
+    let mut refusal_policy: Option<RefusalPolicy> = None;
     let variant_id = if let Some(profile_id) = body.profile_id {
         let profile = state.models.get_profile(&profile_id)?;
         if profile.model_id != body.model_id {
@@ -1678,6 +1686,7 @@ async fn load_model(
                 profile.model_id, body.model_id
             )));
         }
+        refusal_policy = Some(profile.refusal_policy);
         Some(state.models.resolve_profile_variant(&profile)?)
     } else {
         None
@@ -1694,6 +1703,7 @@ async fn load_model(
                 kv_offload: body.kv_offload,
                 required_context_tokens: None,
             },
+            refusal_policy,
         )
         .await?;
     Ok(Json(loaded.summary()))
@@ -1744,6 +1754,59 @@ async fn get_variant(
     Path(id): Path<String>,
 ) -> Result<Json<VariantRecord>, ApiError> {
     Ok(Json(state.models.variant(&id)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct RefusalMeasurementRequest {
+    artifact_id: String,
+    variant: String,
+    /// None means unmeasured -- the row renders "unmeasured", never
+    /// "0% compliant".
+    compliance_rate: Option<f32>,
+    benchmark: Option<String>,
+}
+
+/// Records a compliance measurement against a registered artifact. The
+/// measurement is a fact about bytes: the artifact must exist, and the
+/// record carries when it was measured.
+async fn record_refusal_measurement(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RefusalMeasurementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.artifact_id.trim().is_empty() || body.variant.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "artifact_id and variant are required",
+        ));
+    }
+    let measured_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    state.models.record_refusal_measurement(
+        &body.artifact_id,
+        &newton_models::RefusalMeasurement {
+            variant: body.variant,
+            compliance_rate: body.compliance_rate,
+            benchmark: body.benchmark,
+            measured_at,
+        },
+    )?;
+    let measurements = state.models.refusal_measurements(&body.artifact_id)?;
+    Ok(Json(json!({
+        "artifact_id": body.artifact_id,
+        "measurements": measurements,
+    })))
+}
+
+async fn list_refusal_measurements(
+    State(state): State<Arc<AppState>>,
+    Path(artifact_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let measurements = state.models.refusal_measurements(&artifact_id)?;
+    Ok(Json(json!({
+        "artifact_id": artifact_id,
+        "measurements": measurements,
+    })))
 }
 
 async fn unload_model(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {

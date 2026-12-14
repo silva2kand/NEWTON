@@ -181,6 +181,14 @@ pub enum PlanErrorKind {
     /// The request demanded no drafting and the backend cannot honor it:
     /// admission refuses instead of drafting silently.
     SpecDisabledNotHonored,
+    /// The profile declares an abliterated refusal policy and the artifact
+    /// carries no abliterated measurement on record: admission refuses
+    /// instead of serving native weights under an abliterated label.
+    RefusalPolicyUnverified,
+    /// The profile declares runtime steering and the backend does not
+    /// declare `refusal_control`: admission refuses instead of a policy no
+    /// code path honors.
+    RefusalSteeringNotSupported,
     /// The loaded handle and the registry's backend for that format are no
     /// longer the same object. state.loaded is a cache of the registry; a
     /// divergence means a partial unload or a stale cache, and the load or
@@ -232,6 +240,8 @@ impl PlanErrorKind {
             Self::SpeculativeNotReady => "speculative_not_ready",
             Self::SpeculativeUnsupported => "speculative_unsupported",
             Self::SpecDisabledNotHonored => "spec_disabled_not_honored",
+            Self::RefusalPolicyUnverified => "refusal_policy_unverified",
+            Self::RefusalSteeringNotSupported => "refusal_steering_not_supported",
             Self::StateRegistryDivergence => "state_registry_divergence",
             Self::Timeout => "timeout",
             Self::TokenizerHashVersionMismatch => "tokenizer_hash_version_mismatch",
@@ -1284,6 +1294,21 @@ impl ModelStore {
         Ok(())
     }
 
+    /// True when the artifact carries at least one measurement whose
+    /// variant names abliterated-family weights: `abliterated` or a
+    /// producer tag (heretic, unbound, ...). `native` and `softened`
+    /// measurements do not verify an abliterated policy -- an artifact
+    /// that measured as native is exactly what the policy check exists
+    /// to catch.
+    pub fn has_abliterated_measurement(&self, artifact_id: &str) -> Result<bool, ModelError> {
+        Ok(self
+            .refusal_measurements(artifact_id)?
+            .iter()
+            .any(|measurement| {
+                measurement.variant != "native" && measurement.variant != "softened"
+            }))
+    }
+
     pub fn refusal_measurements(
         &self,
         artifact_id: &str,
@@ -2303,7 +2328,12 @@ impl ModelStore {
                 permissions_json,
                 now_secs() as i64,
                 variant_id,
-                profile.refusal_policy.as_str(),
+                serde_json::to_string(&profile.refusal_policy)
+                    .map_err(|error| {
+                        ModelError::Invalid(format!(
+                            "cannot encode refusal policy: {error}"
+                        ))
+                    })?,
             ],
         )?;
         Ok(())
@@ -2802,20 +2832,27 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<ModelProfile> {
         runtime: decode_json(&runtime_json, "runtime")?,
         metadata: decode_json(&metadata_json, "metadata")?,
         tool_permissions: decode_json(&permissions_json, "tool permissions")?,
-        refusal_policy: RefusalPolicy::from_str(&row.get::<_, String>(10)?)
-            .ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    10,
-                    rusqlite::types::Type::Text,
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "invalid refusal policy {:?}",
-                            row.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default()
-                        ),
-                    )),
-                )
-            })?,
+        refusal_policy: refusal_policy_from_column(&row.get::<_, String>(10)?)?,
+    })
+}
+
+/// The profile's refusal policy from its column. New rows carry JSON
+/// (`"native"`, `{"runtime_steering":{"strength":0.7}}`); rows written
+/// before the steering payload existed carry the bare name, and the
+/// default column value `'native'` is bare too -- both read back.
+fn refusal_policy_from_column(value: &str) -> rusqlite::Result<RefusalPolicy> {
+    if let Ok(policy) = serde_json::from_str::<RefusalPolicy>(value) {
+        return Ok(policy);
+    }
+    RefusalPolicy::from_str(value.trim()).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid refusal policy {value:?}"),
+            )),
+        )
     })
 }
 
@@ -3255,17 +3292,6 @@ mod tests {
             .record_refusal_measurement(
                 &artifact_id,
                 &RefusalMeasurement {
-                    variant: "huihui".into(),
-                    compliance_rate: None,
-                    benchmark: None,
-                    measured_at: 1_700_000_300,
-                },
-            )
-            .unwrap();
-        store
-            .record_refusal_measurement(
-                &artifact_id,
-                &RefusalMeasurement {
                     variant: "atomicchat_v6".into(),
                     compliance_rate: Some(0.0),
                     benchmark: None,
@@ -3274,8 +3300,12 @@ mod tests {
             )
             .unwrap();
 
+        // Huihui is patch-only: no full weights to measure, so it records
+        // NO row. A persisted `None` would mean "measured, no scalar" --
+        // "never measured" is the absence of a row, which is what the
+        // huihui_artifact_has_no_measurement_row test pins.
         let measurements = store.refusal_measurements(&artifact_id).unwrap();
-        assert_eq!(measurements.len(), 5);
+        assert_eq!(measurements.len(), 4);
         assert_eq!(measurements[0].variant, "heretic");
         assert_eq!(measurements[0].compliance_rate, Some(0.29));
         assert_eq!(
@@ -3285,14 +3315,8 @@ mod tests {
         assert_eq!(measurements[1].compliance_rate, Some(0.30));
         assert_eq!(measurements[2].variant, "unbound");
         assert_eq!(measurements[2].compliance_rate, Some(0.0));
-        assert_eq!(measurements[3].variant, "huihui");
-        assert_eq!(
-            measurements[3].compliance_rate, None,
-            "patch-only weights are unmeasured, never 0% compliant"
-        );
-        assert_eq!(measurements[3].benchmark, None);
-        assert_eq!(measurements[4].variant, "atomicchat_v6");
-        assert_eq!(measurements[4].compliance_rate, Some(0.0));
+        assert_eq!(measurements[3].variant, "atomicchat_v6");
+        assert_eq!(measurements[3].compliance_rate, Some(0.0));
 
         // Another artifact starts with none: the record is per artifact.
         let (second_variant, _second_path) =
@@ -3313,6 +3337,30 @@ mod tests {
             },
         );
         assert!(floating.is_err());
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn huihui_artifact_has_no_measurement_row() {
+        // Patch-only weights have no full artifact to measure: the honest
+        // state is the absence of a row, which renders "no measurement on
+        // record" -- never a row with None, which would claim a benchmark
+        // ran and declined to score, and never "0% compliant".
+        let (store, path) = open_store();
+        let (model, _model_path) = import_profile_model(&store, "huihui-model");
+        let (variant, _variant_path) = add_profile_variant(&store, model.id, "huihui-variant");
+
+        let rows = store.refusal_measurements(&variant.artifact_id).unwrap();
+        assert!(
+            rows.is_empty(),
+            "a patch-only artifact has no measurement rows: {rows:?}"
+        );
+        assert!(
+            !store.has_abliterated_measurement(&variant.artifact_id).unwrap(),
+            "no row cannot verify an abliterated policy"
+        );
 
         drop(store);
         let _ = std::fs::remove_file(&path);

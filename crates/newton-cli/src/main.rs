@@ -373,6 +373,18 @@ fn parse_args() -> Result<Args> {
     if args.mock && args.sidecar.is_some() {
         bail!("use --mock or --sidecar, not both");
     }
+    // The safe default, not the lenient one: the DFlash2 capability flag
+    // without an attested minimum build means the load-time gate would
+    // never fire -- a build that predates the PR would fail on an unknown
+    // flag instead of the typed refusal. Refuse at startup and name the
+    // fix.
+    if args.llama_speculative_dflash2 && args.llama_min_dflash2_build.is_none() {
+        bail!(
+            "--llama-speculative-dflash2 needs --llama-min-dflash2-build <N>: without an \
+             attested minimum the build gate cannot refuse an old llama-server before \
+             any argv is sent"
+        );
+    }
 
     Ok(args)
 }
@@ -432,5 +444,59 @@ mod tests {
         set_llama_gpu(&mut args, LlamaGpu::Cuda).unwrap();
         assert!(set_llama_gpu(&mut args, LlamaGpu::Vulkan).is_err());
         assert_eq!(args.llama_gpu, LlamaGpu::Cuda);
+    }
+
+    /// The parity pin: two missed config fields in a row (d121a77 shipped
+    /// because a `--lib` suite skipped newtond; 925b3ef fixed the same
+    /// class) means the process keeps missing it. This test reads the
+    /// sources as text and demands that every `BackendCapabilities` bool
+    /// is wired somewhere in the llama adapter -- a capability field added
+    /// without adapter wiring is a flag that ships inert -- and that the
+    /// deploy-gated DFlash2 pair exists as newtond flags with its
+    /// attestation gate.
+    #[test]
+    fn newtond_config_fields_match_capability_flags() {
+        let capabilities = include_str!("../../newton-core/src/capabilities.rs");
+        let llama = include_str!("../../newton-backends/src/llama_cpp.rs");
+
+        let start = capabilities
+            .find("pub struct BackendCapabilities {")
+            .expect("the capabilities struct is where the scan starts");
+        let end = capabilities[start..]
+            .find("\n}")
+            .map(|offset| start + offset)
+            .expect("the struct body closes");
+        let fields: Vec<&str> = capabilities[start..end]
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("pub ")?;
+                if !rest.contains(": bool") {
+                    return None;
+                }
+                Some(rest.split(':').next()?.trim())
+            })
+            .collect();
+        assert!(
+            fields.contains(&"dflash2_supported"),
+            "the scan must find the capability bools, found {fields:?}"
+        );
+        for field in fields {
+            assert!(
+                llama.contains(field),
+                "capability '{field}' is not wired in the llama adapter \
+                 (crates/newton-backends/src/llama_cpp.rs): a capability no \
+                 adapter declares is a flag that ships inert"
+            );
+        }
+
+        // The deploy-gated DFlash2 pair exists as newtond flags, and the
+        // capability flag demands its attestation: the safe default, not
+        // the lenient one.
+        assert!(
+            include_str!("main.rs").contains("--llama-speculative-dflash2")
+                && include_str!("main.rs").contains("--llama-min-dflash2-build"),
+            "newtond must carry the DFlash2 capability and attestation flags"
+        );
     }
 }
