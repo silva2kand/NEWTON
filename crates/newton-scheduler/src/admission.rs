@@ -1232,7 +1232,7 @@ mod tests {
                 fallback_allowed: false,
                 spec_source: None,
                 lossless_claimed: false,
-                lossless_verified: false,
+                lossless_verified: None,
                 deterministic_at_temp_zero: false,
             },
             draft_artifact_sha256: Some("draft".into()),

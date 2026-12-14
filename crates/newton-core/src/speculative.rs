@@ -79,7 +79,7 @@ pub enum AcceptancePolicy {
     BackendManaged,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SpeculativePlan {
     /// What the requester wants. `DontCare` is the default: the backend's own
     /// behavior is fine and the row records what it chose. `Disabled` is an
@@ -118,13 +118,98 @@ pub struct SpeculativePlan {
     #[serde(default)]
     pub lossless_claimed: bool,
     /// True only when a baseline run and a spec-path run reproduced the same
-    /// output on this engine. A claim is not a measurement.
+    /// output, WITH the record of what the verification was: how many prompt
+    /// tokens it covered, when, and on which engine or backend build. A bare
+    /// bool is a claim without a record -- `None` is not verified.
     #[serde(default)]
-    pub lossless_verified: bool,
+    pub lossless_verified: Option<LosslessVerification>,
     /// True only when three identical greedy runs produced identical token
-    /// streams on this engine. Measured, per engine version.
+    /// streams on this engine. A SESSION-scoped claim, never persisted as
+    /// evidence: it describes the engine process that produced the run and
+    /// expires with it.
     #[serde(default)]
     pub deterministic_at_temp_zero: bool,
+}
+
+/// The record behind a `lossless_verified` claim: what was verified, when,
+/// and on what build. Without it, `true` is indistinguishable between a
+/// 10-token probe and a full suite, and between this engine and one that no
+/// longer exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LosslessVerification {
+    /// Total prompt tokens the verification covered.
+    pub verified_on_prompt_count: u32,
+    /// Epoch seconds of the verification run.
+    pub verified_at: i64,
+    /// The engine or backend build the verification ran on.
+    pub engine_or_backend_version: String,
+}
+
+impl<'de> Deserialize<'de> for SpeculativePlan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            intent: Option<SpeculativeIntent>,
+            /// The pre-intent field. `true` was unambiguous (Enabled); `false`
+            /// meant "I did not turn it on", which maps to DontCare -- NOT to
+            /// Disabled, or every pre-migration profile would refuse on an
+            /// engine that cannot honor no-draft the first time it loads.
+            enabled: Option<bool>,
+            #[serde(default)]
+            draft_artifact_id: Option<String>,
+            #[serde(default)]
+            draft_artifact_sha256: Option<String>,
+            #[serde(default)]
+            draft_variant_id: Option<String>,
+            #[serde(default)]
+            draft_tokenizer_identity: Option<TokenizerIdentity>,
+            #[serde(default)]
+            draft_ngl: u32,
+            #[serde(default)]
+            draft_ctx: u32,
+            #[serde(default)]
+            max_draft_tokens: u32,
+            #[serde(default)]
+            acceptance_policy: AcceptancePolicy,
+            #[serde(default)]
+            fallback_allowed: bool,
+            #[serde(default)]
+            spec_source: Option<SpecSource>,
+            #[serde(default)]
+            lossless_claimed: bool,
+            #[serde(default)]
+            lossless_verified: Option<LosslessVerification>,
+            #[serde(default)]
+            deterministic_at_temp_zero: bool,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let intent = raw
+            .intent
+            .or_else(|| {
+                raw.enabled
+                    .map(|enabled| if enabled { SpeculativeIntent::Enabled } else { SpeculativeIntent::DontCare })
+            })
+            .unwrap_or(SpeculativeIntent::DontCare);
+        Ok(Self {
+            intent,
+            draft_artifact_id: raw.draft_artifact_id,
+            draft_artifact_sha256: raw.draft_artifact_sha256,
+            draft_variant_id: raw.draft_variant_id,
+            draft_tokenizer_identity: raw.draft_tokenizer_identity,
+            draft_ngl: raw.draft_ngl,
+            draft_ctx: raw.draft_ctx,
+            max_draft_tokens: raw.max_draft_tokens,
+            acceptance_policy: raw.acceptance_policy,
+            fallback_allowed: raw.fallback_allowed,
+            spec_source: raw.spec_source,
+            lossless_claimed: raw.lossless_claimed,
+            lossless_verified: raw.lossless_verified,
+            deterministic_at_temp_zero: raw.deterministic_at_temp_zero,
+        })
+    }
 }
 
 impl SpeculativePlan {
@@ -144,7 +229,7 @@ impl SpeculativePlan {
             fallback_allowed: false,
             spec_source: None,
             lossless_claimed: false,
-            lossless_verified: false,
+            lossless_verified: None,
             deterministic_at_temp_zero: false,
         }
     }
@@ -174,7 +259,7 @@ impl SpeculativePlan {
             fallback_allowed: false,
             spec_source: Some(source),
             lossless_claimed: false,
-            lossless_verified: false,
+            lossless_verified: None,
             deterministic_at_temp_zero: false,
         }
     }
@@ -223,7 +308,7 @@ impl SpeculativePlan {
         capabilities: &BackendCapabilities,
     ) -> Option<Self> {
         let claimed = requested.as_ref().map(|plan| plan.lossless_claimed);
-        let verified = requested.as_ref().map(|plan| plan.lossless_verified);
+        let verified = requested.as_ref().map(|plan| plan.lossless_verified.clone());
         let deterministic = requested
             .as_ref()
             .map(|plan| plan.deterministic_at_temp_zero);
@@ -233,7 +318,7 @@ impl SpeculativePlan {
             // whoever runs the speculation, so the backend-managed plan keeps
             // the requested values instead of dropping them with the draft.
             plan.lossless_claimed = claimed.unwrap_or(false);
-            plan.lossless_verified = verified.unwrap_or(false);
+            plan.lossless_verified = verified.flatten();
             plan.deterministic_at_temp_zero = deterministic.unwrap_or(false);
             return Some(plan);
         }
@@ -298,7 +383,7 @@ mod tests {
             fallback_allowed: false,
             spec_source: None,
             lossless_claimed: true,
-            lossless_verified: false,
+            lossless_verified: None,
             deterministic_at_temp_zero: false,
         };
 
@@ -348,16 +433,66 @@ mod tests {
         .unwrap_err();
         assert_eq!(reject.kind, "spec_disabled_not_honored");
 
-        // An engine that can turn drafting off takes the request: no plan,
-        // no spec source, no draft artifact.
+        // An engine that CAN turn drafting off declares it and takes the
+        // request: no plan, no spec source, no draft artifact.
         let mut capabilities = BackendCapabilities::default();
         capabilities.spec_source = Some(SpecSource::BackendMtp);
+        capabilities.spec_disabled_honored = true;
         let resolved = SpeculativePlan::resolve(
             Some(SpeculativePlan::disabled()),
             &capabilities,
         )
         .unwrap();
         assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn migration_maps_old_spec_false_to_dontcare_not_disabled() {
+        // Pre-intent JSON: `enabled: false` meant "I did not turn it on". It
+        // maps to DontCare -- NOT Disabled -- so a pre-migration profile
+        // loads under an engine that cannot honor no-draft instead of
+        // refusing at first load like a regression.
+        let old_false: SpeculativePlan = serde_json::from_str(
+            r#"{"enabled": false, "draft_ngl": 0, "draft_ctx": 512,
+                "max_draft_tokens": 2, "acceptance_policy": "greedy"}"#,
+        )
+        .unwrap();
+        assert_eq!(old_false.intent, SpeculativeIntent::DontCare);
+
+        // `enabled: true` was unambiguous: it maps to Enabled.
+        let old_true: SpeculativePlan = serde_json::from_str(
+            r#"{"enabled": true, "draft_ctx": 512,
+                "max_draft_tokens": 2, "acceptance_policy": "greedy"}"#,
+        )
+        .unwrap();
+        assert_eq!(old_true.intent, SpeculativeIntent::Enabled);
+
+        // The new field wins when both are present.
+        let both: SpeculativePlan =
+            serde_json::from_str(r#"{"enabled": true, "intent": "dont_care"}"#).unwrap();
+        assert_eq!(both.intent, SpeculativeIntent::DontCare);
+
+        // A migrated `false` profile under strata-poly-shaped capabilities
+        // loads without refusal.
+        let mut capabilities = BackendCapabilities::default();
+        capabilities.spec_source = Some(SpecSource::BackendMtp);
+        capabilities.spec_disabled_honored = false;
+        let resolved = SpeculativePlan::resolve(Some(old_false), &capabilities).unwrap();
+        assert_eq!(resolved.unwrap().spec_source, Some(SpecSource::BackendMtp));
+    }
+
+    #[test]
+    fn undeclared_spec_disabled_honored_defaults_to_false() {
+        // Like every other capability: default false. An undeclared backend
+        // must not silently accept a no-draft demand it cannot honor.
+        let capabilities = BackendCapabilities::default();
+        assert!(!capabilities.spec_disabled_honored);
+        let reject = SpeculativePlan::resolve(
+            Some(SpeculativePlan::disabled()),
+            &capabilities,
+        )
+        .unwrap_err();
+        assert_eq!(reject.kind, "spec_disabled_not_honored");
     }
 
     #[test]
@@ -418,7 +553,7 @@ mod tests {
             fallback_allowed: false,
             spec_source: None,
             lossless_claimed: false,
-            lossless_verified: false,
+            lossless_verified: None,
             deterministic_at_temp_zero: false,
         };
         let json = serde_json::to_string(&plan).unwrap();

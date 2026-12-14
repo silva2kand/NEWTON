@@ -63,13 +63,14 @@ pub struct BackendCapabilities {
     #[serde(default)]
     pub speculative_decoding: bool,
     /// True when the backend can turn its own speculative decoding off (an
-    /// engine flag that actually disables drafting). Default true: a backend
-    /// with no speculation at all trivially honors a no-draft request. An
-    /// engine whose flag is inert -- strata-poly 0.1.66 accepts `--no-draft`
-    /// and drafts anyway -- must declare false, and an explicit
-    /// `SpeculativeIntent::Disabled` is then refused at admission, never
-    /// silently drafted.
-    #[serde(default = "default_true")]
+    /// engine flag that actually disables drafting). Default FALSE, like
+    /// every other capability: no component may claim a capability it has
+    /// not declared, and an undeclared adapter must not silently accept a
+    /// no-draft demand it cannot honor. An engine whose flag is inert --
+    /// strata-poly 0.1.66 accepts `--no-draft` and drafts anyway -- declares
+    /// false, and an explicit `SpeculativeIntent::Disabled` is then refused
+    /// at admission, never silently drafted.
+    #[serde(default)]
     pub spec_disabled_honored: bool,
     /// True when the backend's `Finished` events carry draft counters. Without
     /// the declaration, reported counters are not telemetry: the row stays
@@ -135,10 +136,6 @@ pub struct BackendCapabilities {
     pub kv_quant_q8_0: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl Default for BackendCapabilities {
     fn default() -> Self {
         Self {
@@ -153,7 +150,7 @@ impl Default for BackendCapabilities {
             moe_expert_cache_accounting: false,
             refusal_control: false,
             speculative_decoding: false,
-            spec_disabled_honored: true,
+            spec_disabled_honored: false,
             reports_draft_counters: false,
             draft_model_separate_process: false,
             vision: false,

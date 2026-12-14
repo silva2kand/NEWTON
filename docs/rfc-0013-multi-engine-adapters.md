@@ -1042,6 +1042,12 @@ measured, and what it refuses to claim:
 The probe's capability findings are declarations the adapter must make,
 because the engine's flags do not mean what they say:
 
+- **Capability-table limitation, stated where an operator reads:**
+  `spec_disabled_honored: false` on strata-poly 0.1.66 -- a `Disabled`
+  intent refuses at admission; a user requiring determinism must use
+  llama.cpp or a future engine build. (UI surface -- a profile-editor
+  warning and a model-table badge -- remains open work; the sentence is
+  the contract-level close.)
 - **`spec_disabled_honored: false` on 0.1.66.** The engine drafted in
   every run including the `--no-draft` ones; the flag is accepted and
   inert (`--mtp off` exits code 2). The adapter declares the capability
