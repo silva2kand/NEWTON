@@ -183,6 +183,8 @@ pub enum PeerError {
     ProcessNotFound,
     /// The port is owned by a different image than the one configured.
     IdentityMismatch,
+    /// Process stop is Windows-only in v1; other platforms decline it.
+    UnsupportedPlatform,
     Other { detail: String },
 }
 
@@ -194,6 +196,7 @@ impl PeerError {
             PeerError::CliError { .. } => "cli_error",
             PeerError::ProcessNotFound => "process_not_found",
             PeerError::IdentityMismatch => "identity_mismatch",
+            PeerError::UnsupportedPlatform => "unsupported_platform",
             PeerError::Other { .. } => "other",
         }
     }
@@ -207,6 +210,7 @@ impl std::fmt::Display for PeerError {
             PeerError::CliError { code } => write!(f, "CLI exit {code}"),
             PeerError::ProcessNotFound => write!(f, "no process on the configured port"),
             PeerError::IdentityMismatch => write!(f, "the port is owned by another image"),
+            PeerError::UnsupportedPlatform => write!(f, "process stop is not supported on this platform"),
             PeerError::Other { detail } => write!(f, "{detail}"),
         }
     }
@@ -290,13 +294,21 @@ impl PeerYieldEvent {
     pub fn refusal_hint(&self, resource: Resource) -> Option<String> {
         let what = resource.as_str();
         match self.outcome {
-            YieldOutcome::Declined => Some(format!(
-                "{} on port {} may be holding {}: add {} (or free it manually)",
-                self.peer.as_str(),
-                self.port,
-                what,
-                self.peer.allow_stop_flag()
-            )),
+            YieldOutcome::Declined => Some(match &self.failure {
+                Some(PeerError::UnsupportedPlatform) => format!(
+                    "{} on port {} may be holding {}: process stop is not supported on this platform, so it has to be freed manually",
+                    self.peer.as_str(),
+                    self.port,
+                    what
+                ),
+                _ => format!(
+                    "{} on port {} may be holding {}: add {} (or free it manually)",
+                    self.peer.as_str(),
+                    self.port,
+                    what,
+                    self.peer.allow_stop_flag()
+                ),
+            }),
             YieldOutcome::Failed => Some(format!(
                 "{} on port {} could not be released ({}) while holding {}",
                 self.peer.as_str(),
@@ -450,6 +462,10 @@ pub trait PeerTransport: Send + Sync {
     async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<String, PeerError>;
     async fn run_program(&self, program: &str, args: &[String]) -> Result<String, PeerError>;
     async fn stop_process(&self, image: &str, port: u16) -> Result<String, PeerError>;
+    /// Whether anything still listens on the port. `taskkill` returns when the
+    /// kill is sent, not when the process is gone, so this is what confirms a
+    /// stop before the memory reading is taken.
+    async fn port_listening(&self, port: u16) -> Result<bool, PeerError>;
 }
 
 /// The production transport: HTTP against the peer's endpoint, and process
@@ -542,30 +558,45 @@ impl PeerTransport for HttpTransport {
     }
 
     async fn stop_process(&self, image: &str, port: u16) -> Result<String, PeerError> {
-        // Both name and port are required: a `llama-server` that answers on a
-        // different port is somebody else's lane. The stop takes the tree, not
-        // just the parent: a `llama-server` that spawns children leaves them
-        // holding VRAM if only the direct process dies.
-        let script = format!(
-            "$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue; \
-             if (-not $c) {{ [Console]::Error.WriteLine('no listening process on port {port}'); exit 3 }} \
-             $killed = @(); \
-             foreach ($p in ($c.OwningProcess | Sort-Object -Unique)) {{ \
-               $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; \
-               if ($proc -and $proc.ProcessName -like '{image}') {{ \
-                 & taskkill.exe /PID $p /T /F | Out-Null; \
-                 if ($LASTEXITCODE -eq 0) {{ $killed += \"$($proc.ProcessName)/$p\" }} \
-               }} \
-               else {{ [Console]::Error.WriteLine(\"port {port} is owned by $($proc.ProcessName)/$p, not {image}\"); exit 4 }} }} \
-             if ($killed.Count -eq 0) {{ [Console]::Error.WriteLine('nothing was stopped'); exit 5 }} \
-             \"stopped the tree: $($killed -join ', ')\""
-        );
         self.run_program(
             "powershell",
-            &["-NoProfile".to_string(), "-Command".to_string(), script],
+            &[
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                stop_process_script(image, port),
+            ],
         )
         .await
     }
+
+    async fn port_listening(&self, port: u16) -> Result<bool, PeerError> {
+        let script = format!(
+            "$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue;              if ($c) {{ 'listening' }} else {{ 'free' }}"
+        );
+        let output = self
+            .run_program(
+                "powershell",
+                &["-NoProfile".to_string(), "-Command".to_string(), script],
+            )
+            .await?;
+        Ok(output.contains("listening"))
+    }
+}
+
+/// The stop script, named so the tree-kill test exercises exactly what
+/// production runs. It refuses unless the port is owned by the configured
+/// image, and it takes the whole tree: a `llama-server` that spawns children
+/// leaves them holding memory if only the parent dies.
+pub(crate) fn stop_process_script(image: &str, port: u16) -> String {
+    format!(
+        "$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue;          if (-not $c) {{ [Console]::Error.WriteLine('no listening process on port {port}'); exit 3 }}          $killed = @();          foreach ($p in ($c.OwningProcess | Sort-Object -Unique)) {{            $proc = Get-Process -Id $p -ErrorAction SilentlyContinue;            if ($proc -and $proc.ProcessName -like '{image}') {{              & taskkill.exe /PID $p /T /F | Out-Null;              if ($LASTEXITCODE -eq 0) {{ $killed += \"$($proc.ProcessName)/$p\" }}            }}            else {{ [Console]::Error.WriteLine(\"port {port} is owned by $($proc.ProcessName)/$p, not {image}\"); exit 4 }} }}          if ($killed.Count -eq 0) {{ [Console]::Error.WriteLine('nothing was stopped'); exit 5 }}          \"stopped the tree: $($killed -join ', ')\""
+    )
+}
+
+/// Process stop is Windows-only in v1: the identity check and the tree kill
+/// are `Get-NetTCPConnection` + `taskkill`.
+pub fn platform_supports_process_stop() -> bool {
+    cfg!(windows)
 }
 
 /// The yielder itself. Held by `AppState`; `None` means the feature is off,
@@ -574,6 +605,12 @@ pub struct PeerEngineYielder {
     peers: Vec<PeerSettings>,
     transport: Arc<dyn PeerTransport>,
     probe: HardwareProbe,
+    /// Windows-only in v1. Held as a field so the decline branch is testable
+    /// on any platform rather than only where it fires.
+    platform_supports_process_stop: bool,
+    /// How long a release and the poll after it may take. A field so tests do
+    /// not spend the production bound.
+    settle: Duration,
 }
 
 impl std::fmt::Debug for PeerEngineYielder {
@@ -590,11 +627,24 @@ impl PeerEngineYielder {
             peers,
             transport: Arc::new(HttpTransport::new()),
             probe,
+            platform_supports_process_stop: platform_supports_process_stop(),
+            settle: PEER_SETTLE,
         }
     }
 
     pub fn with_transport(mut self, transport: Arc<dyn PeerTransport>) -> Self {
         self.transport = transport;
+        self
+    }
+
+    pub fn with_settle(mut self, settle: Duration) -> Self {
+        self.settle = settle;
+        self
+    }
+
+    /// Test-only: pretend this platform cannot stop processes.
+    pub fn with_process_stop_support(mut self, supported: bool) -> Self {
+        self.platform_supports_process_stop = supported;
         self
     }
 
@@ -710,6 +760,14 @@ impl PeerEngineYielder {
                 self.lmstudio_unload(peer).await
             }
             PeerKind::LlamaServer | PeerKind::FreeToken => {
+                if !self.platform_supports_process_stop {
+                    return (
+                        YieldOutcome::Declined,
+                        Some(PeerError::UnsupportedPlatform),
+                        "process stop is Windows-only in v1; this peer has no unload API".into(),
+                        false,
+                    );
+                }
                 if !peer.allow_process_stop {
                     return (
                         YieldOutcome::Declined,
@@ -811,7 +869,7 @@ impl PeerEngineYielder {
     }
 
     async fn wait_until_ps_empty(&self, peer: &PeerSettings) -> bool {
-        let deadline = Instant::now() + PEER_SETTLE;
+        let deadline = Instant::now() + self.settle;
         while Instant::now() < deadline {
             if let Ok(models) = self.ollama_loaded(peer).await {
                 if models.is_empty() {
@@ -864,7 +922,20 @@ impl PeerEngineYielder {
             );
         };
         match self.transport.stop_process(image, peer.port).await {
-            Ok(detail) => (YieldOutcome::Unloaded, None, detail, false),
+            Ok(detail) => {
+                // The port closing is the evidence that the tree is gone; the
+                // memory reading must not be taken before it.
+                if self.wait_until_port_free(peer.port).await {
+                    (YieldOutcome::Unloaded, None, detail, false)
+                } else {
+                    (
+                        YieldOutcome::Failed,
+                        Some(PeerError::Timeout),
+                        format!("{detail}; the port stayed open after the stop"),
+                        true,
+                    )
+                }
+            }
             Err(error) => (
                 YieldOutcome::Failed,
                 Some(error.clone()),
@@ -872,6 +943,20 @@ impl PeerEngineYielder {
                 false,
             ),
         }
+    }
+
+    /// Bounded confirmation that a stop actually freed the port.
+    async fn wait_until_port_free(&self, port: u16) -> bool {
+        let deadline = Instant::now() + self.settle;
+        while Instant::now() < deadline {
+            match self.transport.port_listening(port).await {
+                Ok(false) => return true,
+                Ok(true) => {}
+                Err(_) => {}
+            }
+            tokio::time::sleep(PROBE_SETTLE_INTERVAL).await;
+        }
+        false
     }
 }
 
@@ -891,6 +976,10 @@ mod tests {
         unreachable: bool,
         post_failure: Option<PeerError>,
         stop_failure: Option<PeerError>,
+        /// How many liveness checks still see the port open; the poll must
+        /// outlast them.
+        port_open_looks: usize,
+        port_looks: Mutex<usize>,
         after_unload: Mutex<Option<(Arc<AtomicU64>, u64, Arc<AtomicU64>, u64)>>,
     }
 
@@ -996,6 +1085,28 @@ mod tests {
                 return Err(error.clone());
             }
             Ok("stopped the tree".into())
+        }
+
+        async fn port_listening(&self, port: u16) -> Result<bool, PeerError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("LISTEN? {port}"));
+            // The first look still sees the port: a stop that takes effect is
+            // not instant, which is exactly why the poll exists.
+            let mut looks = self.port_looks.lock().unwrap();
+            *looks += 1;
+            let still_open = *looks <= self.port_open_looks;
+            drop(looks);
+            if !still_open {
+                if let Some((vram, vram_mib, ram, ram_mib)) =
+                    self.after_unload.lock().unwrap().as_ref()
+                {
+                    vram.store(*vram_mib, Ordering::SeqCst);
+                    ram.store(*ram_mib, Ordering::SeqCst);
+                }
+            }
+            Ok(still_open)
         }
     }
 
@@ -1267,6 +1378,203 @@ mod tests {
         assert!(report.events.is_empty());
         assert!(transport.calls().is_empty());
         assert!(report.row_warnings().is_empty());
+    }
+
+
+    #[tokio::test]
+    async fn a_process_peer_on_a_platform_without_stop_declines_with_the_reason() {
+        // Windows-only in v1: on any other platform a process peer is declined
+        // with a reason, not silently ignored and not attempted.
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::free();
+        let yielder = PeerEngineYielder::new(vec![llama_server(true)], probe(vram, ram))
+            .with_transport(transport.clone())
+            .with_process_stop_support(false);
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+        assert_eq!(report.events[0].outcome, YieldOutcome::Declined);
+        assert_eq!(
+            report.events[0].failure,
+            Some(PeerError::UnsupportedPlatform)
+        );
+        assert!(transport.calls().is_empty(), "nothing may be attempted");
+        let hints = report.refusal_hints();
+        assert!(hints[0].contains("not supported on this platform"), "{hints:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_whose_port_never_closes_is_a_timeout_not_a_release() {
+        // `taskkill` returns when the kill is sent, not when the process is
+        // gone. A port that stays open is the evidence the tree is still there.
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = Arc::new(FakeTransport {
+            port_open_looks: usize::MAX,
+            ..Default::default()
+        });
+        let yielder = PeerEngineYielder::new(vec![llama_server(true)], probe(vram.clone(), ram.clone()))
+            .with_transport(transport.clone())
+            .with_settle(Duration::from_millis(400));
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+        assert_eq!(report.events[0].outcome, YieldOutcome::Failed);
+        assert_eq!(report.events[0].failure, Some(PeerError::Timeout));
+        assert!(report.events[0].timed_out);
+        assert!(report.released().is_empty());
+        assert!(transport.calls().iter().any(|call| call.starts_with("LISTEN?")),
+            "the stop must be confirmed, not assumed: {:?}", transport.calls());
+    }
+
+    #[tokio::test]
+    async fn a_stop_is_confirmed_before_the_memory_reading_is_taken() {
+        // The port closes on the second look, and the memory only moves after
+        // that: the poll has to happen before the reading or the release looks
+        // like it did nothing.
+        let vram = Arc::new(AtomicU64::new(1024));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = Arc::new(FakeTransport {
+            port_open_looks: 1,
+            ..Default::default()
+        });
+        transport.set_after_unload(vram.clone(), 8192, ram.clone(), 4096);
+        let yielder = PeerEngineYielder::new(vec![llama_server(true)], probe(vram, ram))
+            .with_transport(transport.clone())
+            .with_settle(Duration::from_secs(5));
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+        assert_eq!(report.events[0].outcome, YieldOutcome::Unloaded);
+        assert_eq!(report.events[0].failure, None);
+        assert!(report.events[0].vram_moved);
+        assert_eq!(report.released(), vec!["llama_server"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stop_script_kills_the_tree_not_only_the_parent() {
+        use std::net::TcpListener;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        fn free_port() -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        }
+
+        fn open(port: u16) -> bool {
+            std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_millis(200),
+            )
+            .is_ok()
+        }
+
+        fn wait_for(predicate: impl Fn() -> bool, bound: Duration) -> bool {
+            let deadline = Instant::now() + bound;
+            while Instant::now() < deadline {
+                if predicate() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+
+        let parent_port = free_port();
+        let child_port = free_port();
+        let child = format!(
+            "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,{child_port}); \
+             $l.Start(); Start-Sleep -Seconds 120"
+        );
+        let parent = format!(
+            "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,{parent_port}); \
+             $l.Start(); Start-Process powershell -WindowStyle Hidden \
+             -ArgumentList '-NoProfile','-Command','{child}'; Start-Sleep -Seconds 120"
+        );
+        let mut parent_process = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &parent])
+            .spawn()
+            .expect("the parent starts");
+        let parent_pid = parent_process.id();
+
+        let both_listening = wait_for(
+            || open(parent_port) && open(child_port),
+            Duration::from_secs(30),
+        );
+        assert!(both_listening, "the parent and child listeners must come up");
+
+        // The production script, with the image the processes actually carry.
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &stop_process_script("powershell", parent_port),
+            ])
+            .output()
+            .expect("the stop script runs");
+
+        let ports_free = wait_for(
+            || !open(parent_port) && !open(child_port),
+            Duration::from_secs(15),
+        );
+        if !ports_free {
+            // Leave nothing behind on failure.
+            let _ = Command::new("taskkill")
+                .args(["/PID", &parent_pid.to_string(), "/T", "/F"])
+                .status();
+        }
+        parent_process.kill().ok();
+        assert!(
+            output.status.success(),
+            "the stop must succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            ports_free,
+            "taskkill /T must take the child too: parent {} still {}, child port {} open",
+            parent_pid,
+            open(parent_port),
+            open(child_port)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stop_script_refuses_a_port_owned_by_another_image() {
+        use std::net::TcpListener;
+        use std::process::Command;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // This listener owns the port, but its image is not "llama-server".
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &stop_process_script("llama-server", port),
+            ])
+            .output()
+            .expect("the stop script runs");
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "a foreign image must be refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("is owned by"));
+        drop(listener);
     }
 
     #[test]

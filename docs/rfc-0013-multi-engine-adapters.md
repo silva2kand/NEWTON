@@ -1754,11 +1754,32 @@ migration and a new writer on the load path, so the value lives in
 `warnings_json` under that prefix. Deliberate deferral, recorded so it is not
 mistaken for done.
 
-**Process stop takes the tree, not the child.** `llama-server` and FreeToken can
-spawn children that keep holding memory after the parent dies, so the stop runs
-`taskkill /T /F` on the PID that owns the configured port, after checking the
-image name -- and returns typed `process_not_found` or `identity_mismatch`
-rather than silently stopping somebody else's lane.
+**Process stop takes the tree, not the child -- and that is now tested
+against real processes.** `llama-server` and FreeToken can spawn children that
+keep holding memory after the parent dies, so the stop runs `taskkill /T /F` on
+the PID that owns the configured port, after checking the image name, and
+returns typed `process_not_found` or `identity_mismatch` rather than silently
+stopping somebody else's lane. `the_stop_script_kills_the_tree_not_only_the_parent`
+spawns a real stubborn parent that itself spawns a child, each listening on its
+own port, runs the production script, and asserts both ports close; the
+negative `the_stop_script_refuses_a_port_owned_by_another_image` asserts a
+foreign image exits 4 with nothing stopped. The script is a named function, so
+the test executes exactly what production runs rather than a paraphrase of it.
+
+**A stop is confirmed before memory is read.** `taskkill` returns when the kill
+is sent, not when the PIDs are gone; taking the free-memory reading at that
+moment would record a successful stop as a release that moved nothing and
+refuse the load anyway. The process path polls the port (bounded by the settle
+bound) until it is closed, and only then re-probes; a port that never closes is
+`Failed` with `PeerError::Timeout` and `timed_out`, never a release
+(`a_stop_whose_port_never_closes_is_a_timeout_not_a_release`,
+`a_stop_is_confirmed_before_the_memory_reading_is_taken`).
+
+**Process stop is Windows-only in v1.** The identity check and the tree kill
+are `Get-NetTCPConnection` and `taskkill`. On any other platform a process peer
+is `Declined` with `PeerError::UnsupportedPlatform` and a refusal saying it has
+to be freed manually -- not a silent no-op, and not a flag hint that cannot
+help there (`a_process_peer_on_a_platform_without_stop_declines_with_the_reason`).
 
 **Configuration is per peer, validated, and persisted -- permissions
 included.** newtond takes `--yield-ollama <url>`, `--yield-lmstudio <url>`,
@@ -1788,15 +1809,17 @@ the memory. Under WDDM those readings return N/A or zero for processes that
 genuinely hold it, which is the blind spot section 16 documents for
 `wddm_spill_detected`. A peer is whatever answers on its configured endpoint.
 
-**Tests.** Fourteen in `peer_yield` and six in newtond: the replacement
+**Tests.** Nineteen in `peer_yield` and six in newtond: the replacement
 over-ask, the RAM shortfall and its release-without-vram-movement, the Ollama
 unload sequence with both readings, an idle peer as `NothingToUnload`, a
 release that moves nothing, a failed unload kept out of `released` and
 `declined`, a declined peer never asked with its flag named, a RAM refusal
 saying RAM, an enabled stop carrying name and port, a failed stop keeping its
 typed reason, an unreachable peer recorded not fatal, a sufficient reading
-asking nobody, the versioned row parsing back, both startup refusals, and both
-restart persistences.
+asking nobody, the versioned row parsing back, the platform decline, the
+stop-confirmation poll (both the timeout and the success), the real tree kill,
+the foreign-image refusal, both startup refusals, and both restart
+persistences.
 
 **Still open.** The per-peer settings panel is not built -- today the daemon
 flags and the settings row are the interface. Nothing observes a peer
