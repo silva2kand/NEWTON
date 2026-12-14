@@ -1,0 +1,55 @@
+{
+  "date": "2026-12-14T21:40Z",
+  "question": "which processes hold the 16 GiB card, serving which models, and why a second Newton model is refused",
+  "gpu": {
+    "name": "NVIDIA RTX A5000 Laptop GPU",
+    "total_mib": 16384,
+    "used_mib": 14931,
+    "free_mib": 1245
+  },
+  "method": "nvidia-smi totals; per-process dedicated VRAM from the Windows 'GPU Process Memory(*)\\Dedicated Usage' counters. `nvidia-smi --query-compute-apps=...used_memory` reports [N/A] for every process on this WDDM machine, so it cannot answer 'who holds the card'.",
+  "holders": [
+    {
+      "mib": 7073,
+      "pid": 51340,
+      "engine": "hermes-engine vendor prism-b12128-cuda llama-server.exe",
+      "model": "Ternary-Bonsai-2.5-27B-Uncensored",
+      "port": 8620,
+      "note": "a separate engine process from the Hermes desktop app; quitting the app frees nothing"
+    },
+    {
+      "mib": 5827,
+      "pid": 57048,
+      "engine": "strata-q4-lite.exe behind serve.server",
+      "model": "qwen4-35b-a3b-compact",
+      "port": 18080,
+      "note": "DSH's Qwen4 lane, loaded: true; restarts on demand"
+    },
+    {
+      "mib": 2031,
+      "pid": 53168,
+      "engine": "newton tools/llama.cpp/b12977-cuda-12.4 llama-server.exe",
+      "model": "Nanbeige4.3-3B-Uncensored-Q4_K_M",
+      "port": 8423,
+      "note": "Newton's own loaded model, served through newtond on 8422"
+    },
+    {
+      "mib": 0,
+      "pid": 18228,
+      "engine": "hermes-app tools/llamacpp-cuda-b12977 llama-server.exe",
+      "model": "SmolVLM2-2.2B-Instruct",
+      "port": null,
+      "note": "no dedicated VRAM at this reading"
+    }
+  ],
+  "reconciliation": "7073 + 5827 + 2031 = 14931 MiB used, 1245 free of 16384",
+  "my_own_leftovers_removed": "three bin-b10872 llama-server processes (241 MiB each, ports 8791/39371/39372, qwen3.5-4b) left by the DFlash2 probing were killed during this check: free went 522 -> 1245 MiB",
+  "why_the_second_model_is_refused": "the requested model needs ~3927 MiB weights + 1207 MiB KV at 32768 ctx; free is 1245 MiB and the scheduler headroom is max(card/10, 1 GiB) = 1638 MiB, so free - headroom is negative. The refusal is correct arithmetic, not a bug.",
+  "what_frees_enough": [
+    "stop PID 51340 (hermes engine, port 8620): +7073 MiB, enough for the ~5.1 GiB a second Newton model needs",
+    "stop PID 57048 (strata, 18080): +5827 MiB, but DSH loses its lane mid-run",
+    "or let the peer yielder do it: --yield-llama-server http://127.0.0.1:8620 --yield-allow-process-stop (opt-in, not configured on the live daemon)"
+  ],
+  "topology_correction": "the Hermes desktop app is a client; the card is held by the Hermes ENGINE process. Quitting the app frees nothing, and reopening the app may restart the engine and retake the card.",
+  "routing_note": "connectivity is not the limit: any client can point at 8422 (Newton), 18080 (strata), 8620 (hermes engine) or 11434 (ollama). The limit is that 16 GiB holds about two of these resident models, not three."
+}
