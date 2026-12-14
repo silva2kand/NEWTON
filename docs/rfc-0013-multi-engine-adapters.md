@@ -413,7 +413,12 @@ finding): **the explicit expert tier and the OS page cache compete for
 the same job, and the explicit tier wins only under memory pressure.**
 On this 127 GiB machine the OS cache is the cache -- the cold-TTFT
 claim is not failed here, it is ill-posed: no measurement can establish
-the cold condition. Phase 1's exit closes on the lower-bound claim,
+the cold condition. The class rule this closes, five instances deep
+(`--mock`, `-ngl 0`, `spec_disabled_honored`, `lossless_claimed` vs
+verified, the cold-cache assumption): **any performance criterion that
+assumes an unfilled OS cache is invalid on a machine where the working
+set fits in RAM; the measurement environment is stated before the number
+counts.** Phase 1's exit closes on the lower-bound claim,
 measured (record: `docs/ops/exit-probe-2026-12-13.json`): a resident
 tier of 4.6 percent of routed experts served 47-69 percent of first-`T`
 lookups; prefill ran 425-510 tok/s at the profile's fit with
@@ -1040,11 +1045,19 @@ because the engine's flags do not mean what they say:
 - **`spec_disabled_honored: false` on 0.1.66.** The engine drafted in
   every run including the `--no-draft` ones; the flag is accepted and
   inert (`--mtp off` exits code 2). The adapter declares the capability
-  honestly, records `spec_source_observed` from `DONE`'s draft counters
-  (what the engine chose, never the flag), and a request for
-  `SpeculativePlan.enabled = false` against this engine is refused at
-  admission with typed `spec_disabled_not_honored` -- Newton never turns
-  speculation off silently, and here it cannot turn it off at all.
+  honestly and records `spec_source_observed` from `DONE`'s draft
+  counters (what the engine chose, never the flag). The refusal belongs
+  on the explicit intent, not on the default: `SpeculativeIntent` is
+  three states -- `Disabled` (the user requires no drafting),
+  `DontCare` (the default; whatever the engine does is recorded),
+  `Enabled`. A `Disabled` demand against an engine that cannot honor it
+  is refused at admission with typed `spec_disabled_not_honored`, the
+  engine named; the default load proceeds, because otherwise strata-poly
+  0.1.66 would be unusable by default. The row fields are the counters
+  (`draft_tokens`, `draft_accepted`, `draft_acceptance_rate`), None when
+  unreported, never zero -- and a backend that does not draft must not
+  look like one that drafted with zero, which is why
+  `reports_draft_counters` is a declared capability.
 - **The lossless claim becomes three fields, not one:**
   `lossless_claimed` (from the drafter's docs), `lossless_verified`
   (true only when a baseline run and a spec-path run reproduce the same

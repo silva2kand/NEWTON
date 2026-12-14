@@ -17,8 +17,8 @@ pub mod speculative;
 pub mod tokenizer;
 
 pub use backend::{
-    BackendMetrics, ChatMessage, FinishReason, GenerationEvent, GenerationRequest, GenerationStream,
-    InferenceBackend, KvCacheType, ModelHandle, ModelLoadConfig, Role,
+    BackendMetrics, ChatMessage, DraftCounters, FinishReason, GenerationEvent, GenerationRequest,
+    GenerationStream, InferenceBackend, KvCacheType, ModelHandle, ModelLoadConfig, Role,
 };
 pub use capabilities::{
     Accelerator, BackendCapabilities, MemoryPlacement, ModelFormat,
@@ -49,7 +49,10 @@ pub use scheduler::{
     ModelRequirements, PlacementPlan, PlacementRequest, Reservation, ReservationSummary,
     ResourceClaim, ResourceScheduler, ScheduleError, ScheduleRequest, VramFit,
 };
-pub use speculative::{AcceptancePolicy, SpeculativePlan, SpecSource, SpeculativeTelemetry};
+pub use speculative::{
+    AcceptancePolicy, SpeculativeIntent, SpeculativePlan, SpeculativeReject, SpecSource,
+    SpeculativeTelemetry,
+};
 pub use tokenizer::{
     draft_compatible, hash_version, tokenizer_identity_drift, DraftIncompatibilityReason,
     TokenizerHashVersion, TokenizerIdentity, TokenizerWarning,

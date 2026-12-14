@@ -10,7 +10,8 @@ use newton_core::{
     DraftIncompatibilityReason, HardwareInfo, HardwareSnapshot, InferenceBackend, KvCacheType,
     ModelArtifact, ModelHandle, ModelId, ModelLoadConfig, ModelProvenance,
     PlacementPlan, PlacementRequest, RegisteredModel, ResourceScheduler, RuntimeResourceDelta,
-    ScheduleRequest, SpeculativeClaimInput, SpeculativePlan, TargetClaimInput, TokenizerWarning,
+    ScheduleRequest, SpeculativeClaimInput, SpeculativeIntent, SpeculativePlan, TargetClaimInput,
+    TokenizerWarning,
 };
 use newton_models::{
     draft_kv_per_token_bytes_from_info, read_gguf_info, requirements, ArchiveReason, ArtifactRecord,
@@ -2877,14 +2878,34 @@ impl AppState {
         let requirements = requirements(&record, profile);
         attempt.set_stage(OutcomeStage::Admission);
 
-        // A backend that speculates inside the target (MTP) never gets a
-        // draft artifact: the effective plan is disabled with the source
-        // recorded, and the outcome row stays auditable.
+        // The speculative plan resolves against the backend's declared
+        // capabilities: an in-target source replaces any draft artifact, an
+        // explicit no-draft demand is refused against a backend that cannot
+        // honor it, and the default (dont-care) records what the engine chose.
         let effective_speculative =
-            SpeculativePlan::effective(speculative.clone(), &backend.capabilities());
+            match SpeculativePlan::resolve(speculative.clone(), &backend.capabilities()) {
+                Ok(plan) => plan,
+                Err(reject) => {
+                    let kind = match reject.kind {
+                        "spec_disabled_not_honored" => PlanErrorKind::SpecDisabledNotHonored,
+                        _ => PlanErrorKind::SpeculativeUnsupported,
+                    };
+                    attempt.fail(kind, OutcomeStage::Admission, None);
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        reject.kind,
+                        format!("{}: {}", backend.name(), reject.message),
+                    ));
+                }
+            };
         let mtp_replaced_request =
             effective_speculative.is_some() && effective_speculative != speculative;
-        let requested_speculative = effective_speculative.clone().filter(|plan| plan.enabled);
+        // The draft path runs only for a plan that actually requests a draft:
+        // a backend-managed plan (the source recorded, no artifact) and an
+        // honored disabled plan never reach resolve_draft.
+        let requested_speculative = effective_speculative.clone().filter(|plan| {
+            plan.spec_source.is_none() && plan.intent != SpeculativeIntent::Disabled
+        });
         if requested_speculative
             .as_ref()
             .is_some_and(|plan| plan.draft_ctx == 0)
@@ -3983,6 +4004,7 @@ mod tests {
                                     prompt_tokens: None,
                                     completion_tokens: 1,
                                     prompt_tokens_cached: None,
+                            draft_counters: None
                                 })
                                 .await;
                         }
@@ -3994,6 +4016,7 @@ mod tests {
                                     prompt_tokens: None,
                                     completion_tokens: 1,
                                     prompt_tokens_cached: None,
+                            draft_counters: None
                                 })
                                 .await;
                         }
@@ -4006,6 +4029,7 @@ mod tests {
                             prompt_tokens: None,
                             completion_tokens: 1,
                             prompt_tokens_cached: None,
+                            draft_counters: None
                         })
                         .await;
                 }
@@ -4535,7 +4559,7 @@ mod tests {
         json!({
             "model_id": record.id,
             "speculative": {
-                "enabled": true,
+                "intent": "enabled",
                 "draft_artifact_sha256": draft.sha256,
                 "draft_ngl": 0,
                 "draft_ctx": 512,
@@ -4548,7 +4572,7 @@ mod tests {
 
     fn draft_plan(draft: &ModelRecord) -> SpeculativePlan {
         SpeculativePlan {
-            enabled: true,
+            intent: SpeculativeIntent::Enabled,
             draft_artifact_id: Some(format!("sha256:{}", draft.sha256)),
             draft_artifact_sha256: Some(draft.sha256.clone()),
             draft_variant_id: None,
@@ -4559,7 +4583,9 @@ mod tests {
             acceptance_policy: AcceptancePolicy::Greedy,
             fallback_allowed: false,
             spec_source: None,
-            lossless: false,
+            lossless_claimed: false,
+            lossless_verified: false,
+            deterministic_at_temp_zero: false,
         }
     }
 
@@ -5778,6 +5804,7 @@ mod tests {
                         prompt_tokens: None,
                         completion_tokens: 0,
                         prompt_tokens_cached: None,
+                            draft_counters: None
                     })
                     .await;
             });
@@ -7096,7 +7123,7 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert!(body["draft_artifact_id"].as_str().is_some());
-        assert_eq!(body["draft_plan"]["enabled"], true);
+        assert_eq!(body["draft_plan"]["intent"], "enabled");
 
         let loaded = env.state.loaded.read().await.clone().unwrap();
         assert!(loaded.draft_handle.is_some());

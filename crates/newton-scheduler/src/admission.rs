@@ -6,7 +6,7 @@ use newton_core::{
     draft_compatible, tokenizer_identity_drift, ClaimInput, CombinedClaim, DraftClaim,
     DraftIncompatibilityReason, ExpertRoutingPolicy, HardwareSnapshot, KvCacheType, PlacementPlan,
     Reservation, ReservationSummary, ResourceClaim, ResourceScheduler, ScheduleError,
-    ScheduleRequest, TokenizerWarning, VramFit,
+    ScheduleRequest, SpeculativeIntent, TokenizerWarning, VramFit,
 };
 
 use crate::memory::{vram_headroom, MemoryLedger};
@@ -100,7 +100,7 @@ pub fn claim_for(
         warnings.push(TokenizerWarning::IdentityDrift);
     }
     let draft = match &input.speculative {
-        Some(speculative) if speculative.plan.enabled => {
+        Some(speculative) if speculative.plan.intent == SpeculativeIntent::Enabled => {
             if !speculative.backend_supports_speculative {
                 return Err(ClaimRejection::SpeculativeUnsupported);
             }
@@ -1220,7 +1220,7 @@ mod tests {
     ) -> SpeculativeClaimInput {
         SpeculativeClaimInput {
             plan: SpeculativePlan {
-                enabled: true,
+                intent: SpeculativeIntent::Enabled,
                 draft_artifact_id: Some("sha256:draft".into()),
                 draft_artifact_sha256: Some("draft".into()),
                 draft_variant_id: None,
@@ -1231,7 +1231,9 @@ mod tests {
                 acceptance_policy: AcceptancePolicy::Greedy,
                 fallback_allowed: false,
                 spec_source: None,
-                lossless: false,
+                lossless_claimed: false,
+                lossless_verified: false,
+                deterministic_at_temp_zero: false,
             },
             draft_artifact_sha256: Some("draft".into()),
             draft_artifact_tokenizer: Some(draft.clone()),

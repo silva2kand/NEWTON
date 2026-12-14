@@ -134,6 +134,17 @@ pub enum FinishReason {
     Cancelled,
 }
 
+/// A backend's own draft counters, straight from the engine. The acceptance
+/// rate is derived at the row, never trusted from the backend, and a missing
+/// counter is `None`, never zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftCounters {
+    /// Draft tokens the mechanism offered (the engine's `drafts` count).
+    pub offered: u64,
+    /// Draft tokens the target accepted (the engine's `drafts right` count).
+    pub accepted: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GenerationEvent {
@@ -157,6 +168,10 @@ pub enum GenerationEvent {
         /// prompt means every token was prefilled fresh, which is where a
         /// slow first token comes from.
         prompt_tokens_cached: Option<u32>,
+        /// The backend's own draft counters, when it drafted. `None` means the
+        /// backend did not report them; the row stays null, never zero. Only
+        /// counted when the backend declares `reports_draft_counters`.
+        draft_counters: Option<DraftCounters>,
     },
     Error {
         request_id: String,

@@ -9,8 +9,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use newton_core::{
-    resolve_binding, BackendError, BackendFailure, Capability, ChatMessage, FinishReason,
-    GenerationEvent, GenerationRequest, MetricSource, ModelProfile, Role, RuntimeResourceDelta,
+    resolve_binding, BackendError, BackendFailure, Capability, ChatMessage, DraftCounters,
+    FinishReason, GenerationEvent, GenerationRequest, MetricSource, ModelProfile, Role,
+    RuntimeResourceDelta,
 };
 use newton_models::{
     ModelRecord, OutcomeStage, OutcomeStatus, PeakMeasurementSource, PlanErrorKind,
@@ -529,6 +530,10 @@ struct RunGuard {
     /// Whether the loaded backend declared the prompt-cache capability. A
     /// count from a backend that did not declare it is not telemetry.
     prompt_cache_declared: bool,
+    /// The backend's draft counters, when it reported them. `None` unless the
+    /// backend declared `reports_draft_counters` AND sent counters; the row
+    /// stays null, never zero.
+    draft_counters: std::sync::Mutex<Option<DraftCounters>>,
     started: Instant,
 }
 
@@ -568,6 +573,7 @@ impl RunGuard {
             count_method: std::sync::atomic::AtomicU8::new(0),
             prompt_count: std::sync::atomic::AtomicU32::new(0),
             prompt_cache_declared: loaded.backend.capabilities().reports_prompt_cache,
+            draft_counters: std::sync::Mutex::new(None),
             started,
         };
         state.register_generation(
@@ -619,6 +625,13 @@ impl RunGuard {
         }
         let value = cached.map_or(-1, |cached| i32::try_from(cached).unwrap_or(-1));
         self.prompt_tokens_cached.store(value, Ordering::SeqCst);
+    }
+
+    fn note_draft_counters(&self, counters: Option<DraftCounters>) {
+        if !self.loaded.backend.capabilities().reports_draft_counters {
+            return;
+        }
+        *self.draft_counters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = counters;
     }
 
     fn finish(
@@ -734,9 +747,30 @@ impl RunGuard {
                 if let Err(error) = self
                     .state
                     .models
-                    .set_plan_outcome_spec_lossless(self.outcome_id, plan.lossless)
+                    .set_plan_outcome_spec_lossless(self.outcome_id, plan.lossless_claimed)
                 {
-                    tracing::warn!(error = %error, "could not record the lossless flag");
+                    tracing::warn!(error = %error, "could not record the lossless claim");
+                }
+            }
+            // The backend's own draft counters, only when it declared the
+            // capability: a backend that did not draft must not look like one
+            // that drafted with zero counters. The rate is derived here and
+            // stays None when the offered count is zero.
+            let counters = self
+                .draft_counters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(counters) = counters {
+                let rate = (counters.offered > 0)
+                    .then(|| counters.accepted as f32 / counters.offered as f32);
+                if let Err(error) = self.state.models.set_plan_outcome_draft_counters(
+                    self.outcome_id,
+                    Some(counters.offered),
+                    Some(counters.accepted),
+                    rate,
+                ) {
+                    tracing::warn!(error = %error, "could not record the draft counters");
                 }
             }
         }
@@ -1096,9 +1130,11 @@ pub async fn chat_completions(
                         prompt_tokens,
                         prompt_tokens_cached,
                         completion_tokens,
+                        draft_counters,
                         ..
                     }) => {
                         run.note_prompt_cache(prompt_tokens_cached);
+                        run.note_draft_counters(draft_counters);
                         let signal = if finish_reason == FinishReason::Cancelled {
                             TerminalSignal::Ended
                         } else {
@@ -1215,6 +1251,7 @@ pub async fn chat_completions(
                 prompt_tokens: prompt,
                 prompt_tokens_cached: cached,
                 completion_tokens: completion,
+                draft_counters: counters,
                 ..
             } => {
                 saw_finished = reason != FinishReason::Cancelled;
@@ -1222,6 +1259,7 @@ pub async fn chat_completions(
                 prompt_tokens = prompt;
                 prompt_tokens_cached = cached;
                 completion_tokens = completion;
+                run.note_draft_counters(counters);
             }
             GenerationEvent::Error { error, .. } => {
                 backend_error = Some(error);
@@ -1394,7 +1432,9 @@ mod tests {
         Accelerator, BackendCapabilities, BackendMetrics, CpuInfo, GenerationRequest,
         GenerationStream, GpuInfo, GpuVendor, KvCacheType, MemoryInfo,
         HardwareInfo, InferenceBackend, Metric, ModelFormat, ModelHandle, ModelLoadConfig,
-        PlacementPlan, PlacementRequest, ResourceClaim, Result, SpecSource,
+        PlacementPlan, PlacementRequest, ResourceClaim, Result, DraftCounters, SpecSource,
+        SpeculativePlan,
+        SpeculativeIntent,
     };
     use newton_moe::disabled_plan;
     use newton_models::{ArchiveReason, ModelRecord, ModelStore, PlanOutcomeRecord};
@@ -1460,6 +1500,13 @@ mod tests {
         /// When set, the backend declares MTP speculation in its
         /// capabilities: Newton must load no draft and record the source.
         spec_source_mtp: bool,
+        /// When set to false while `spec_source_mtp` is set, the backend
+        /// cannot turn its own drafting off -- the strata-poly 0.1.66 shape.
+        spec_disabled_honored: bool,
+        /// When set, the backend declares `reports_draft_counters`.
+        reports_draft_counters: bool,
+        /// When set, every Finished event carries these counters.
+        reported_draft_counters: Option<DraftCounters>,
         /// When set, the backend declares the prompt-slot-cache capability.
         reports_prompt_cache: bool,
         /// When set, the backend declares `counts_locally`: the estimate
@@ -1488,6 +1535,9 @@ mod tests {
                 token_calls: Arc::new(AtomicU32::new(0)),
                 max_prompt_tokens: None,
                 spec_source_mtp: false,
+                spec_disabled_honored: true,
+                reports_draft_counters: false,
+                reported_draft_counters: None,
                 reports_prompt_cache: false,
                 counts_locally: false,
                 count_from_content: None,
@@ -1517,8 +1567,10 @@ mod tests {
                 || self.count_from_content.is_some();
             if self.spec_source_mtp {
                 capabilities.spec_source = Some(SpecSource::BackendMtp);
+                capabilities.spec_disabled_honored = self.spec_disabled_honored;
             }
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
+            capabilities.reports_draft_counters = self.reports_draft_counters;
             capabilities.counts_locally = self.counts_locally;
             capabilities
         }
@@ -1593,6 +1645,7 @@ mod tests {
             let mode = self.mode;
             let finished = self.finished.clone();
             let reported_prompt_cache = self.reported_prompt_cache;
+            let reported_draft_counters = self.reported_draft_counters;
             tokio::spawn(async move {
                 let _ = sender
                     .send(GenerationEvent::Started {
@@ -1630,6 +1683,7 @@ mod tests {
                                 prompt_tokens: Some(1),
                                 completion_tokens: 2,
                                 prompt_tokens_cached: reported_prompt_cache,
+                                draft_counters: reported_draft_counters,
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1652,6 +1706,7 @@ mod tests {
                                 prompt_tokens: Some(1),
                                 completion_tokens: 2,
                                 prompt_tokens_cached: None,
+                            draft_counters: None
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1677,6 +1732,7 @@ mod tests {
                                 prompt_tokens: Some(1),
                                 completion_tokens: 1,
                                 prompt_tokens_cached: None,
+                            draft_counters: None
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -1689,6 +1745,7 @@ mod tests {
                                 prompt_tokens: Some(1),
                                 completion_tokens: 1,
                                 prompt_tokens_cached: None,
+                            draft_counters: None
                             })
                             .await;
                         finished.store(true, Ordering::SeqCst);
@@ -2690,8 +2747,9 @@ mod tests {
             .await
             .unwrap();
         let plan = loaded.draft_plan.expect("the mtp plan is recorded");
-        assert!(
-            !plan.enabled,
+        assert_eq!(
+            plan.intent,
+            SpeculativeIntent::DontCare,
             "backend-managed mtp is never a draft load"
         );
         assert_eq!(plan.spec_source, Some(SpecSource::BackendMtp));
@@ -2711,6 +2769,159 @@ mod tests {
             Some(false),
             "a plan always records the flag, never leaves it implied"
         );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn strata_poly_loads_under_dontcare_and_refuses_under_disabled() {
+        // The strata-poly 0.1.66 shape: the backend speculates in-target and
+        // cannot turn its own drafting off. The default load (dont-care)
+        // proceeds and records what the engine chose; an explicit no-draft
+        // demand is refused at admission, never silently drafted.
+        let dir = newton_test_support::test_tempdir("spec-intent");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let db_path = dir.join(format!("newton-spec-intent-{unique}.db"));
+        let store = ModelStore::open(&db_path).unwrap();
+        let record = store.import_gguf(&model_with_context(&dir, "Mn", 8_192)).unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.spec_source_mtp = true;
+        scripted.spec_disabled_honored = false;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend);
+        let hardware = HardwareInfo {
+            memory: newton_core::MemoryInfo {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: 60 * 1024 * 1024 * 1024,
+            },
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(hardware, backends, store, None));
+
+        // The default load: dont-care, the engine drafts, the row records it.
+        let loaded = state
+            .load_model(record.clone(), Profile::Balanced, None, false)
+            .await
+            .expect("a dont-care load proceeds against an engine that drafts");
+        let plan = loaded.draft_plan.expect("the mtp plan is recorded");
+        assert_eq!(plan.spec_source, Some(SpecSource::BackendMtp));
+
+        // The explicit no-draft demand: typed refusal, engine named.
+        let refusal = state
+            .load_model_with_speculative(
+                record,
+                Profile::Balanced,
+                None,
+                false,
+                Some(SpeculativePlan::disabled()),
+            )
+            .await;
+        let refusal = match refusal {
+            Ok(_) => panic!("an explicit disabled intent must be refused"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "spec_disabled_not_honored");
+        assert!(
+            refusal.message.contains("mock"),
+            "the refusal names the backend: {}",
+            refusal.message
+        );
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn undeclared_draft_counters_stay_null_without_the_capability() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "No", 8_192))
+            .unwrap();
+        // The backend sends counters but never declared the capability: they
+        // are not telemetry, and the row stays null rather than reading as
+        // "drafted with zero".
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reported_draft_counters = Some(DraftCounters {
+            offered: 10,
+            accepted: 7,
+        });
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(
+            row.draft_tokens, None,
+            "an undeclared counter report must not become a row value"
+        );
+        assert_eq!(row.draft_accepted, None);
+        assert_eq!(row.draft_acceptance_rate, None);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn missing_draft_counters_leave_the_row_none_not_zero() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Op", 8_192))
+            .unwrap();
+        // The backend declares the capability but this run reported no
+        // counters: the row stays null. A backend that did not draft must
+        // not look like one that drafted with zero.
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reports_draft_counters = true;
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.status, "ok");
+        assert_eq!(row.draft_tokens, None);
+        assert_eq!(row.draft_accepted, None);
+        assert_eq!(row.draft_acceptance_rate, None);
+
+        cleanup(state, &db_path);
+    }
+
+    #[tokio::test]
+    async fn a_declared_backend_reports_its_draft_counters_in_the_row() {
+        let (state, db_path) = roomy_state();
+        let dir = db_path.parent().unwrap();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(dir, "Pq", 8_192))
+            .unwrap();
+        let scripted = ScriptedBackend::new(ScriptMode::Answer);
+        let mut scripted = scripted;
+        scripted.reports_draft_counters = true;
+        scripted.reported_draft_counters = Some(DraftCounters {
+            offered: 10,
+            accepted: 7,
+        });
+        let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
+        *state.loaded.write().await = Some(loaded(backend, record.clone()));
+
+        let response = chat(&state, &record.name, "hello").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = inference_row(&state);
+        assert_eq!(row.draft_tokens, Some(10));
+        assert_eq!(row.draft_accepted, Some(7));
+        let rate = row.draft_acceptance_rate.expect("the rate is derived");
+        assert!((rate - 0.7).abs() < 1e-6, "the rate is derived, got {rate}");
 
         cleanup(state, &db_path);
     }

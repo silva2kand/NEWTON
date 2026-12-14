@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use newton_core::{
-    Accelerator, BackendCapabilities, BackendError, BackendMetrics, ChatMessage, FinishReason,
-    GenerationEvent,
+    Accelerator, BackendCapabilities, BackendError, BackendMetrics, ChatMessage, DraftCounters,
+    FinishReason, GenerationEvent,
     GenerationRequest, GenerationStream, HardwareInfo, InferenceBackend, MemoryPlacement,
     ModelFormat, ModelHandle, ModelLoadConfig,
 };
@@ -1148,6 +1148,13 @@ impl InferenceBackend for StrataPolyBackend {
             // in the API over the same tokenizer, so the 80 percent
             // estimate gate does not apply to this backend.
             counts_locally: true,
+            // Measured on 0.1.66: `--mtp off` exits code 2 and `--no-draft`
+            // is accepted but ignored -- every run drafted (the RFC's exit
+            // probe). An explicit no-draft intent is refused at admission,
+            // never silently drafted. And the DONE line's draft counters are
+            // real telemetry: the row carries them.
+            spec_disabled_honored: false,
+            reports_draft_counters: true,
             ..Default::default()
         }
     }
@@ -1416,6 +1423,10 @@ impl InferenceBackend for StrataPolyBackend {
                     prompt_tokens: u32::try_from(done.prompt).ok(),
                     completion_tokens: u32::try_from(done.generated).unwrap_or(0),
                     prompt_tokens_cached: u32::try_from(done.reused).ok(),
+                    draft_counters: Some(DraftCounters {
+                        offered: done.drafts_offered.max(0) as u64,
+                        accepted: done.drafts_accepted.max(0) as u64,
+                    }),
                 })
                 .await;
         });

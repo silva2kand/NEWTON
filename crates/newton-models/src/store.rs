@@ -177,6 +177,9 @@ pub enum PlanErrorKind {
     RestoreFailed,
     SpeculativeNotReady,
     SpeculativeUnsupported,
+    /// The request demanded no drafting and the backend cannot honor it:
+    /// admission refuses instead of drafting silently.
+    SpecDisabledNotHonored,
     /// The loaded handle and the registry's backend for that format are no
     /// longer the same object. state.loaded is a cache of the registry; a
     /// divergence means a partial unload or a stale cache, and the load or
@@ -227,6 +230,7 @@ impl PlanErrorKind {
             Self::RestoreFailed => "restore_failed",
             Self::SpeculativeNotReady => "speculative_not_ready",
             Self::SpeculativeUnsupported => "speculative_unsupported",
+            Self::SpecDisabledNotHonored => "spec_disabled_not_honored",
             Self::StateRegistryDivergence => "state_registry_divergence",
             Self::Timeout => "timeout",
             Self::TokenizerHashVersionMismatch => "tokenizer_hash_version_mismatch",
@@ -680,10 +684,21 @@ pub struct PlanOutcomeRecord {
     #[serde(default)]
     pub spec_source: Option<String>,
     /// Whether the run's speculation was lossless. `None` when the row has no
-    /// speculative plan at all; a plan always records the flag, never leaves
+    /// speculative plan at all; a plan always records the claim, never leaves
     /// it implied by the backend.
     #[serde(default)]
     pub spec_lossless: Option<bool>,
+    /// The backend's own draft counters. `None` when the backend did not
+    /// report them: a backend that did not draft must not look like one that
+    /// drafted with zero counters, so unknown is null, never zero.
+    #[serde(default)]
+    pub draft_tokens: Option<u64>,
+    #[serde(default)]
+    pub draft_accepted: Option<u64>,
+    /// Derived from `draft_accepted / draft_tokens` when both exist and the
+    /// offered count is above zero; `None` otherwise, never zero.
+    #[serde(default)]
+    pub draft_acceptance_rate: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1706,6 +1721,27 @@ impl ModelStore {
         )
     }
 
+    /// The backend's own draft counters, straight from the engine's DONE
+    /// fields. `None` writes nothing: an unknown counter is an absent column,
+    /// never a zero. The rate is derived here from the two counts and stays
+    /// `None` when the offered count is zero or a count is missing.
+    pub fn set_plan_outcome_draft_counters(
+        &self,
+        outcome_id: i64,
+        draft_tokens: Option<u64>,
+        draft_accepted: Option<u64>,
+        draft_acceptance_rate: Option<f32>,
+    ) -> Result<(), ModelError> {
+        let connection = self.lock()?;
+        update_one(
+            &connection,
+            "UPDATE plan_outcomes SET draft_tokens = ?1, draft_accepted = ?2, \
+             draft_acceptance_rate = ?3 WHERE id = ?4",
+            params![draft_tokens, draft_accepted, draft_acceptance_rate, outcome_id],
+            outcome_id,
+        )
+    }
+
     /// Whether the run's speculation was lossless. Written whenever the load
     /// carried a speculative plan; the column stays null when it did not.
     pub fn set_plan_outcome_spec_lossless(
@@ -2036,7 +2072,8 @@ impl ModelStore {
                  admission_free_ram_bytes, admission_free_vram_bytes,
                  load_free_ram_bytes, load_free_vram_bytes,
                  prompt_tokens_cached, count_method, spec_source,
-                 spec_lossless, prefill_tok_per_s
+                 spec_lossless, prefill_tok_per_s, draft_tokens, draft_accepted,
+                 draft_acceptance_rate
              FROM plan_outcomes ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit as i64], |row| {
@@ -2096,6 +2133,13 @@ impl ModelStore {
                     .get::<_, Option<i64>>(37)?
                     .map(|value| value != 0),
                 prefill_tok_per_s: row.get(38)?,
+                draft_tokens: row
+                    .get::<_, Option<i64>>(39)?
+                    .map(|value| value.max(0) as u64),
+                draft_accepted: row
+                    .get::<_, Option<i64>>(40)?
+                    .map(|value| value.max(0) as u64),
+                draft_acceptance_rate: row.get(41)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2541,6 +2585,9 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
     ensure_column(connection, "plan_outcomes", "count_method", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "spec_source", "TEXT")?;
     ensure_column(connection, "plan_outcomes", "spec_lossless", "INTEGER")?;
+    ensure_column(connection, "plan_outcomes", "draft_tokens", "INTEGER")?;
+    ensure_column(connection, "plan_outcomes", "draft_accepted", "INTEGER")?;
+    ensure_column(connection, "plan_outcomes", "draft_acceptance_rate", "REAL")?;
     ensure_column(connection, "plan_outcomes", "prefill_tok_per_s", "REAL")?;
     ensure_column(connection, "profiles", "variant_id", "TEXT")?;
     Ok(())

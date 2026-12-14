@@ -140,6 +140,7 @@ impl SidecarEvent {
                 prompt_tokens: Some(prompt_tokens),
                 completion_tokens,
                 prompt_tokens_cached,
+                draft_counters: None,
             },
             Self::Error { request_id, error } => GenerationEvent::Error { request_id, error },
         }

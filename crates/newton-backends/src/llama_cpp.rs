@@ -640,6 +640,10 @@ impl InferenceBackend for LlamaCppBackend {
             // Refusal behaviour comes from the weights, not a runtime switch.
             refusal_control: false,
             speculative_decoding: false,
+            // Mainline llama.cpp takes a flag that really disables drafting,
+            // and this path reports no draft counters today.
+            spec_disabled_honored: true,
+            reports_draft_counters: false,
             draft_model_separate_process: false,
             vision: false,
             audio: false,
@@ -1165,6 +1169,7 @@ impl InferenceBackend for LlamaCppBackend {
                     prompt_tokens,
                     prompt_tokens_cached: cached_tokens,
                     completion_tokens: reported_completion.unwrap_or(completion_tokens),
+                    draft_counters: None,
                 })
                 .await;
         });

@@ -76,6 +76,10 @@ impl InferenceBackend for MockBackend {
             streaming_cancellation: true,
             mmap: true,
             max_context_length: Some(131_072),
+            // The mock drafts nothing, so a no-draft request is trivially
+            // honored and there are no counters to report.
+            spec_disabled_honored: true,
+            reports_draft_counters: false,
             ..Default::default()
         }
     }
@@ -186,6 +190,7 @@ impl InferenceBackend for MockBackend {
                     prompt_tokens: Some(prompt.split_whitespace().count() as u32),
                     completion_tokens: produced,
                     prompt_tokens_cached: None,
+                    draft_counters: None,
                 })
                 .await;
         });

@@ -32,7 +32,7 @@ pub enum MemoryPlacement {
 
 /// Features a backend advertises. Newton must not assume a feature that is
 /// absent here, even if another backend supports it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackendCapabilities {
     #[serde(default)]
     pub formats: Vec<ModelFormat>,
@@ -62,6 +62,21 @@ pub struct BackendCapabilities {
     pub refusal_control: bool,
     #[serde(default)]
     pub speculative_decoding: bool,
+    /// True when the backend can turn its own speculative decoding off (an
+    /// engine flag that actually disables drafting). Default true: a backend
+    /// with no speculation at all trivially honors a no-draft request. An
+    /// engine whose flag is inert -- strata-poly 0.1.66 accepts `--no-draft`
+    /// and drafts anyway -- must declare false, and an explicit
+    /// `SpeculativeIntent::Disabled` is then refused at admission, never
+    /// silently drafted.
+    #[serde(default = "default_true")]
+    pub spec_disabled_honored: bool,
+    /// True when the backend's `Finished` events carry draft counters. Without
+    /// the declaration, reported counters are not telemetry: the row stays
+    /// null, never zero -- a backend that does not draft must not look like
+    /// one that drafted with zero counters.
+    #[serde(default)]
+    pub reports_draft_counters: bool,
     /// The backend can run the draft model in its own process. Newton then
     /// loads and stops the draft separately from the target. Default false.
     #[serde(default)]
@@ -118,6 +133,45 @@ pub struct BackendCapabilities {
     /// slightly, and that is recorded, never assumed.
     #[serde(default)]
     pub kv_quant_q8_0: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self {
+            formats: Vec::new(),
+            accelerators: Vec::new(),
+            gpu_layer_offload: false,
+            cpu_offload: false,
+            managed_memory: false,
+            kv_cache_control: false,
+            kv_cache_placement: Vec::new(),
+            moe_expert_cache: false,
+            moe_expert_cache_accounting: false,
+            refusal_control: false,
+            speculative_decoding: false,
+            spec_disabled_honored: true,
+            reports_draft_counters: false,
+            draft_model_separate_process: false,
+            vision: false,
+            audio: false,
+            embeddings: false,
+            streaming_cancellation: false,
+            mmap: false,
+            ssd_streaming: false,
+            exact_token_count: false,
+            counts_locally: false,
+            max_context_length: None,
+            spec_source: None,
+            reports_prompt_cache: false,
+            ple_routing: false,
+            kv_offload: false,
+            kv_quant_q8_0: false,
+        }
+    }
 }
 
 impl BackendCapabilities {
