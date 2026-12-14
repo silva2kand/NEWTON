@@ -1826,3 +1826,47 @@ flags and the settings row are the interface. Nothing observes a peer
 recovering on its own; that is the peer's behaviour, not something Newton
 measures, and claiming it without measuring it would be the overclaim this
 document spent the day removing.
+
+## 18. Phase 2's DFlash2 state on this machine (2026-12-14)
+
+**The wiring is in place, and gated.** The llama.cpp backend builds a
+draft-carrying argv (`--model-draft` with `--spec-type draft-dflash2`) only when
+`speculative_dflash2` is configured, advertises the capability from the same
+flag, pre-checks the build with `--version` when `min_dflash2_build` is set
+(refusing `dflash2_build_too_old` before any argv), and classifies a startup
+that dies on the draft flags as `dflash2_not_supported_on_build`. The row's
+`spec_lossless_verified` is written only when a plan carries a verification, so
+it renders as null until one exists.
+
+**No DFlash2-carrying build is installed.** The only llama-server on this
+machine is `C:\Users\Silva\WorkSpace\spark-x25\bin-b10872`, whose `--version`
+reads `0.4.0-dev (build 10872, commit b31b71f3a)` and whose `--spec-type`
+accepts `none, draft-simple, draft-eagle3, draft-mtp, draft-dflash,
+draft-dspark, ngram-*`. Asked for `draft-dflash2` it answers verbatim:
+
+```
+error while handling argument "--spec-type": unknown speculative type: draft-dflash2
+```
+
+That is the build one PR behind the one Phase 2 needs: it carries
+`draft-dflash`, not `draft-dflash2`. So `lossless_verified` stays `None`, and
+the three-run greedy determinism check -- draft off, draft on, three runs each
+at temperature 0, identical token streams or the claim fails -- is blocked on a
+build that carries the value. The check was not run here and no losslessness is
+claimed.
+
+**The refusal had a hole, found by asking this build.** The classifier only
+recognised an unknown FLAG (`unknown option`, `invalid argument`,
+`unrecognized`), but a build with `--spec-type` and without the value rejects
+the ARGUMENT instead -- the message above matches none of those phrases, so the
+load would have surfaced a raw startup error rather than a typed refusal. The
+classifier now also matches `unknown speculative type`, and
+`a_build_that_rejects_the_spec_type_value_is_still_a_missing_pr` pins it using
+that verbatim stderr, alongside the older unknown-flag shape and a negative
+that a model-load failure stays unclassified.
+
+**What installs next.** A llama-server build whose `--spec-type` lists
+`draft-dflash2` (the DFlash2 PR), pointed at by `--llama-server` with
+`--llama-speculative-dflash2` and, once its number is known,
+`--llama-min-dflash2-build`. Then the determinism check runs and
+`spec_lossless_verified` becomes a measurement instead of a null.

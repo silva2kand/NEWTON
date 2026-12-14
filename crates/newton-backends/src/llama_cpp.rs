@@ -1489,11 +1489,17 @@ fn classify_draft_load_exit(tail: &str) -> Option<&'static str> {
     let lowered = tail.to_ascii_lowercase();
     let unknown_flag = lowered.contains("unknown option")
         || lowered.contains("invalid argument")
-        || lowered.contains("unrecognized");
+        || lowered.contains("unrecognized")
+        || lowered.contains("unknown speculative type");
     let draft_flag = lowered.contains("model-draft")
         || lowered.contains("spec-type")
         || lowered.contains("draft-dflash2")
         || lowered.contains("spec-draft-n-max");
+    // A build that carries `--spec-type` but not the DFlash2 value rejects the
+    // ARGUMENT rather than the flag: build 10872 answers
+    // "error while handling argument \"--spec-type\": unknown speculative
+    // type: draft-dflash2". Both shapes mean the same thing -- this build does
+    // not carry the PR -- so both are classified the same way.
     (unknown_flag && draft_flag).then_some("dflash2_not_supported_on_build")
 }
 
@@ -1680,6 +1686,28 @@ mod tests {
         );
         assert!(!backend.process_alive(), "no child may be left running");
         drop(listener);
+    }
+
+    #[test]
+    fn a_build_that_rejects_the_spec_type_value_is_still_a_missing_pr() {
+        // The real stderr from the build installed on this machine
+        // (spark-x25/bin-b10872, build 10872): it carries `--spec-type` but not
+        // the DFlash2 value, and rejects the ARGUMENT rather than the flag. The
+        // earlier classifier only knew "unknown option"/"invalid argument", so
+        // this shape surfaced as a raw startup error instead of a typed
+        // refusal.
+        let observed = "error while handling argument \"--spec-type\": unknown speculative type: draft-dflash2";
+        assert_eq!(
+            classify_draft_load_exit(observed),
+            Some("dflash2_not_supported_on_build")
+        );
+        // The older shape still classifies.
+        assert_eq!(
+            classify_draft_load_exit("error: unknown option --spec-type"),
+            Some("dflash2_not_supported_on_build")
+        );
+        // A failure that is not about the draft flags stays unclassified.
+        assert_eq!(classify_draft_load_exit("error: failed to load model"), None);
     }
 
     #[tokio::test]
