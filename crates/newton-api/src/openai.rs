@@ -1526,7 +1526,7 @@ mod tests {
         let record = store.import_gguf(&fixture).unwrap();
         let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
         (
             Arc::new(AppState::new(HardwareInfo::default(), backends, store, None)),
             path,
@@ -1573,6 +1573,9 @@ mod tests {
         /// named refusal policy at runtime. Default false, like every
         /// capability.
         declares_refusal_control: bool,
+        /// The strength-scale doc a `refusal_control` backend must carry;
+        /// the registry refuses an undocumented steering backend.
+        steering_doc: String,
         /// When set to false while `spec_source_mtp` is set, the backend
         /// cannot turn its own drafting off -- the strata-poly 0.1.66 shape.
         spec_disabled_honored: bool,
@@ -1611,6 +1614,7 @@ mod tests {
                 declares_speculative_decoding: false,
                 dflash2_supported: false,
                 declares_refusal_control: false,
+                steering_doc: String::new(),
                 spec_disabled_honored: true,
                 reports_draft_counters: false,
                 reported_draft_counters: None,
@@ -1649,6 +1653,7 @@ mod tests {
                 capabilities.speculative_decoding || self.declares_speculative_decoding;
             capabilities.dflash2_supported = self.dflash2_supported;
             capabilities.refusal_control = self.declares_refusal_control;
+            capabilities.refusal_control_strength_doc = self.steering_doc.clone();
             capabilities.reports_prompt_cache = self.reports_prompt_cache;
             capabilities.reports_draft_counters = self.reports_draft_counters;
             capabilities.counts_locally = self.counts_locally;
@@ -2758,7 +2763,7 @@ mod tests {
         drop(state);
         let store = ModelStore::open(&db_file).unwrap();
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -2827,7 +2832,7 @@ mod tests {
         scripted.spec_source_mtp = true;
         let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -2891,7 +2896,7 @@ mod tests {
         scripted.dflash2_supported = false;
         let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -2963,7 +2968,7 @@ mod tests {
         let scripted = ScriptedBackend::new(ScriptMode::Answer);
         let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3111,7 +3116,7 @@ mod tests {
 
         let backend: Arc<dyn InferenceBackend> = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3186,7 +3191,7 @@ mod tests {
 
         let backend: Arc<dyn InferenceBackend> = Arc::new(ScriptedBackend::new(ScriptMode::Answer));
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3265,7 +3270,7 @@ mod tests {
             let backend: Arc<dyn InferenceBackend> =
                 Arc::new(ScriptedBackend::new(ScriptMode::Answer));
             let mut backends = newton_backends::BackendRegistry::new();
-            backends.register(backend);
+            backends.register(backend).expect("the backend registers");
             let state = Arc::new(AppState::new(hardware.clone(), backends, store, None));
 
             let error = state
@@ -3320,9 +3325,14 @@ mod tests {
                 .unwrap();
             let mut scripted = ScriptedBackend::new(ScriptMode::Answer);
             scripted.declares_refusal_control = refusal_control;
+            scripted.steering_doc = if refusal_control {
+                "linear 0.0..=1.0; see docs/steering".to_string()
+            } else {
+                String::new()
+            };
             let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
             let mut backends = newton_backends::BackendRegistry::new();
-            backends.register(backend);
+            backends.register(backend).expect("the backend registers");
             let state = Arc::new(AppState::new(hardware.clone(), backends, store, None));
             (state, record, db_path)
         };
@@ -3536,7 +3546,7 @@ mod tests {
         scripted.spec_disabled_honored = false;
         let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3735,7 +3745,7 @@ mod tests {
         let scripted = ScriptedBackend::new(ScriptMode::Answer);
         let backend: Arc<dyn InferenceBackend> = Arc::new(scripted);
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3889,7 +3899,7 @@ mod tests {
         drop(state);
         let store = ModelStore::open(&db_file).unwrap();
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -3960,7 +3970,7 @@ mod tests {
         drop(state);
         let store = ModelStore::open(&db_file).unwrap();
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -4494,7 +4504,7 @@ mod tests {
         let store = ModelStore::open(&path).unwrap();
         let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
         let mut backends = newton_backends::BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let hardware = HardwareInfo {
             memory: newton_core::MemoryInfo {
                 total_bytes: 64 * 1024 * 1024 * 1024,
@@ -4833,7 +4843,7 @@ mod tests {
                         as Arc<dyn newton_backends::strata_poly::PromptCodec>)
                 },
             ),
-        )));
+        ))).expect("the backend registers");
         let hardware = HardwareInfo {
             cpu: CpuInfo {
                 brand: "test".into(),

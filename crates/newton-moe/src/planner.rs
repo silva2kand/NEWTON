@@ -228,6 +228,8 @@ mod tests {
             expert_bytes: Some(1024 * 1024),
             top_k: 2,
             activation_sparsity: 0.9,
+            latent_width: None,
+            shared_expert: None,
         }
     }
 

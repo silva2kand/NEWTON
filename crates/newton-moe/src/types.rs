@@ -15,6 +15,18 @@ pub struct MoeMetadata {
     /// Measured or documented activation sparsity. Informational in v1.
     #[serde(default)]
     pub activation_sparsity: f32,
+    /// Latent-attention width for latent MoE architectures (Qwen4: 1792).
+    /// The per-expert bytes this planner budgets are measured from the
+    /// artifact's tensors, so they already reflect the compressed input
+    /// width; the field records the architecture fact for the row and for
+    /// any future estimate that must not assume full-width expert inputs.
+    #[serde(default)]
+    pub latent_width: Option<u32>,
+    /// Shared-expert size (Qwen4: 512). Shared-expert weights ride in the
+    /// artifact's file size like every other weight; they are never
+    /// cache candidates, because every token runs them.
+    #[serde(default)]
+    pub shared_expert: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

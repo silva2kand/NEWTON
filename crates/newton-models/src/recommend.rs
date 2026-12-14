@@ -283,6 +283,9 @@ mod tests {
             format: ModelFormat::Gguf,
             architecture: Some("llama".into()),
             parameter_count: Some(8_000_000_000),
+            ple_params: None,
+            latent_width: None,
+            shared_expert: None,
             quantization: Some("Q4_K_M".into()),
             context_length: Some(8192),
             block_count: Some(32),
@@ -354,6 +357,40 @@ mod tests {
     }
 
     #[test]
+    fn ple_params_does_not_double_count_weights_bytes() {
+        // The Qwen4 artifact's file size includes the PLE shard (the PLE
+        // tensor lives in shard 2), so the fit sum uses `size_bytes` once
+        // and `ple_params` stays documentation for the row. A fit
+        // arithmetic that added the PLE count on top would refuse a model
+        // that actually fits -- the wrong-by-inflation twin of the
+        // wrong-by-omission it replaces.
+        let gib = 1024 * 1024 * 1024;
+        let mut model = model();
+        model.size_bytes = 18 * gib;
+        model.ple_params = Some(7 * gib);
+
+        let requirements = requirements(&model, Profile::Balanced);
+        assert_eq!(
+            requirements.weights_bytes, 18 * gib,
+            "the fit sum carries the artifact size once, PLE included"
+        );
+
+        // The verdict is computed against 18 GiB, not 25: the same model
+        // with no PLE field gets the identical recommendation.
+        let without_ple = {
+            let mut without = model.clone();
+            without.ple_params = None;
+            without
+        };
+        let with = recommend(&model, &hardware(Some(24 * gib)), Profile::Balanced);
+        let without = recommend(&without_ple, &hardware(Some(24 * gib)), Profile::Balanced);
+        assert_eq!(
+            with.gpu_layers, without.gpu_layers,
+            "ple_params is documentation, not a term in the fit sum"
+        );
+    }
+
+    #[test]
     fn capacity_profile_uses_small_context() {
         let result = recommend(&model(), &hardware(Some(12 * GIB)), Profile::Capacity);
         assert_eq!(result.context_length, 4096);
@@ -367,6 +404,9 @@ mod tests {
             format: ModelFormat::Gguf,
             architecture: None,
             parameter_count: None,
+            ple_params: None,
+            latent_width: None,
+            shared_expert: None,
             quantization: None,
             context_length: Some(524_288),
             block_count: None,

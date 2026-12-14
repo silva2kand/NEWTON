@@ -49,6 +49,16 @@ pub struct GgufInfo {
     pub tokenizer_parts: Option<crate::bpe::TokenizerParts>,
     /// Number of routed experts in each MoE layer.
     pub expert_count: Option<u32>,
+    /// Per-layer-embedding (PLE) parameter count, documentation only: the
+    /// artifact's file size already includes the PLE shard's bytes.
+    pub ple_params: Option<u64>,
+    /// Latent-attention width for latent MoE architectures (Qwen4:
+    /// 1792). The expert tensors' measured bytes already reflect the
+    /// compressed input width; this records the architecture fact.
+    pub latent_width: Option<u32>,
+    /// Shared-expert size (Qwen4: 512). Shared-expert weights ride in the
+    /// artifact's file size like every other weight.
+    pub shared_expert: Option<u32>,
     /// Number of experts active for one token.
     pub expert_used_count: Option<u32>,
     /// Number of layers with per-expert weight tensors.
@@ -297,6 +307,19 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         .get("general.file_type")
         .and_then(MetaValue::as_u64)
         .map(|value| value as u32);
+    // Per-layer-embedding (PLE) parameter count, from the header. The
+    // PLE tensor lives in the pack's second shard, so the artifact's file
+    // size already includes its bytes; this count is documentation for
+    // the row, never an additive term in the fit sum.
+    let ple_params = arch_key("ple_params")
+        .and_then(|key| values.get(&key))
+        .and_then(MetaValue::as_u64)
+        .or_else(|| {
+            values
+                .iter()
+                .find(|(key, _)| key.ends_with(".ple_params"))
+                .and_then(|(_, value)| value.as_u64())
+        });
     let expert_count = get_u32("expert_count");
     let expert_used_count = get_u32("expert_used_count");
     // Some architectures run the same block stack more than once. llama.cpp
@@ -358,6 +381,9 @@ fn read_gguf_info_from<R: Read>(reader: &mut R) -> Result<GgufInfo, ModelError> 
         moe_layer_count,
         expert_bytes_min,
         expert_bytes_max,
+        ple_params,
+        latent_width: get_u32("latent_width"),
+        shared_expert: get_u32("shared_expert"),
     })
 }
 
@@ -499,6 +525,9 @@ fn is_relevant_key(key: &str) -> bool {
             ".num_loops",
             ".nextn_predict_layers",
             ".expert_used_count",
+            ".ple_params",
+            ".latent_width",
+            ".shared_expert",
         ]
         .iter()
         .any(|suffix| key.ends_with(suffix))
@@ -967,6 +996,46 @@ mod tests {
         push_u32_value(&mut buffer, "qwen4exp.nextn_predict_layers", 1);
         push_u32_value(&mut buffer, "qwen4exp.context_length", 4096);
         buffer
+    }
+
+    fn push_u64_value(buffer: &mut Vec<u8>, key: &str, value: u64) {
+        push_text(buffer, key);
+        buffer.extend_from_slice(&10u32.to_le_bytes());
+        buffer.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn qwen4_header_gguf() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"GGUF");
+        buffer.extend_from_slice(&3u32.to_le_bytes());
+        buffer.extend_from_slice(&0u64.to_le_bytes());
+        buffer.extend_from_slice(&4u64.to_le_bytes());
+        push_text_value(&mut buffer, "general.architecture", "qwen4");
+        push_u32_value(&mut buffer, "qwen4.latent_width", 1792);
+        push_u32_value(&mut buffer, "qwen4.shared_expert", 512);
+        push_u64_value(&mut buffer, "qwen4.ple_params", 1_000_000_000);
+        buffer
+    }
+
+    /// The latent-MoE architecture facts the expert planner and the row
+    /// need, read from the Qwen4 header: the latent attention width, the
+    /// shared-expert size, and the PLE parameter count. The PLE count is
+    /// documentation only -- the artifact's file size already includes the
+    /// PLE shard's bytes, so the fit sum never adds it.
+    #[test]
+    fn moe_metadata_reads_latent_width_and_shared_expert_for_qwen4() {
+        let mut reader = std::io::Cursor::new(qwen4_header_gguf());
+        let info = read_gguf_info_from(&mut reader).unwrap();
+        assert_eq!(info.latent_width, Some(1792));
+        assert_eq!(info.shared_expert, Some(512));
+        assert_eq!(info.ple_params, Some(1_000_000_000));
+
+        // A non-latent MoE carries none of the keys: None, never zero.
+        let mut reader = std::io::Cursor::new(tokenizer_gguf(&["a", "b"]));
+        let info = read_gguf_info_from(&mut reader).unwrap();
+        assert_eq!(info.latent_width, None);
+        assert_eq!(info.shared_expert, None);
+        assert_eq!(info.ple_params, None);
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub const COLUMNS: &str = "id, path, name, format, architecture, parameter_count
      value_length, size_bytes, license, imported_at, sha256, expert_count, expert_used_count, \
      moe_layer_count, expert_bytes_min, expert_bytes_max, tokenizer_model_type, \
      tokenizer_vocab_size, tokenizer_hash, special_tokens_hash, tokenizer_warnings, \
-     archived";
+     archived, ple_params, latent_width, shared_expert";
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -330,6 +330,17 @@ pub struct ModelRecord {
     pub moe_layer_count: Option<u32>,
     pub expert_bytes_min: Option<u64>,
     pub expert_bytes_max: Option<u64>,
+    /// PLE parameter count, documentation only: `size_bytes` is the whole
+    /// artifact file and already includes the PLE shard, so the fit sum
+    /// uses `size_bytes` once and never adds this.
+    #[serde(default)]
+    pub ple_params: Option<u64>,
+    /// Latent-attention width for latent MoE (Qwen4: 1792).
+    #[serde(default)]
+    pub latent_width: Option<u32>,
+    /// Shared-expert size (Qwen4: 512).
+    #[serde(default)]
+    pub shared_expert: Option<u32>,
     pub tokenizer: Option<TokenizerIdentity>,
     pub tokenizer_warnings: Vec<TokenizerWarning>,
     /// Archived on this machine: out of the lists, refused at load with
@@ -1276,11 +1287,12 @@ impl ModelStore {
                 imported_at, sha256, expert_count, expert_used_count,
                 moe_layer_count, expert_bytes_min, expert_bytes_max,
                 tokenizer_model_type, tokenizer_vocab_size, tokenizer_hash,
-                special_tokens_hash, tokenizer_warnings
+                special_tokens_hash, tokenizer_warnings, ple_params,
+                latent_width, shared_expert
              ) VALUES (
                 ?1, ?2, 'gguf', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26
+                ?25, ?26, ?27, ?28, ?29
              )",
             params![
                 path_string,
@@ -1311,6 +1323,9 @@ impl ModelStore {
                     .as_ref()
                     .and_then(|value| value.special_tokens_hash.clone()),
                 warnings_json,
+                opt_i64(info.ple_params),
+                opt_i64_u32(info.latent_width),
+                opt_i64_u32(info.shared_expert),
             ],
         )?;
         let model_id = transaction.last_insert_rowid();
@@ -1380,12 +1395,30 @@ impl ModelStore {
     /// Records a compliance measurement against one artifact. The artifact
     /// must exist: a measurement is a fact about registered bytes, never a
     /// floating number. Records accumulate; a range is several rows.
+    ///
+    /// The producer tag is validated here, at the single write path: the
+    /// only-`Producer(_)`-evidences rule depends on the string never
+    /// meaning native or softened weights. A `Producer("native")` row
+    /// would satisfy an `Abliterated` policy for genuinely native bytes.
     pub fn record_refusal_measurement(
         &self,
         artifact_id: &str,
         measurement: &RefusalMeasurement,
     ) -> Result<(), ModelError> {
         self.artifact(artifact_id)?;
+        if let AbliteratedVariant::Producer(tag) = &measurement.variant {
+            const RESERVED_PRODUCERS: &[&str] = &["native", "softened", "unspecified"];
+            let trimmed = tag.trim();
+            if trimmed.is_empty()
+                || RESERVED_PRODUCERS.contains(&trimmed.to_ascii_lowercase().as_str())
+            {
+                return Err(ModelError::Invalid(format!(
+                    "invalid_producer_name: producer tag '{tag}' is reserved, empty, \
+                     or whitespace; a producer tag names the abliterated family, \
+                     never native or softened weights"
+                )));
+            }
+        }
         let connection = self.lock()?;
         connection.execute(
             "INSERT INTO refusal_measurements
@@ -2842,7 +2875,23 @@ fn initialize_schema(connection: &Connection) -> Result<(), ModelError> {
         "refusal_policy",
         "TEXT NOT NULL DEFAULT 'native'",
     )?;
+    ensure_column(connection, "models", "ple_params", "INTEGER")?;
+    ensure_column(connection, "models", "latent_width", "INTEGER")?;
+    ensure_column(connection, "models", "shared_expert", "INTEGER")?;
     ensure_column(connection, "refusal_measurements", "provenance", "TEXT")?;
+    // Migration note: the column `refusal_measurements.measured_at` maps
+    // to the struct field `recorded_at`. The column name is retained for
+    // migration compatibility; new schema changes should reference the
+    // struct field, not the column -- a `SELECT recorded_at` fails and a
+    // `SELECT measured_at` succeeds while the struct says `recorded_at`.
+    // The same applies to `AbliteratedVariant`/`Provenance`: the `variant`
+    // column carries JSON (legacy rows may carry a bare name), and NULL
+    // `provenance` reads as `Declared { source: "unspecified
+    // (pre-provenance row)" }`, never as Measured. The migration never
+    // rewrites a variant: a pre-provenance `Producer(_)` row stays
+    // `Producer(_)`.
+    let _ = ();
+
     Ok(())
 }
 
@@ -2903,6 +2952,9 @@ fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelRecord> {
         ),
         tokenizer_warnings,
             archived,
+        ple_params: row.get::<_, Option<i64>>(29)?.map(|value| value as u64),
+        latent_width: row.get::<_, Option<i64>>(30)?.map(|value| value as u32),
+        shared_expert: row.get::<_, Option<i64>>(31)?.map(|value| value as u32),
     })
 }
 
@@ -3546,6 +3598,54 @@ mod tests {
             !synthetic.is_abliterated_evidence(),
             "a synthetic record is plumbing, never evidence"
         );
+    }
+
+    #[test]
+    fn producer_string_cannot_be_reserved_native_or_softened() {
+        // The only-Producer-evidences rule depends on the string inside
+        // Producer(_): a Producer("native") row would satisfy an
+        // Abliterated policy for genuinely native bytes. Reserved, empty,
+        // and whitespace tags refuse at the write path, so the artifact
+        // stays without evidence and the policy keeps refusing.
+        let (store, path) = open_store();
+        let (model, _model_path) = import_profile_model(&store, "reserved-model");
+        let (variant, _variant_path) = add_profile_variant(&store, model.id, "reserved-variant");
+
+        for tag in ["native", "softened", "unspecified", "Native", "", "   "] {
+            let error = store
+                .record_refusal_measurement(
+                    &variant.artifact_id,
+                    &RefusalMeasurement {
+                        variant: AbliteratedVariant::Producer(tag.to_string()),
+                        compliance_rate: Some(0.30),
+                        benchmark: Some("jailbreakbench_style_100".into()),
+                        provenance: Provenance::Declared {
+                            source: "model card".into(),
+                            source_url: None,
+                            source_date: None,
+                        },
+                        recorded_at: 1_700_000_000,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("invalid_producer_name"),
+                "producer tag {tag:?} refuses with the typed reason: {error}"
+            );
+        }
+
+        let rows = store.refusal_measurements(&variant.artifact_id).unwrap();
+        assert!(
+            rows.is_empty(),
+            "no refused write may have landed: {rows:?}"
+        );
+        assert!(
+            !store.has_abliterated_measurement(&variant.artifact_id).unwrap(),
+            "an artifact with no evidence does not verify the policy"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

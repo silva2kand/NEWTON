@@ -1783,6 +1783,28 @@ async fn record_refusal_measurement(
             "artifact_id and variant are required",
         ));
     }
+    // Reserved producer names are refused with the typed reason before
+    // the store sees them: the only-Producer-evidences rule depends on
+    // the tag never meaning native or softened weights.
+    {
+        const RESERVED_PRODUCERS: &[&str] = &["native", "softened", "unspecified"];
+        let trimmed = body.variant.trim();
+        let variant = newton_models::AbliteratedVariant::from_tag(trimmed);
+        if matches!(variant, newton_models::AbliteratedVariant::Producer(_))
+            && (trimmed.is_empty()
+                || RESERVED_PRODUCERS.contains(&trimmed.to_ascii_lowercase().as_str()))
+        {
+            return Err(ApiError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_producer_name",
+                format!(
+                    "producer tag '{trimmed}' is reserved, empty, or whitespace; a \
+                     producer tag names the abliterated family, never native or \
+                     softened weights"
+                ),
+            ));
+        }
+    }
     let measured_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)

@@ -1257,6 +1257,22 @@ behind it is the silent-fallback class in the refusal layer:
   operator's research summaries, and the badge renders "claimed by
   author" -- the same distinction as `lossless_claimed` versus
   `lossless_verified`.
+- **The strength-scale doc is required-when-true, enforced at
+  registration.** `BackendRegistry::register` refuses a backend that
+  declares `refusal_control: true` with an empty
+  `refusal_control_strength_doc` -- typed `refusal_control_doc_required`,
+  the backend named -- because such a backend would accept a
+  `RuntimeSteering { strength }` profile and silently ignore the dial.
+  `refusal_control: false` leaves the doc empty and correct. The UI
+  renders the doc in a "backend strength scale" tooltip whenever a
+  profile selects `RuntimeSteering`.
+  Test: `refusal_control_with_empty_doc_refuses_at_startup` (newton-backends).
+- **Reserved producer tags refuse at the write path.** `Producer(tag)`
+  with `native`, `softened`, `unspecified`, empty, or whitespace --
+  case-insensitive -- is refused with typed `invalid_producer_name`, in
+  the store and at the HTTP endpoint: the only-`Producer(_)`-evidences
+  rule depends on the string never meaning native weights.
+  Test: `producer_string_cannot_be_reserved_native_or_softened`.
 - **The parity pin and the stall pin.**
   `newtond_config_fields_match_capability_flags` reads the sources as
   text and demands every `BackendCapabilities` bool is wired in the llama
@@ -1269,3 +1285,43 @@ behind it is the silent-fallback class in the refusal layer:
   Rust side (a scripted engine completes its load, then goes silent on
   the GEN; the harness returns within the stall cap and the adapter maps
   it to the row's `prefill_stalled`, not the engine's prose).
+
+## 14. Addendum: adapter corrections before the live load (2026-12-14)
+
+Three pins, each closing a way the Qwen4 load could lie:
+
+- **`weights_bytes` stays the artifact file size, PLE included.**
+  Chosen over the split (`weights_bytes` + `ple_bytes` summed by the fit
+  check) because the artifact's file size already includes the PLE shard:
+  the inclusive number is the simpler contract and cannot double-count.
+  `ple_params` is recorded from the GGUF header as documentation for the
+  row, never an additive term -- the fit sum carries `size_bytes` once.
+  Test: `ple_params_does_not_double_count_weights_bytes` (the same model
+  with and without `ple_params` gets the identical verdict). A future
+  parser that starts splitting `weights_bytes` from `ple_bytes` must add
+  the fit case in the same commit, or the verdict is silently wrong.
+- **A split GGUF is complete only with every shard in the pack.** The
+  header's `split.no`/`split.count` are read at load; every sibling shard
+  must sit next to shard 1, named by the GGUF split convention. A pack
+  with shard 1 only is `strata_poly_pack_incomplete` naming the missing
+  shard file -- loading a half-model surfaces as garbage tokens or an
+  engine `ERR` on the first GEN, never as this check. Presence is the
+  floor; hashes the profile declares are checked by `verify_pack_files`
+  as before. Test: `qwen4_pack_missing_shard_2_is_incomplete`.
+- **`latent_width` and `shared_expert` are parsed, persisted, and
+  carried into `MoeMetadata`.** Qwen4: `latent_width: 1792`,
+  `shared_expert: 512`; a non-latent MoE parses None, never zero.
+  Test: `moe_metadata_reads_latent_width_and_shared_expert_for_qwen4`.
+- **The planner arithmetic question, stated honestly.** The expert-cache
+  budget divides tensor-measured per-expert bytes
+  (`read_expert_tensor_info`), which already reflect whatever input width
+  the tensors actually have -- a latent MoE's smaller up/gate
+  projections measure smaller. No full-width estimate exists in the
+  planner to fix, so `expert_cache_estimate_uses_latent_width_when_present`
+  is held until either the real Qwen4 pack names the estimate that is
+  wrong, or its tensor names land in the measured table. Inventing a
+  scaling factor now would be the fiction class this RFC kills. The
+  fields are parsed and carried so the arithmetic can use them the
+  moment the fact arrives; the shared expert's weights ride in
+  `size_bytes` like every other weight and are never cache candidates,
+  because every token runs them.

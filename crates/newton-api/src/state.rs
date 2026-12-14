@@ -3739,6 +3739,8 @@ fn moe_metadata(record: &ModelRecord) -> Option<MoeMetadata> {
         expert_bytes: record.expert_bytes_max,
         top_k: record.expert_used_count.unwrap_or(0),
         activation_sparsity: 0.0,
+        latent_width: record.latent_width,
+        shared_expert: record.shared_expert,
     })
 }
 
@@ -4324,7 +4326,7 @@ mod tests {
         let record = store.import_gguf(&fixture).unwrap();
 
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(SlowBackend::new()));
+        backends.register(Arc::new(SlowBackend::new())).expect("the backend registers");
 
         // Roomy: the plan admits, so fits_here reports the plan's own pair.
         let roomy = AppState::new(cpu_hardware(), backends, store, None);
@@ -4339,7 +4341,7 @@ mod tests {
         drop(roomy);
         let store = ModelStore::open(&db_path).unwrap();
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(SlowBackend::new()));
+        backends.register(Arc::new(SlowBackend::new())).expect("the backend registers");
         let mut tight = cpu_hardware();
         tight.memory.available_bytes = 1024;
         let tight_state = AppState::new(tight, backends, store, None);
@@ -4790,7 +4792,7 @@ mod tests {
             let record = store.import_gguf(&model_path).unwrap();
             let backend = Arc::new(FlakyBackend::new());
             let mut backends = BackendRegistry::new();
-            backends.register(backend.clone());
+            backends.register(backend.clone()).expect("the backend registers");
             let hardware = test_hardware();
             let mut state = AppState::new(hardware, backends, store, None);
             if let Some(probe) = probe {
@@ -4920,7 +4922,7 @@ mod tests {
         let backend: Arc<dyn InferenceBackend> =
             Arc::new(GpuOnlyBackend(Arc::new(FlakyBackend::new())));
         let mut backends = BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
         let state = AppState::new(test_hardware(), backends, store, None)
             .with_hardware_probe(probe);
         (Arc::new(state), record, model_path, db_path)
@@ -5264,7 +5266,7 @@ mod tests {
         drop(env.state);
         let store = ModelStore::open(&db_path).unwrap();
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(FlakyBackend::new()) as Arc<dyn InferenceBackend>);
+        backends.register(Arc::new(FlakyBackend::new()) as Arc<dyn InferenceBackend>).expect("the backend registers");
         let fresh = AppState::new(test_hardware(), backends, store, None);
         fresh
             .load_model(record, Profile::Balanced, None, false)
@@ -5550,7 +5552,7 @@ mod tests {
         let record = store.import_gguf(&model_path).unwrap();
         let backend = Arc::new(SlowBackend::new());
         let mut backends = BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
         let state = Arc::new(AppState::new(cpu_hardware(), backends, store, None));
         (state, backend, record, model_path, db_path)
     }
@@ -6101,7 +6103,7 @@ mod tests {
             min_dflash2_build: None,
         }));
         let mut backends = BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
 
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../newton-models/tests/fixtures/tinymoe2m.F16.gguf");
@@ -6228,7 +6230,7 @@ mod tests {
             min_dflash2_build: None,
         }));
         let mut backends = BackendRegistry::new();
-        backends.register(backend);
+        backends.register(backend).expect("the backend registers");
 
         let db_path = test_dir().join(format!(
             "newton-api-dflash2-{}-{}.db",
@@ -6376,7 +6378,7 @@ mod tests {
         );
         let backend = Arc::new(StubbornDraftBackend::new(helper.clone()));
         let mut backends = BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
 
         let target_path = temp_tokenizer_gguf("target", &["a", "b", "c"]);
         let draft_path = temp_tokenizer_gguf("draft", &["a", "b", "c"]);
@@ -6511,7 +6513,7 @@ mod tests {
         let backend = Arc::new(StubbornDraftBackend::new(helper.clone()));
         backend.hold_target();
         let mut backends = BackendRegistry::new();
-        backends.register(backend.clone());
+        backends.register(backend.clone()).expect("the backend registers");
 
         let target_path = temp_tokenizer_gguf("target", &["a", "b", "c"]);
         let draft_path = temp_tokenizer_gguf("draft", &["a", "b", "c"]);
@@ -6733,7 +6735,7 @@ mod tests {
         let store = ModelStore::open(&db_path).unwrap();
         store.import_gguf(&model_path).unwrap();
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(FlakyBackend::new()));
+        backends.register(Arc::new(FlakyBackend::new())).expect("the backend registers");
         let probe: HardwareProbe = Arc::new(|| Box::pin(async { Ok(cpu_hardware()) }));
         let state = Arc::new(
             AppState::new(cpu_hardware(), backends, store, None)
@@ -6945,7 +6947,7 @@ mod tests {
         let store = ModelStore::open(&db_path).unwrap();
         store.import_gguf(&model_path).unwrap();
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(FlakyBackend::new()));
+        backends.register(Arc::new(FlakyBackend::new())).expect("the backend registers");
         let mut hardware = cpu_hardware();
         hardware.memory.available_bytes = 64 * 1024 * 1024;
         let source = hardware.clone();
@@ -6999,7 +7001,7 @@ mod tests {
         ));
         let store = ModelStore::open(&db_path).unwrap();
         let mut backends = BackendRegistry::new();
-        backends.register(Arc::new(FlakyBackend::new()));
+        backends.register(Arc::new(FlakyBackend::new())).expect("the backend registers");
         let probe: HardwareProbe = Arc::new(|| Box::pin(async { Ok(cpu_hardware()) }));
         let state = Arc::new(
             AppState::new(cpu_hardware(), backends, store, None)

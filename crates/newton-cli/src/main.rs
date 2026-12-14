@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("start sidecar {}", program.display()))?;
         tracing::info!(backend = %backend.name(), "sidecar backend ready");
-        backends.register(Arc::new(backend));
+        backends.register(Arc::new(backend)).expect("the backend registers");
     } else if let Some(program) = &args.llama_server {
         let ledger = backend_ledger_path(&args.db);
         match newton_backends::scan_startup_orphans(args.llama_port, program, Some(&ledger)).await
@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
             device = args.llama_device.as_deref().unwrap_or("auto"),
             "llama.cpp backend configured"
         );
-        backends.register(Arc::new(backend));
+        backends.register(Arc::new(backend)).expect("the backend registers");
     }
 
     // The strata_poly backend registers only when both roots resolve; one
@@ -180,10 +180,10 @@ async fn main() -> Result<()> {
             vec![args.strata_engine_root.clone().expect("checked")],
             pack,
             Arc::new(factory),
-        )));
+        ))).expect("the backend registers");
     }
     if args.mock && backends.is_empty() {
-        backends.register(Arc::new(MockBackend::new()));
+        backends.register(Arc::new(MockBackend::new())).expect("the backend registers");
         tracing::warn!("using the mock backend; generated text is not from a real model");
     }
     if backends.is_empty() {
