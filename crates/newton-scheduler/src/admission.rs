@@ -944,26 +944,49 @@ mod tests {
         assert_eq!(scheduler.available(&occupied).vram_bytes, before);
     }
 
+    /// The configuration the daemon on this box actually runs: a chat-driven
+    /// load (a required context) of a model larger than the card's reading,
+    /// with split placement allowed. It must plan a partial placement, keep
+    /// the context floor in the plan, and put some layers on the GPU so the
+    /// prefill is not the all-processor case.
     #[test]
-    fn split_placement_is_opt_in_and_only_then_plans() {
-        // The full-placement gate is a latency guard (row 421), so a switch
-        // must keep refusing unless the operator asked for split placement.
-        // A machine that keeps every model inside a VRAM ceiling needs the
-        // split: the model's weights are larger than the ceiling by design.
+    fn chat_load_with_split_placement_allowed_plans_partial_offload() {
         let hardware = hardware(8 * 1024 * MIB, 32 * 1024 * MIB);
         let mut request = request(12 * 1024 * MIB, 1024 * MIB, 8192);
         request.required_context_tokens = Some(512);
 
-        let strict = AdmissionScheduler::new();
-        assert!(strict.plan(&request, &hardware).is_err());
+        let scheduler = AdmissionScheduler::new().with_split_fallback(true);
+        let plan = scheduler.plan(&request, &hardware).unwrap();
 
-        let allowed = AdmissionScheduler::new().with_split_fallback(true);
-        let plan = allowed.plan(&request, &hardware).unwrap();
+        assert!(plan.gpu_layers > 0, "some layers must stay on the card");
         assert!(plan.gpu_layers < request.requirements.total_layers);
+        assert_eq!(plan.context_tokens, 512);
         assert!(
             plan.warnings.iter().any(|warning| warning.contains("partial offload")),
-            "the plan must say it runs partly on the processor: {:?}",
+            "the plan must say what it kept off the card: {:?}",
             plan.warnings
+        );
+        assert!(
+            plan.warnings.iter().any(|warning| warning.contains("split placement")),
+            "the plan must say why it is split: {:?}",
+            plan.warnings
+        );
+    }
+
+    /// The shipped default is the gate, and it stays: the same chat load with
+    /// no switch is refused (`a_required_context_rejects_even_when_a_layer_split_would_fit`
+    /// covers the refusal itself, this is the switch-off arm of the pair).
+    #[test]
+    fn chat_load_without_split_placement_refuses_the_same_model() {
+        let hardware = hardware(8 * 1024 * MIB, 32 * 1024 * MIB);
+        let mut request = request(12 * 1024 * MIB, 1024 * MIB, 8192);
+        request.required_context_tokens = Some(512);
+
+        let scheduler = AdmissionScheduler::new();
+        let error = scheduler.plan(&request, &hardware).unwrap_err();
+        assert!(
+            matches!(error, ScheduleError::VramFitExceeded(_)),
+            "expected the full-placement gate, got {error:?}"
         );
     }
 

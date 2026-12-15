@@ -1832,25 +1832,42 @@ refusal costs nothing (`the_cap_lowers_free_readings_and_never_raises_them`).
 which is right for reproducing a memory refusal and wrong for "run every local
 model inside 8 GiB of VRAM": the models that honour that ceiling do it by
 keeping layers on the processor, and a capped RAM reading refuses them as
-`insufficient_ram`. `NEWTON_VRAM_CAP_BYTES` caps only the card, is lowered-only
+`insufficient_ram`. `NEWTON_VRAM_CAP_BYTES` caps only the card, lowered-only
 like its sibling, is logged at startup, and is disclosed as `vram_cap_bytes`
-next to `memory_cap_bytes` on `/v1/newton/hardware` and the fit route. The
-ceiling then meets the full-placement gate: a chat-driven load must be held
-whole on the card (the row 421 prefill pathology), so a model whose weights
-exceed the ceiling was refused while an explicit load of the same model planned
-five GPU layers and served. `NEWTON_ALLOW_SPLIT_PLACEMENT` resolves that as an
-operator choice rather than a default: when it is set, a load that named a
-required context falls back to the split placement the ungated path would have
-planned, at the context floor, and the plan carries
-`partial offload: N of M layers on the GPU`. Off by default, because for a
-dense model a split prefill is the 600 s pathology the gate exists to prevent
-(`split_placement_is_opt_in_and_only_then_plans`).
+next to `memory_cap_bytes` on `/v1/newton/hardware` and the fit route, so a
+capped verdict cannot pass as a measurement.
 
-Measured on this machine (RTX A5000 16 GiB, `strata-poly` holding 11.4 GiB) with
-`NEWTON_VRAM_CAP_BYTES=8589934592`: qwen2.5-3b 2.24 GiB, Nanbeige 3.16 GiB,
-MiniCPM5-15B 2.27 GiB, Qwen4-35B-A3B 1.67 GiB, Qwen4-35B-A3B-Uncensored
-(IQ2_XS) 1.66 GiB -- every active model served under 3.2 GiB, and a chat-request
-switch across all five returned 200 every time in 5.5-13.1 s.
+**The ceiling is a ceiling on the reading, not a floor.** The cap is
+`min(actual_free, cap)`. On this box a peer engine holds 11,460 MiB of 16 GiB,
+so the free reading is 4.53 GiB and an 8 GiB ceiling never binds: raising it
+changes nothing until the holder releases the card, and lowering it below the
+real reading is what makes it the constraint. The measured "every model under
+3.2 GiB" result therefore demonstrates the split placement, not the ceiling.
+The ceiling becomes the variable only after the peer is freed, which is the
+order to work in: free the holder, then set the ceiling.
+
+**Split placement is a product behaviour, not a QA toggle tied to the cap.**
+`NEWTON_ALLOW_SPLIT_PLACEMENT` says: a chat-driven load that would otherwise be
+refused for want of a full placement plans the split the ungated path would
+have planned, at the context floor, and the plan carries
+`partial offload: N of M layers on the GPU`. It is not conditioned on
+`vram_cap_bytes`: a machine with a small card and no other tenants wants the
+same fallback without a ceiling, and coupling the two would silently change
+what a chat switch does the day someone sets a cap. Default-off is the shipped
+default, because for a dense model a split prefill is the 600 s pathology the
+gate exists to prevent; the daemon on this box runs with it on, and both arms
+are guarded -- switch on
+(`chat_load_with_split_placement_allowed_plans_partial_offload`), switch off
+(`chat_load_without_split_placement_refuses_the_same_model`, and the gate's own
+`a_required_context_rejects_even_when_a_layer_split_would_fit`).
+
+**The honest number for a split model is latency, not VRAM.** Measured with the
+card as recorded above and split placement on, per model: qwen2.5-3b 2.24 GiB
+and 0.3 s per reply; Nanbeige 3.16 GiB, 2.2 s; MiniCPM5-15B 2.27 GiB, 1.6 s;
+Qwen4-35B-A3B 1.67 GiB, 4.9 s; Qwen4-35B-A3B-Uncensored (IQ2_XS) 1.66 GiB,
+2.6 s. A chat-request switch across all five returned 200 every time in
+5.5-13.1 s. Those seconds are the cost of holding a 12 GiB model in 4.5 GiB of
+free VRAM, and they belong next to the VRAM figure, not behind it.
 
 **A run that loses its row still owns the gate it took.** The prompt-driven
 load's terminal row can hit the `cancel_reason unknown` invariant, and `finish`
