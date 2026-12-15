@@ -45,7 +45,9 @@
       "resource": "RAM",
       "needed_ram_bytes": 13952457215,
       "released": [],
-      "declined": ["process"],
+      "declined": [
+        "process"
+      ],
       "failed": [],
       "events": [
         {
@@ -110,10 +112,33 @@
   },
   "standing_configuration": {
     "peers": [
-      {"kind": "llama_server", "base_url": "http://127.0.0.1:8620", "port": 8620, "state": "known"},
-      {"kind": "process", "image": "strata-poly", "port": 18081, "state": "known"}
+      {
+        "kind": "llama_server",
+        "base_url": "http://127.0.0.1:8620",
+        "port": 8620,
+        "state": "known"
+      },
+      {
+        "kind": "process",
+        "image": "strata-poly",
+        "port": 18081,
+        "state": "known"
+      }
     ],
     "grants": "none: both peers are known, so neither is asked and no stop permission exists",
     "persistence": "written to settings under peer_yield.peers, so a restart with no flags restores them and a client keeps getting the hints"
-  }
+  },
+  "cap_scope": {
+    "fact": "The memory-refusal-with-hints path has never fired on this box from a real condition. Every demonstration of it is under NEWTON_FREE_MEMORY_CAP_BYTES.",
+    "what_the_cap_is": "A QA affordance, not a product feature. It lowers the free-memory reading only, is logged as a WARN at startup, and a user running with it set is in a test, not in production.",
+    "phase15_environment_criterion": "Still open. Free RAM below the artifact size remains the criterion the cap does not satisfy, and the cap is not it: it is a way to exercise the code without the environment.",
+    "client_visibility": "GET /v1/newton/hardware and GET /v1/newton/models/fits-here now carry memory_cap_bytes, so a capped number cannot pass for a measurement (the_hardware_route_reports_the_free_memory_cap)."
+  },
+  "models_page_268_mb": {
+    "seen": "The models page rendered every model as 'Too large for this PC... RAM is not enough', with VRAM 268 MB free of 17.2 GB and RAM 268 MB free of 136.6 GB.",
+    "cause": "The cap, not a probe floor. Both readings were exactly 268,435,456 bytes because NEWTON_FREE_MEMORY_CAP_BYTES was set to 268435456 when the page read /v1/newton/hardware, and that route serves the startup reading, which newtond caps; the page divides by 1,000,000, so 256 MiB renders as 268 MB. Two different numbers would have been a floor; one identical number in both resources is the cap.",
+    "state_now": "On the uncapped daemon the same route answers memory.available_bytes 77588725760 and gpus[0].vram_free_bytes 2512388096, and fits-here returns real verdicts (fits_streaming for ids 8 and 9) instead of 'too large'.",
+    "closed_because": "Discoverable by the client: the route now says memory_cap_bytes, so the same page can label the reading as capped."
+  },
+  "orphan_note": "Scripted daemon restarts must stop the engine first or bind the child to a Job Object, exactly as the desktop app does: taskkill /F or Stop-Process -Force on newtond alone orphans llama-server, which keeps its port and its model loaded (observed: pid 50692 held 8423 and model 8 after its parent was forced down)."
 }

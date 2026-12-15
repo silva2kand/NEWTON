@@ -254,7 +254,8 @@ async fn main() -> Result<()> {
     let yielder = peer_yielder(&args, &store, probe.clone())?;
     let state = Arc::new({
         let state = AppState::new(hardware, backends, store, args.api_token.clone())
-            .with_hardware_probe(probe);
+            .with_hardware_probe(probe)
+            .with_memory_cap_bytes(free_memory_cap);
         match yielder {
             Some(yielder) => state.with_peer_yielder(Arc::new(yielder)),
             None => state,

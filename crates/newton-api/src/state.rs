@@ -640,6 +640,10 @@ pub enum FitHereContext {
 pub struct AppState {
     pub hardware: HardwareInfo,
     pub snapshot: HardwareSnapshot,
+    /// Set only by newtond's QA cap (`NEWTON_FREE_MEMORY_CAP_BYTES`). A client
+    /// that shows a fit verdict must be able to say the reading behind it is
+    /// capped, or a synthetic floor reads as "this machine has 256 MiB".
+    pub memory_cap_bytes: Option<u64>,
     /// Production reads the live machine; tests inject a fixed snapshot.
     pub hardware_probe: HardwareProbe,
     pub backends: BackendRegistry,
@@ -723,6 +727,7 @@ impl AppState {
         Self {
             hardware,
             snapshot,
+            memory_cap_bytes: None,
             hardware_probe,
             backends,
             models: Arc::new(models),
@@ -763,6 +768,13 @@ impl AppState {
     }
 
     /// Use an injected hardware probe, for tests.
+    /// The QA cap newtond applied to its readings, reported to clients so a
+    /// capped number cannot pass as a measurement.
+    pub fn with_memory_cap_bytes(mut self, cap: Option<u64>) -> Self {
+        self.memory_cap_bytes = cap;
+        self
+    }
+
     pub fn with_hardware_probe(mut self, probe: HardwareProbe) -> Self {
         self.hardware_probe = probe;
         self

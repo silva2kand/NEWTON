@@ -1299,8 +1299,12 @@ async fn health() -> Json<Value> {
     }))
 }
 
-async fn hardware(State(state): State<Arc<AppState>>) -> Json<HardwareInfo> {
-    Json(state.hardware.clone())
+async fn hardware(State(state): State<Arc<AppState>>) -> Json<Value> {
+    // The reading is the flat hardware shape a client already reads, plus the
+    // QA cap when one is set: a capped number must not pass for a measurement.
+    let mut reading = serde_json::to_value(&state.hardware).unwrap_or_else(|_| json!({}));
+    reading["memory_cap_bytes"] = json!(state.memory_cap_bytes);
+    Json(reading)
 }
 
 async fn list_backends(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1591,6 +1595,7 @@ async fn batch_fits_here(
             .unwrap_or(0),
         "free_bytes": snapshot.vram_free,
         "ram_available_bytes": snapshot.ram_available,
+        "memory_cap_bytes": state.memory_cap_bytes,
         "models": rows,
     })))
 }
@@ -2293,6 +2298,37 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A capped reading must not pass for a measurement. newtond applies the
+    /// QA cap to what it plans against, and the hardware route says so, or a
+    /// catalog page would render "256 MiB of 136.6 GB, this model is too
+    /// large" as if the machine were full.
+    #[tokio::test]
+    async fn the_hardware_route_reports_the_free_memory_cap() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("newton-routes-cap.db");
+        let build = |cap: Option<u64>| {
+            let store = ModelStore::open(&path).unwrap();
+            Arc::new(
+                AppState::new(HardwareInfo::default(), BackendRegistry::new(), store, None)
+                    .with_memory_cap_bytes(cap),
+            )
+        };
+
+        let capped = get_json(build(Some(268_435_456)), "/v1/newton/hardware").await;
+        assert_eq!(capped["memory_cap_bytes"].as_u64(), Some(268_435_456));
+        assert!(
+            capped["memory"]["total_bytes"].is_u64(),
+            "the flat reading a client already reads stays flat: {capped}"
+        );
+
+        let real = get_json(build(None), "/v1/newton/hardware").await;
+        assert!(
+            real["memory_cap_bytes"].is_null(),
+            "an uncapped reading says so: {real}"
+        );
     }
 
     #[tokio::test]

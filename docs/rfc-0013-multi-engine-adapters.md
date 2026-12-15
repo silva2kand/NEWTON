@@ -1827,6 +1827,27 @@ startup so a refusal it caused is not read as the machine being full. Planning
 refuses against the capped reading before anything is allocated, so a capped
 refusal costs nothing (`the_cap_lowers_free_readings_and_never_raises_them`).
 
+**The hint contract, stated so a client can rely on it.** `peer_yield_hints`
+is flattened onto the error object -- a sibling of `code` and `message`, not
+nested under `details` -- because a client already reads the error body and a
+second shape is a second parser. `resource` names the shortfall the hint
+answers (`vram`, `ram` or `memory`), `shortfall_bytes` carries both readings
+with one of them zero, and each `holders[]` entry carries `peer`, `port`,
+`name` and `method`. `holder.flag` appears only for a closed-list peer whose
+stop path exists (`process_stop_available_but_disabled`);
+`reported_only` means Newton will not stop that process and the user frees it
+in its own app; `peer_unreachable` means an asked peer did not answer and is
+still a candidate. A peer that was never asked and answers no TCP connect holds
+nothing and is not in the list at all.
+
+**Per-holder resource attribution is deliberately absent.** A release frees
+whatever the peer held, which may be VRAM, RAM or both, and under WDDM Newton
+cannot read per-process VRAM to tell which (the section 16 blind spot). A
+`may_free` label on each holder would be a guess with a schema behind it. What
+Newton does know is the shortfall it is answering, so `resource` is reported
+once, on the hint, and holders are unordered candidates; if the two-holder case
+ever needs ordering, the shortfall bytes are already there to compute it from.
+
 **A process nobody on the list covers can still be named.** The engine
 that holds the card on this machine is `strata-poly` behind a python front
 end, and strata is not one of the four adapters; a closed list would therefore
