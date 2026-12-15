@@ -460,6 +460,7 @@ mod peer_yield_refusal_tests {
         PeerYieldEvent {
             peer: PeerKind::LlamaServer,
             port: 8620,
+            image: None,
             method: YieldMethod::ProcessStop,
             outcome,
             failure: None,
@@ -472,6 +473,7 @@ mod peer_yield_refusal_tests {
             vram_moved: false,
             ram_moved: false,
             timed_out: false,
+            asked: true,
             detail: String::new(),
         }
     }
@@ -5297,8 +5299,12 @@ mod tests {
             Arc::new(GpuOnlyBackend(Arc::new(FlakyBackend::new())));
         let mut backends = BackendRegistry::new();
         backends.register(backend).expect("the backend registers");
+        // The peer's state is the subject here; whether its port answers is
+        // covered in peer_yield, and probing it would tie this fixture to a
+        // socket that no one is listening on.
         let yielder = crate::peer_yield::PeerEngineYielder::new(peers, probe.clone())
-            .with_transport(transport);
+            .with_transport(transport)
+            .with_known_liveness(false);
         let state = AppState::new(test_hardware(), backends, store, None)
             .with_hardware_probe(probe)
             .with_peer_yielder(Arc::new(yielder));

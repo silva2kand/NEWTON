@@ -58,6 +58,11 @@ pub enum PeerKind {
     LmStudio,
     LlamaServer,
     FreeToken,
+    /// A process the operator names by image and port. It carries no release
+    /// mechanism Newton trusts -- it is report-only -- so it is always `known`
+    /// and is never stopped. This is how the engine actually holding the card
+    /// gets onto the list when it is not one of the four above.
+    Process,
 }
 
 impl PeerKind {
@@ -67,6 +72,7 @@ impl PeerKind {
             PeerKind::LmStudio => "lmstudio",
             PeerKind::LlamaServer => "llama_server",
             PeerKind::FreeToken => "freetoken",
+            PeerKind::Process => "process",
         }
     }
 
@@ -138,6 +144,10 @@ pub struct PeerSettings {
     pub port: u16,
     pub allow_unload: bool,
     pub allow_process_stop: bool,
+    /// The process image a generic `process` peer was named with. None for the
+    /// closed-list kinds, whose image is implied by the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// What the operator allowed. A row written before this field existed has
     /// no value for it, so the permissions decide: a permission means the peer
     /// was a yielder (`yield`), no permission means it is `known`.
@@ -160,6 +170,8 @@ impl<'de> Deserialize<'de> for PeerSettings {
             allow_unload: bool,
             #[serde(default)]
             allow_process_stop: bool,
+            #[serde(default)]
+            image: Option<String>,
             #[serde(default)]
             state: Option<PeerState>,
         }
@@ -187,6 +199,7 @@ impl<'de> Deserialize<'de> for PeerSettings {
             port: row.port,
             allow_unload: row.allow_unload,
             allow_process_stop: row.allow_process_stop,
+            image: row.image,
             state,
         })
     }
@@ -202,6 +215,7 @@ impl PeerSettings {
             port,
             allow_unload: true,
             allow_process_stop: false,
+            image: None,
             state: if kind.has_graceful_unload() {
                 PeerState::Yield
             } else {
@@ -218,6 +232,23 @@ impl PeerSettings {
             port,
             allow_unload: false,
             allow_process_stop: false,
+            image: None,
+            state: PeerState::Known,
+        }
+    }
+
+    /// A process the operator named by image and port: on the list, reported
+    /// on a refusal, never asked and never stopped. There is no constructor
+    /// that makes one actionable, because Newton has no ownership check it
+    /// trusts for an arbitrary image.
+    pub fn reported_process(image: &str, port: u16) -> Self {
+        Self {
+            kind: PeerKind::Process,
+            base_url: format!("http://127.0.0.1:{port}"),
+            port,
+            allow_unload: false,
+            allow_process_stop: false,
+            image: Some(image.to_string()),
             state: PeerState::Known,
         }
     }
@@ -357,6 +388,11 @@ impl Resource {
 pub struct PeerYieldEvent {
     pub peer: PeerKind,
     pub port: u16,
+    /// The image a generic process peer was named with. Present only for
+    /// `process`, where the kind alone does not say which engine holds
+    /// memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub method: YieldMethod,
     pub outcome: YieldOutcome,
     /// Present only for `Failed`, and the reason is typed.
@@ -372,14 +408,27 @@ pub struct PeerYieldEvent {
     pub ram_moved: bool,
     /// True when the peer's release path hit the settle bound.
     pub timed_out: bool,
+    /// Whether a release was actually attempted. A known peer is reported, not
+    /// asked, so its `unreachable` means "not there", not "did not answer" --
+    /// the hint layer reads this to keep a stopped engine out of the holders.
+    #[serde(default)]
+    pub asked: bool,
     pub detail: String,
 }
 
 impl PeerYieldEvent {
+    /// The name a refusal shows: the image for a generic process peer, the
+    /// kind for the closed-list peers whose image the kind already implies.
+    pub fn display_name(&self) -> String {
+        self.image
+            .clone()
+            .unwrap_or_else(|| self.peer.as_str().to_string())
+    }
+
     pub fn row_line(&self) -> String {
         format!(
             "peer_yield: {} :{} {} {} (vram {}->{} MiB moved={}, ram {}->{} MiB moved={}, timed_out={}){}",
-            self.peer.as_str(),
+            self.display_name(),
             self.port,
             match self.method {
                 YieldMethod::ApiUnload => "api_unload",
@@ -413,7 +462,13 @@ impl PeerYieldEvent {
             YieldOutcome::Declined => Some(match &self.failure {
                 Some(PeerError::UnsupportedPlatform) => format!(
                     "{} on port {} may be holding {}: process stop is not supported on this platform, so it has to be freed manually",
-                    self.peer.as_str(),
+                    self.display_name(),
+                    self.port,
+                    what
+                ),
+                _ if self.peer == PeerKind::Process => format!(
+                    "{} on port {} may be holding {}: Newton only reports this process, it never stops it -- free it in its own app",
+                    self.display_name(),
                     self.port,
                     what
                 ),
@@ -427,7 +482,7 @@ impl PeerYieldEvent {
             }),
             YieldOutcome::Failed => Some(format!(
                 "{} on port {} could not be released ({}) while holding {}",
-                self.peer.as_str(),
+                self.display_name(),
                 self.port,
                 self.failure
                     .as_ref()
@@ -437,12 +492,12 @@ impl PeerYieldEvent {
             )),
             YieldOutcome::NothingToUnload => Some(format!(
                 "{} on port {} had nothing loaded",
-                self.peer.as_str(),
+                self.display_name(),
                 self.port
             )),
             YieldOutcome::Unreachable => Some(format!(
                 "{} on port {} did not answer",
-                self.peer.as_str(),
+                self.display_name(),
                 self.port
             )),
             YieldOutcome::Unloaded => None,
@@ -556,6 +611,9 @@ impl YieldReport {
             .iter()
             .filter_map(|event| {
                 let (method, flag) = match (event.outcome, event.peer) {
+                    (YieldOutcome::Declined, peer) if peer == PeerKind::Process => {
+                        ("reported_only", None)
+                    }
                     (YieldOutcome::Declined, peer) => {
                         if peer.has_graceful_unload() {
                             ("unload_available_but_disabled", None)
@@ -571,6 +629,11 @@ impl YieldReport {
                         }
                     }
                     (YieldOutcome::Failed, _) => ("attempt_failed", None),
+                    // A peer that was never asked and does not answer holds
+                    // nothing Newton can name: a stopped engine is not a
+                    // holder, and offering it would give a client a button
+                    // for a process that is already gone. The row keeps it.
+                    (YieldOutcome::Unreachable, _) if !event.asked => return None,
                     (YieldOutcome::Unreachable, _) => ("peer_unreachable", None),
                     // It answered and holds nothing, or it released already.
                     (YieldOutcome::NothingToUnload, _) | (YieldOutcome::Unloaded, _) => {
@@ -580,7 +643,9 @@ impl YieldReport {
                 let mut holder = serde_json::json!({
                     "peer": event.peer.as_str(),
                     "port": event.port,
-                    "name": event.peer.process_image(),
+                    "name": event.image.clone().or_else(|| {
+                        event.peer.process_image().map(str::to_string)
+                    }),
                     "method": method,
                 });
                 if let Some(flag) = flag {
@@ -785,6 +850,9 @@ pub struct PeerEngineYielder {
     /// Windows-only in v1. Held as a field so the decline branch is testable
     /// on any platform rather than only where it fires.
     platform_supports_process_stop: bool,
+    /// Whether a known peer's port is probed before it is named as a holder.
+    /// A field so a test can keep a known peer on a port it does not own.
+    check_known_liveness: bool,
     /// How long a release and the poll after it may take. A field so tests do
     /// not spend the production bound.
     settle: Duration,
@@ -805,6 +873,7 @@ impl PeerEngineYielder {
             transport: Arc::new(HttpTransport::new()),
             probe,
             platform_supports_process_stop: platform_supports_process_stop(),
+            check_known_liveness: true,
             settle: PEER_SETTLE,
         }
     }
@@ -819,6 +888,13 @@ impl PeerEngineYielder {
         self
     }
 
+    /// Test-only: keep a known peer listed even when nothing listens on its
+    /// port, for the tests that assert the report shape rather than liveness.
+    pub fn with_known_liveness(mut self, check: bool) -> Self {
+        self.check_known_liveness = check;
+        self
+    }
+
     /// Test-only: pretend this platform cannot stop processes.
     pub fn with_process_stop_support(mut self, supported: bool) -> Self {
         self.platform_supports_process_stop = supported;
@@ -827,6 +903,20 @@ impl PeerEngineYielder {
 
     pub fn peers(&self) -> &[PeerSettings] {
         &self.peers
+    }
+
+    /// Whether anything accepts a connection on the port. Bounded so a
+    /// firewalled port cannot hold an admission.
+    async fn port_open(&self, port: u16) -> bool {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect(address)
+            )
+            .await,
+            Ok(Ok(_))
+        )
     }
 
     async fn free_memory(&self) -> Option<(u64, u64)> {
@@ -877,6 +967,7 @@ impl PeerEngineYielder {
             let event = PeerYieldEvent {
                 peer: peer.kind,
                 port: peer.port,
+                image: peer.image.clone(),
                 method: if peer.kind.has_graceful_unload() {
                     YieldMethod::ApiUnload
                 } else {
@@ -893,6 +984,7 @@ impl PeerEngineYielder {
                 vram_moved: free_after.0 > free_before.0,
                 ram_moved: free_after.1 > free_before.1,
                 timed_out,
+                asked: peer.state == PeerState::Yield,
                 detail,
             };
             report.events.push(event);
@@ -915,7 +1007,25 @@ impl PeerEngineYielder {
     ) -> (YieldOutcome, Option<PeerError>, String, bool) {
         // A known peer is named, never asked. The refusal it makes possible
         // comes with a hint that names the flag which would let Newton ask.
+        // A port with no listener holds nothing, so a known peer is only a
+        // candidate holder while something accepts a connection there.
+        // Naming a stopped engine in the hints would offer a button for a
+        // process that is already gone. The probe is a TCP connect, not the
+        // peer's API: a peer that is up but refusing requests still holds
+        // memory, and it must still be named.
         if peer.state != PeerState::Yield {
+            if self.check_known_liveness && !self.port_open(peer.port).await {
+                return (
+                    YieldOutcome::Unreachable,
+                    None,
+                    format!(
+                        "read-only peer ({}): nothing is listening on port {}",
+                        peer.state.as_str(),
+                        peer.port
+                    ),
+                    false,
+                );
+            }
             return (
                 YieldOutcome::Declined,
                 None,
@@ -949,6 +1059,12 @@ impl PeerEngineYielder {
                 }
                 self.lmstudio_unload(peer).await
             }
+            PeerKind::Process => (
+                YieldOutcome::Declined,
+                None,
+                "a reported process peer has no release path Newton will use".into(),
+                false,
+            ),
             PeerKind::LlamaServer | PeerKind::FreeToken => {
                 if !self.platform_supports_process_stop {
                     return (
@@ -1335,6 +1451,7 @@ mod tests {
             port: 8423,
             allow_unload: false,
             allow_process_stop: false,
+            image: None,
             state: PeerState::Known,
         };
         if allow_stop {
@@ -1453,7 +1570,8 @@ mod tests {
         let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::with_models(&[], true);
         let yielder = PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram))
-            .with_transport(transport.clone());
+            .with_transport(transport.clone())
+            .with_known_liveness(false);
 
         let report = yielder
             .yield_for(Shortfall {
@@ -1611,13 +1729,98 @@ mod tests {
         assert!(hints[0].contains("HTTP 500"), "{hints:?}");
     }
 
+    /// A generic process peer puts the engine that is actually holding the card
+    /// on the list without giving Newton any way to stop it: the hint names the
+    /// image and offers no flag, because no permission makes a stop of an
+    /// arbitrary image safe.
+    #[tokio::test]
+    async fn a_generic_process_peer_is_named_by_its_image_and_never_stopped() {
+        let vram = Arc::new(AtomicU64::new(544));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::free();
+        let peer = PeerSettings::reported_process("strata-poly", 18081);
+        assert_eq!(peer.kind, PeerKind::Process);
+        assert_eq!(peer.state, PeerState::Known);
+        assert!(!peer.is_actionable(), "a reported process is never asked");
+        let yielder = PeerEngineYielder::new(vec![peer], probe(vram, ram))
+            .with_transport(transport.clone())
+            .with_known_liveness(false);
+
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 12 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+
+        assert!(transport.calls().is_empty(), "nothing is asked of it");
+        assert_eq!(report.events[0].outcome, YieldOutcome::Declined);
+        assert_eq!(report.events[0].image.as_deref(), Some("strata-poly"));
+        let hints = report.refusal_hints_json().expect("a holder is named");
+        assert_eq!(hints["holders"][0]["name"], "strata-poly");
+        assert_eq!(hints["holders"][0]["port"], 18081);
+        assert_eq!(hints["holders"][0]["method"], "reported_only");
+        assert!(hints["holders"][0].get("flag").is_none(), "{hints}");
+        let lines = report.refusal_hints();
+        assert!(lines[0].contains("strata-poly"), "{lines:?}");
+        assert!(lines[0].contains("never stops it"), "{lines:?}");
+    }
+
+    /// A configured peer with nothing listening holds nothing: the row keeps
+    /// the attempt, and the hints do not offer a button for a process that is
+    /// already gone.
+    #[tokio::test]
+    async fn a_peer_with_nothing_listening_is_in_the_row_but_not_the_hints() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a listening socket");
+        let live_port = live.local_addr().expect("an address").port();
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a second socket");
+        let dead_port = dead.local_addr().expect("an address").port();
+        drop(dead);
+
+        let vram = Arc::new(AtomicU64::new(544));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::free();
+        let yielder = PeerEngineYielder::new(
+            vec![
+                PeerSettings::reported_process("live-engine", live_port),
+                PeerSettings::reported_process("gone-engine", dead_port),
+            ],
+            probe(vram, ram),
+        )
+        .with_transport(transport);
+
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 12 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+
+        assert_eq!(report.events.len(), 2, "the dead peer stays in the row");
+        assert_eq!(report.events[0].outcome, YieldOutcome::Declined);
+        assert_eq!(report.events[1].outcome, YieldOutcome::Unreachable);
+        let hints = report.refusal_hints_json().expect("the live peer is a holder");
+        let names: Vec<&str> = hints["holders"]
+            .as_array()
+            .expect("holders")
+            .iter()
+            .filter_map(|holder| holder["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["live-engine"], "{hints}");
+    }
     #[tokio::test]
     async fn a_declined_peer_is_never_asked_and_the_refusal_names_its_flag() {
         let vram = Arc::new(AtomicU64::new(1024));
         let ram = Arc::new(AtomicU64::new(4096));
         let transport = FakeTransport::free();
         let yielder =
-            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram)).with_transport(transport.clone());
+            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram))
+                .with_transport(transport.clone())
+                .with_known_liveness(false);
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 6 << 30,
@@ -1638,7 +1841,9 @@ mod tests {
         let ram = Arc::new(AtomicU64::new(1024));
         let transport = FakeTransport::free();
         let yielder =
-            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram)).with_transport(transport);
+            PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram))
+                .with_transport(transport)
+                .with_known_liveness(false);
         let report = yielder
             .yield_for(Shortfall {
                 vram_bytes: 0,
@@ -1927,6 +2132,7 @@ mod tests {
             events: vec![PeerYieldEvent {
                 peer: PeerKind::Ollama,
                 port: 11434,
+                image: None,
                 method: YieldMethod::ApiUnload,
                 outcome: YieldOutcome::Failed,
                 failure: Some(PeerError::HttpError { status: 500 }),
@@ -1939,6 +2145,7 @@ mod tests {
                 vram_moved: false,
                 ram_moved: false,
                 timed_out: false,
+                asked: true,
                 detail: "unload qwen3:32b: HTTP 500".into(),
             }],
         };

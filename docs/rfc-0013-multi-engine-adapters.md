@@ -1139,6 +1139,14 @@ because the engine's flags do not mean what they say:
   `probe_harness_stall_returns_prefill_stalled` (a scripted engine that
   emits `READY` then silence; the harness returns `prefill_stalled`
   within the 120 s cap, never hangs).
+- **A spawned child that inherits stdout keeps the pipe open.** Two hangs
+  came from exactly that: `deploy.cmd`'s detached API child, and
+  `build.cmd test --release 2>&1 | grep ...`, where a test's engine child
+  held the write end so the pipeline never saw EOF -- the suite itself
+  finished in 49 s; the pipeline sat for 90 minutes. A harness that spawns
+  a long-lived process gives it stdin and stdout on NUL (or a file),
+  closes inherited handles before exec, and never treats a pipeline as a
+  completion signal.
 
 ## 13. Addendum: refusal policy and refusal measurement (2026-12-14, amended same day)
 
@@ -1809,6 +1817,30 @@ tested across a restart
 `deploy.cmd` restart would quietly turn the feature off, or turn a stop
 permission into a decline.
 
+**A process nobody on the list covers can still be named.** The engine
+that holds the card on this machine is `strata-poly` behind a python front
+end, and strata is not one of the four adapters; a closed list would therefore
+have made `peer_yield_hints` name every holder except the real one.
+`--peer-process <image>=<port>` puts such a process on the list as `known`: the
+image and the port are persisted with the peer and carried into the event and
+the hint payload, the hint method is `reported_only`, and no flag is offered,
+because Newton has no ownership check it trusts for an arbitrary image and will
+not stop one. The image is stored rather than implied by the kind, or a restart
+would leave a holder with no name
+(`a_generic_process_peer_is_named_by_its_image_and_never_stopped`,
+`a_generic_process_peer_is_listed_and_its_image_survives_a_restart`).
+
+**A configured peer with nothing listening is not a holder.** A known peer is
+probed with a TCP connect to its port, bounded at 400 ms, before it is named as
+a holder: a stopped engine holds nothing, and offering it would hand a client a
+button for a process that is already gone. The probe is a connect, not the
+peer's API -- a peer that is up but refusing requests still holds memory and
+must still be named. The event records whether the peer was `asked`, so the
+hint layer can tell "did not answer" (an asked peer, still a candidate) from
+"not there" (a reported peer): the first stays in the holders as
+`peer_unreachable`, the second is dropped from the hints and kept in the row
+(`a_peer_with_nothing_listening_is_in_the_row_but_not_the_hints`).
+
 **The four adapters.** Ollama: `GET /api/ps` lists what is loaded,
 `POST /api/chat` with an empty message list and `keep_alive: 0` releases each
 model, and the yielder waits for `/api/ps` to empty within the bound. LM
@@ -1821,7 +1853,10 @@ the memory. Under WDDM those readings return N/A or zero for processes that
 genuinely hold it, which is the blind spot section 16 documents for
 `wddm_spill_detected`. A peer is whatever answers on its configured endpoint.
 
-**Tests.** Nineteen in `peer_yield` and six in newtond: the replacement
+**Tests.** Twenty-nine in `peer_yield` with the state refusal pair, and
+nine in newtond. The generic process peer is named by its image with no
+flag offered; a live known peer stays a holder while a dead one is dropped
+from the hints and kept in the row; then the replacement
 over-ask, the RAM shortfall and its release-without-vram-movement, the Ollama
 unload sequence with both readings, an idle peer as `NothingToUnload`, a
 release that moves nothing, a failed unload kept out of `released` and

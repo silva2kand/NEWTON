@@ -62,6 +62,10 @@ struct Args {
     peer_lmstudio: Option<String>,
     peer_llama_server: Option<String>,
     peer_freetoken: Option<String>,
+    /// A process nobody on the closed list covers, named as `<image>=<port>`.
+    /// It is reported only: Newton names it in a refusal and never stops an
+    /// image it has no ownership check for.
+    peer_process: Vec<String>,
     yield_ollama: Option<String>,
     yield_lmstudio: Option<String>,
     yield_llama_server: Option<String>,
@@ -99,6 +103,7 @@ impl Default for Args {
             peer_lmstudio: None,
             peer_llama_server: None,
             peer_freetoken: None,
+            peer_process: Vec::new(),
             yield_ollama: None,
             yield_lmstudio: None,
             yield_llama_server: None,
@@ -324,6 +329,7 @@ fn peer_yielder(
             PeerKind::LmStudio => "lmstudio",
             PeerKind::LlamaServer => "llama-server",
             PeerKind::FreeToken => "freetoken",
+            PeerKind::Process => "process",
         }
     }
 
@@ -380,6 +386,22 @@ fn peer_yielder(
         Ok(Some(settings))
     }
 
+    fn process_peer(spec: &str) -> Result<PeerSettings> {
+        let Some((image, port)) = spec.split_once('=') else {
+            bail!(
+                "--peer-process needs <image>=<port>, for example                  --peer-process strata-poly=18081"
+            );
+        };
+        let image = image.trim();
+        if image.is_empty() {
+            bail!("--peer-process {spec}: the image name before '=' is empty");
+        }
+        let port: u16 = port.trim().parse().with_context(|| {
+            format!("--peer-process {spec}: the port after '=' must be a number")
+        })?;
+        Ok(PeerSettings::reported_process(image, port))
+    }
+
     let mut peers: Vec<PeerSettings> = Vec::new();
     for candidate in [
         settings(
@@ -416,6 +438,9 @@ fn peer_yielder(
     {
         peers.push(candidate);
     }
+    for spec in &args.peer_process {
+        peers.push(process_peer(spec)?);
+    }
 
     // Flags win; the row is what a previous run persisted, so the setting
     // survives a deploy that restarts newtond with no flags.
@@ -441,7 +466,7 @@ fn peer_yielder(
     tracing::info!(
         peers = ?peers
             .iter()
-            .map(|peer| (peer.kind.as_str(), peer.state.as_str()))
+            .map(|peer| (peer.kind.as_str(), peer.image.as_deref(), peer.state.as_str()))
             .collect::<Vec<_>>(),
         process_stop = args.yield_allow_process_stop,
         "peer engines configured (known peers are reported, never asked)"
@@ -466,6 +491,13 @@ fn parse_args() -> Result<Args> {
                 } else {
                     eprintln!("warning: --api-token is no longer supported; set NEWTON_API_TOKEN instead");
                 }
+            }
+            "--peer-process" => {
+                args.peer_process.push(
+                    iterator
+                        .next()
+                        .context("--peer-process needs <image>=<port>")?,
+                );
             }
             "--peer-ollama" => {
                 args.peer_ollama = Some(iterator.next().context("--peer-ollama needs a base URL")?);
@@ -664,6 +696,8 @@ fn print_help() {
            --profile <NAME>       performance, balanced or capacity\n\
            --variant <ID>         registry variant to load (for example variant_1_abliterated)\n\
            --peer-<kind> <URL>    a peer engine Newton only reports (kind: ollama, lmstudio, llama-server, freetoken)\n\
+           --peer-process <IMAGE>=<PORT>\n\
+                                report a process Newton only names and never stops (for example strata-poly=18081)\n\
            --yield-<kind> <URL>   ask that peer to release memory on a refusal\n\
            --yield-allow-process-stop  let Newton stop a process peer (Windows; alias --peer-allow-stop)\n\
            --help                 show this help\n\n\
@@ -753,6 +787,50 @@ mod peer_yield_args {
         let dir = std::path::PathBuf::from("target").join("test-tmp");
         std::fs::create_dir_all(&dir).ok();
         dir.join(name)
+    }
+
+    #[test]
+    fn a_generic_process_peer_is_listed_and_its_image_survives_a_restart() {
+        // The engine holding the card need not be one of the closed-list
+        // kinds: --peer-process names it by image and port, and Newton only
+        // reports it. The image is part of the persisted row, or a restart
+        // would leave a holder with no name.
+        let path = db_path("newton-yield-args-8.db");
+        let _ = std::fs::remove_file(&path);
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        {
+            let store = ModelStore::open(&path).unwrap();
+            let mut configured = args();
+            configured.peer_process = vec!["strata-poly=18081".into()];
+            let yielder = peer_yielder(&configured, &store, probe.clone())
+                .expect("a reported process is not a startup error")
+                .expect("the peer is on the list");
+            let peer = &yielder.peers()[0];
+            assert_eq!(peer.kind, newton_api::peer_yield::PeerKind::Process);
+            assert_eq!(peer.image.as_deref(), Some("strata-poly"));
+            assert_eq!(peer.port, 18081);
+            assert_eq!(peer.state, newton_api::peer_yield::PeerState::Known);
+            assert!(peer.is_reported());
+            assert!(!peer.is_actionable(), "it is reported, never asked");
+        }
+        let store = ModelStore::open(&path).unwrap();
+        let yielder = peer_yielder(&args(), &store, probe)
+            .unwrap()
+            .expect("the setting survives the restart");
+        assert_eq!(yielder.peers()[0].image.as_deref(), Some("strata-poly"));
+        assert_eq!(yielder.peers()[0].port, 18081);
+    }
+
+    #[test]
+    fn a_generic_process_peer_without_a_port_refuses_at_startup() {
+        let mut args = args();
+        args.peer_process = vec!["strata-poly".into()];
+        let store = ModelStore::open(db_path("newton-yield-args-9.db")).unwrap();
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        let error = peer_yielder(&args, &store, probe).unwrap_err().to_string();
+        assert!(error.contains("<image>=<port>"), "{error}");
     }
 
     #[test]
