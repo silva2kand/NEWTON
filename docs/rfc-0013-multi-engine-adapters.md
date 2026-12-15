@@ -1862,6 +1862,20 @@ so an uncapped machine is untouched (4.53 + 2.2 GiB of release is still below
 `gpu_layers=2, claim 1.74 GiB`
 (`a_replacement_projection_cannot_grow_past_the_ceiling`).
 
+The clamp holds in the third regime too: when the raw reading is *below* the
+ceiling (2.0 GiB actual, 3.5 GiB cap) the release still lands under the cap, so
+the planner sees the ceiling rather than the raw reading. That can under-credit
+-- the card would have had room the planner declines to use -- which is the
+right direction for a safety clamp and the reason to state it rather than
+leave it to arithmetic.
+
+The credit is **nominal, not measured**: it is the replaced model's recorded
+claim, not what the driver will actually return, because under WDDM there is no
+per-process VRAM reading to ask (the section 16 blind spot). A claim inflated by
+an older bug over-credits until that model unloads; a restart clears it. The
+exact version would need a measured release, which this platform cannot give,
+so the nominal claim is the honest ceiling on the credit.
+
 **Split placement is a product behaviour, not a QA toggle tied to the cap.**
 `NEWTON_ALLOW_SPLIT_PLACEMENT` says: a chat-driven load that would otherwise be
 refused for want of a full placement plans the split the ungated path would
