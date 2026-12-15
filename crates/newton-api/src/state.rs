@@ -425,14 +425,38 @@ fn is_memory_refusal(code: &str) -> bool {
 }
 
 /// What a planning refusal says is missing, in the shape the yielder takes.
-/// None when the refusal carries no arithmetic to stand on, so no peer is
-/// named on a guess.
+/// The resource matters: a RAM refusal that asked only about VRAM would name a
+/// peer for the wrong memory, and a release of VRAM would not count as a
+/// release. None when the refusal carries no arithmetic to stand on, so no
+/// peer is named on a guess.
 fn planning_shortfall(
+    code: &str,
     details: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Option<crate::peer_yield::Shortfall> {
-    let required = details.get("required_bytes")?.as_u64()?;
-    let available = details.get("available_bytes")?.as_u64()?;
-    let shortfall = crate::peer_yield::shortfall_for((required, 0), (available, 0));
+    use crate::peer_yield::shortfall_for;
+    let shortfall = match code {
+        "insufficient_ram" => {
+            let required = details.get("required_bytes")?.as_u64()?;
+            let available = details.get("available_bytes")?.as_u64()?;
+            shortfall_for((0, required), (0, available))
+        }
+        "insufficient_resources" => {
+            let required = (
+                details.get("required_vram_bytes")?.as_u64()?,
+                details.get("required_ram_bytes")?.as_u64()?,
+            );
+            let available = (
+                details.get("available_vram_bytes")?.as_u64()?,
+                details.get("available_ram_bytes")?.as_u64()?,
+            );
+            shortfall_for(required, available)
+        }
+        _ => {
+            let required = details.get("required_bytes")?.as_u64()?;
+            let available = details.get("available_bytes")?.as_u64()?;
+            shortfall_for((required, 0), (available, 0))
+        }
+    };
     shortfall.needs_yield().then_some(shortfall)
 }
 
@@ -454,6 +478,32 @@ mod peer_yield_refusal_tests {
             sufficient: false,
             events: vec![event],
         })
+    }
+
+    /// A RAM refusal must ask for RAM. Asking only about VRAM would name a
+    /// peer for the wrong memory, and a VRAM release would not count.
+    #[test]
+    fn a_ram_refusal_asks_for_ram_and_a_refusal_with_no_numbers_asks_nobody() {
+        let details = std::collections::BTreeMap::from([
+            ("required_bytes".to_string(), json!(13523u64 << 20)),
+            ("available_bytes".to_string(), json!(217u64 << 20)),
+        ]);
+        let shortfall =
+            planning_shortfall("insufficient_ram", &details).expect("a RAM shortfall");
+        assert_eq!(shortfall.vram_bytes, 0);
+        assert_eq!(shortfall.ram_bytes, (13523 - 217) << 20);
+        assert!(shortfall.needs_yield());
+
+        let shortfall =
+            planning_shortfall("insufficient_vram", &details).expect("a VRAM shortfall");
+        assert_eq!(shortfall.vram_bytes, (13523 - 217) << 20);
+        assert_eq!(shortfall.ram_bytes, 0);
+
+        // No arithmetic, no guess: the sentence alone names no peer.
+        assert!(
+            planning_shortfall("insufficient_ram", &Default::default()).is_none(),
+            "a refusal with no bytes must not invent a shortfall"
+        );
     }
 
     fn event(outcome: YieldOutcome) -> PeerYieldEvent {
@@ -3329,7 +3379,7 @@ impl AppState {
                     if !asked_peers && is_memory_refusal(&api_error.code) {
                         asked_peers = true;
                         if let Some(yielder) = self.peer_yielder.clone() {
-                            if let Some(shortfall) = planning_shortfall(&api_error.details) {
+                            if let Some(shortfall) = planning_shortfall(&api_error.code, &api_error.details) {
                                 let report = yielder.yield_for(shortfall).await;
                                 peer_yield_lines = report.row_warnings();
                                 let freed = !report.released().is_empty();

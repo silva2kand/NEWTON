@@ -200,6 +200,25 @@ fn fit_details(fit: &VramFit, error_kind: &str) -> Vec<(String, serde_json::Valu
         ("context_tokens".to_string(), json!(fit.context_tokens)),
     ]
 }
+
+/// The arithmetic a memory refusal carries: what was needed, what there was,
+/// and which resource. A caller that only has the sentence cannot say who
+/// holds the memory or which peer could free it.
+fn memory_details(kind: &str, required: u64, available: u64) -> Vec<(String, serde_json::Value)> {
+    vec![
+        ("error_kind".to_string(), json!("out_of_memory")),
+        ("refusal_kind".to_string(), json!(kind)),
+        ("required_bytes".to_string(), json!(required)),
+        ("available_bytes".to_string(), json!(available)),
+    ]
+}
+
+/// The same, without the byte pair: `insufficient_resources` carries VRAM and
+/// RAM separately, so only the kind is shared.
+fn memory_details_kind(kind: &str) -> Vec<(String, serde_json::Value)> {
+    vec![("refusal_kind".to_string(), json!(kind))]
+}
+
 impl From<ScheduleError> for ApiError {
     fn from(error: ScheduleError) -> Self {
         match error {
@@ -223,7 +242,7 @@ impl From<ScheduleError> for ApiError {
                     available / (1024 * 1024)
                 ),
             )
-            .with_details([("error_kind".into(), json!("out_of_memory"))]),
+            .with_details(memory_details("insufficient_vram", required, available)),
             ScheduleError::VramFitExceeded(fit) => Self::new(
                 StatusCode::CONFLICT,
                 "insufficient_vram",
@@ -276,7 +295,7 @@ impl From<ScheduleError> for ApiError {
                     available / (1024 * 1024)
                 ),
             )
-            .with_details([("error_kind".into(), json!("out_of_memory"))]),
+            .with_details(memory_details("insufficient_ram", required, available)),
             ScheduleError::InsufficientResources {
                 required,
                 available,
@@ -291,7 +310,21 @@ impl From<ScheduleError> for ApiError {
                     available.ram_bytes / (1024 * 1024)
                 ),
             )
-            .with_details([("error_kind".into(), json!("out_of_memory"))]),
+            .with_details(
+                vec![
+                    ("error_kind".to_string(), json!("out_of_memory")),
+                    ("required_vram_bytes".to_string(), json!(required.vram_bytes)),
+                    (
+                        "available_vram_bytes".to_string(),
+                        json!(available.vram_bytes),
+                    ),
+                    ("required_ram_bytes".to_string(), json!(required.ram_bytes)),
+                    ("available_ram_bytes".to_string(), json!(available.ram_bytes)),
+                ]
+                .into_iter()
+                .chain(memory_details_kind("insufficient_resources"))
+                .collect::<Vec<(String, serde_json::Value)>>(),
+            ),
             ScheduleError::Internal(message) => Self::internal(message),
         }
     }

@@ -1,0 +1,119 @@
+{
+  "record": "peer_yield_hints live demo",
+  "date": "2026-12-15",
+  "purpose": "Prove on the live daemon that a memory refusal carries the structured peer_yield_hints a router's 'unload <peer> and retry' button reads, with the engine that actually holds the card named and the dead peer filtered out.",
+  "daemon": {
+    "binary": "target/release/newtond.exe",
+    "built": "2026-12-15T09:59:13Z",
+    "commit_under_test": "b72d12c (generic process peer) plus the error-detail and per-resource shortfall fixes in the same session",
+    "command": "newtond --llama-server tools\\llama.cpp\\b12977-cuda-12.4\\llama-server.exe --llama-cuda --llama-port 8423 --profile performance --llama-no-thinking --peer-llama-server http://127.0.0.1:8620 --peer-process strata-poly=18081",
+    "launched_by": "a detached Start-Process from this session; the desktop app normally spawns it and binds the child to a Job Object",
+    "logged_peers": "peers=[(\"llama_server\", None, \"known\"), (\"process\", Some(\"strata-poly\"), \"known\")] process_stop=false"
+  },
+  "method": {
+    "why_a_cap": "This machine has 127 GiB of RAM, so a VRAM shortfall is planned as a CPU-only layout instead of refusing: loading model 8 (Qwen4-35B-A3B-Uncensored@IQ2_XS, 12.9 GB) at 2,445,279,232 bytes free VRAM returned HTTP 200 in 11.3 s with the log line 'no GPU layers fit; using CPU'. No refusal means no hints, so the payload could not appear from a normal load on this box.",
+    "cap": "NEWTON_FREE_MEMORY_CAP_BYTES=268435456, which lowers the free-memory readings the planner sees (never raises them) and is logged as a WARN at startup: 'free-memory readings are capped by NEWTON_FREE_MEMORY_CAP_BYTES; a refused load may be this cap and not the machine cap=268435456'.",
+    "request": "POST /v1/newton/load {\"model_id\": 8}",
+    "cost": "Planning refused before anything was allocated, so the capped refusal touched no memory and spawned no engine."
+  },
+  "refusal": {
+    "at": "2026-12-15T10:02:3xZ",
+    "status": 409,
+    "code": "insufficient_ram",
+    "message": "not enough free RAM: need 13523 MiB, have 217 MiB",
+    "required_bytes": 13952457215,
+    "available_bytes": 228170137,
+    "error_kind": "out_of_memory",
+    "refusal_kind": "insufficient_ram",
+    "peer_yield_hints": {
+      "resource": "ram",
+      "shortfall_bytes": {
+        "vram": 0,
+        "ram": 13952457215
+      },
+      "holders": [
+        {
+          "peer": "process",
+          "port": 18081,
+          "name": "strata-poly",
+          "method": "reported_only"
+        }
+      ]
+    },
+    "holder_note": "No flag is offered for this holder on purpose: Newton has no ownership check it trusts for an arbitrary image, so --peer-process is report-only and the client must free the engine in its own app.",
+    "row": {
+      "resource": "RAM",
+      "needed_ram_bytes": 13952457215,
+      "released": [],
+      "declined": ["process"],
+      "failed": [],
+      "events": [
+        {
+          "peer": "llama_server",
+          "port": 8620,
+          "outcome": "unreachable",
+          "asked": false,
+          "detail": "read-only peer (known): nothing is listening on port 8620",
+          "kept_in": "the row only; filtered out of holders"
+        },
+        {
+          "peer": "process",
+          "port": 18081,
+          "image": "strata-poly",
+          "outcome": "declined",
+          "asked": false,
+          "detail": "read-only peer (known): no release is attempted"
+        }
+      ]
+    },
+    "hint_lines": [
+      "llama_server on port 8620 did not answer",
+      "strata-poly on port 18081 may be holding RAM: Newton only reports this process, it never stops it -- free it in its own app"
+    ]
+  },
+  "defects_the_demo_found": [
+    {
+      "defect": "insufficient_ram and insufficient_resources refusals carried no arithmetic, only error_kind, so planning_shortfall had nothing to stand on and the gate named no peer. Only VramFitExceeded carried required/available bytes, which is why the VRAM test passed while the RAM path silently skipped the peer check.",
+      "fix": "error.rs memory_details(): every memory refusal now carries refusal_kind plus required_bytes/available_bytes, and insufficient_resources carries the VRAM and RAM pairs.",
+      "first_observed": "the same capped refusal returned 409 with no peer_yield, peer_yield_hints or hint lines at all (HTTP 409 in 0.163 s)"
+    },
+    {
+      "defect": "planning_shortfall assumed VRAM: it always built shortfall_for((required, 0), (available, 0)), so a RAM refusal would have been treated as a VRAM shortfall and a VRAM release would have counted as a fix for a RAM claim.",
+      "fix": "planning_shortfall takes the error code and derives the deficit per resource, with a test for the RAM shape, the VRAM shape, and the no-numbers case naming nobody (a_ram_refusal_asks_for_ram_and_a_refusal_with_no_numbers_asks_nobody)."
+    },
+    {
+      "defect": "planned as observation, not a bug: at 127 GiB RAM the planner prefers a CPU layout over a refusal, so a VRAM-heavy model loads slowly on CPU instead of failing. That is the machine's economics, but it means the hints are rare in normal use on this box.",
+      "fix": "NEWTON_FREE_MEMORY_CAP_BYTES, a QA knob that lowers the reading so the refusal (and the button's payload) can be reproduced; logged at startup and capped, never raised (the_cap_lowers_free_readings_and_never_raises_them)."
+    },
+    {
+      "defect": "operational, from this session: newtond killed with Stop-Process -Force leaves its llama-server child alive, because a forced kill gives it no chance to shut the engine down and my launcher did not bind it to a Job Object. The orphan (pid 50692) kept port 8423 and model 8 loaded, and the next daemon's load was refused with insufficient_vram against the ghost engine.",
+      "fix": "recovered by killing the orphan (8423 free again); the desktop app binds the child to a Job Object precisely so this cannot happen, and a scripted restart of the daemon must do the same or stop the engine first."
+    }
+  ],
+  "restored_state": {
+    "at": "2026-12-15T10:04:30Z",
+    "daemon": "target/release/newtond.exe, no cap, --model Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf, peers restored from the settings row",
+    "model_loaded": "Nanbeige_Uncensored_Bf16, llama.cpp, gpu_layers=0 (no GPU layers fit; using CPU), context_length=65536, reservation=res-1",
+    "engine": "llama-server pid 15928, -m Nanbeige4.3-3B-Uncensored-Q4_K_M.gguf -ngl 0 -c 65536 -t 8",
+    "chat": "POST /v1/chat/completions model Nanbeige_Uncensored_Bf16 'say ok' -> HTTP 200 in 5.07 s, finish_reason length at max_tokens 16, content 'OK! 👍 How can I help you today?...'",
+    "gpu_mib": {
+      "used_total": 16025,
+      "total": 16384,
+      "free": 359,
+      "holders": [
+        "strata-poly 11460 (qwen4-UD-IQ2_XS via python server on 18081)",
+        "hermes smolvlm2 llama-server 2323 (pid 39488, port 8448)",
+        "Newton llama-server 2237 (pid 15928, Nanbeige, port 8423, -ngl 0)"
+      ]
+    },
+    "port_8620": "free: the Hermes engine is not running, so the configured llama_server peer is listed as unreachable and kept out of holders"
+  },
+  "standing_configuration": {
+    "peers": [
+      {"kind": "llama_server", "base_url": "http://127.0.0.1:8620", "port": 8620, "state": "known"},
+      {"kind": "process", "image": "strata-poly", "port": 18081, "state": "known"}
+    ],
+    "grants": "none: both peers are known, so neither is asked and no stop permission exists",
+    "persistence": "written to settings under peer_yield.peers, so a restart with no flags restores them and a client keeps getting the hints"
+  }
+}
