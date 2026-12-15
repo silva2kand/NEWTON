@@ -1668,6 +1668,18 @@ impl AppState {
         }
     }
 
+    /// Drop a generation from the active set whether or not this run still
+    /// owns the row. A run that loses the terminal race -- the resolver says
+    /// another path already claimed it -- must still stop blocking model
+    /// switches: an entry that outlives its run answers every later request
+    /// with `model_switch_in_progress` and never clears.
+    pub(crate) fn forget_generation(&self, outcome_id: i64) {
+        self.active_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&outcome_id);
+    }
+
     /// Remember a prompt size. A later model load keeps at least this much
     /// context, so one long prompt pays one reload in this process.
     pub(crate) fn note_prompt_context(&self, needed: u32) {
@@ -5406,6 +5418,36 @@ mod tests {
     /// A known peer is the holder DSH needs: the row is always on the refusal,
     /// and the hints name the peer, the port and the flag. Nothing may be
     /// asked of a known peer, so the transport panics if it is touched.
+    /// A run that loses the terminal race -- the resolver says another path
+    /// already claimed the row, which is the path the "cancel_reason unknown"
+    /// invariant takes -- must still leave the active set. An entry that
+    /// outlives its run answers every later model switch with
+    /// `model_switch_in_progress` until the process restarts.
+    #[tokio::test]
+    async fn a_run_that_lost_the_row_does_not_hold_the_switch_gate() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let store = ModelStore::open(dir.join("newton-forget-generation.db")).unwrap();
+        let state = AppState::new(test_hardware(), BackendRegistry::new(), store, None);
+        let resolver = Arc::new(crate::terminal::TerminalResolver::new());
+        // Already abandoned by engine off: claim refuses to remove the entry.
+        state.register_generation(
+            4321,
+            CancellationToken::new(),
+            resolver,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        assert_eq!(state.active_generation_count(), 1);
+        assert!(!state.claim_generation_finish(4321), "the row belongs elsewhere");
+
+        state.forget_generation(4321);
+        assert_eq!(
+            state.active_generation_count(),
+            0,
+            "the run is over, so the gate must be free"
+        );
+    }
+
     #[tokio::test]
     async fn a_memory_refusal_from_the_load_route_names_a_known_peer_as_a_holder() {
         use crate::peer_yield::{PeerError, PeerKind, PeerSettings, PeerTransport};

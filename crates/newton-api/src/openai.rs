@@ -111,6 +111,44 @@ pub async fn list_models(
     })))
 }
 
+/// `GET /v1/models/{id}`: the single-model OpenAI shape. A client that
+/// probes it to decide "is this a model server, and does it know my model?"
+/// must not get a 404 for a model Newton has loaded; llama.cpp does not serve
+/// this route, so Newton answering it is what lets an OpenAI client tell the
+/// two apart without guessing.
+pub async fn retrieve_model(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let models = state.models.list()?;
+    let bindings = state.models.model_id_bindings()?;
+    let labels = model_id_labels(&models, &bindings);
+    let loaded_id = state
+        .loaded
+        .read()
+        .await
+        .as_ref()
+        .map(|loaded| loaded.record.id);
+    let model = models
+        .iter()
+        .find(|model| public_model_id(model, &labels) == id)
+        .ok_or_else(|| {
+            ApiError::new(
+                axum::http::StatusCode::NOT_FOUND,
+                "model_not_found",
+                format!("no model '{id}' is registered on this server"),
+            )
+        })?;
+    Ok(Json(json!({
+        "id": public_model_id(model, &labels),
+        "object": "model",
+        "created": model.imported_at,
+        "owned_by": "newton",
+        "loaded": loaded_id == Some(model.id),
+        "archived": model.archived,
+    })))
+}
+
 /// The archived models, off the OpenAI path: id, the typed verdict, and the
 /// quant facts a future "would it fit now?" question needs.
 pub async fn archived_models(
@@ -649,6 +687,10 @@ impl RunGuard {
         self.finished.store(true, Ordering::SeqCst);
         let commit = self.resolver.resolve(signal);
         if !commit.first {
+            // Another path owns the row. This run is over all the same, and a
+            // generation left registered blocks every later model switch with
+            // `model_switch_in_progress` until the process restarts.
+            self.state.forget_generation(self.outcome_id);
             return commit.row;
         }
         // The usage count from the backend is the real prompt size, not the
@@ -860,13 +902,15 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if self.finished.load(Ordering::SeqCst) {
-            return;
+        if !self.finished.load(Ordering::SeqCst) {
+            self.cancel.cancel();
+            self.resolver.note_cancel(CancelOrigin::ClientDisconnect);
+            let completion_tokens = self.streamed_tokens.load(Ordering::SeqCst);
+            self.finish(TerminalSignal::Disconnect, None, completion_tokens);
         }
-        self.cancel.cancel();
-        self.resolver.note_cancel(CancelOrigin::ClientDisconnect);
-        let completion_tokens = self.streamed_tokens.load(Ordering::SeqCst);
-        self.finish(TerminalSignal::Disconnect, None, completion_tokens);
+        // Belt and braces: whatever path the finish took, this run is over and
+        // must not hold the switch gate.
+        self.state.forget_generation(self.outcome_id);
     }
 }
 

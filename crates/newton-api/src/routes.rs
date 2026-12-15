@@ -42,6 +42,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/styles.css", get(crate::desktop::styles))
         .route("/health", get(health))
         .route("/v1/models", get(openai::list_models))
+        .route("/v1/models/:id", get(openai::retrieve_model))
         .route("/v1/newton/models/archived", get(openai::archived_models))
         .route("/v1/newton/models/id-bindings", get(list_id_bindings))
         .route("/v1/chat/completions", post(openai::chat_completions))
@@ -59,6 +60,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/v1/newton/voice/listen", post(voice_listen))
         .route("/v1/newton/voice/stop", post(voice_stop))
         .route("/v1/newton/hardware", get(hardware))
+        .route("/props", get(server_props))
         .route("/v1/newton/backends", get(list_backends))
         .route(
             "/v1/newton/models",
@@ -1307,6 +1309,37 @@ async fn hardware(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(reading)
 }
 
+/// The llama.cpp server properties shape, from what Newton actually has
+/// loaded. A client that recognises a llama-server by `/props` (and DSH does)
+/// otherwise reports "not a model server" against a server that answers the
+/// OpenAI API perfectly well. Fields Newton cannot honestly report are left
+/// out rather than filled with a guess.
+async fn server_props(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let loaded = state.loaded.read().await.clone();
+    let (path, alias, n_ctx, slots) = match &loaded {
+        Some(loaded) => (
+            serde_json::json!(loaded.record.path),
+            serde_json::json!(loaded.record.name),
+            serde_json::json!(loaded.plan.context_tokens),
+            serde_json::json!(1),
+        ),
+        None => (
+            serde_json::json!(null),
+            serde_json::json!(null),
+            serde_json::json!(0),
+            serde_json::json!(1),
+        ),
+    };
+    Json(json!({
+        "model_path": path,
+        "model_alias": alias,
+        "n_ctx": n_ctx,
+        "total_slots": slots,
+        "server_kind": "newton",
+        "loaded": loaded.is_some(),
+    }))
+}
+
 async fn list_backends(State(state): State<Arc<AppState>>) -> Json<Value> {
     let loaded = state
         .loaded
@@ -2298,6 +2331,44 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A client that recognises a llama-server by `/props` (DSH does) must
+    /// find one here, or it reports "not a model server" against a server whose
+    /// OpenAI API works. Fields Newton cannot honestly report stay out.
+    #[tokio::test]
+    async fn the_llama_server_props_route_answers_without_a_loaded_model() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&dir).ok();
+        let store = ModelStore::open(dir.join("newton-routes-props.db")).unwrap();
+        let state = Arc::new(AppState::new(
+            HardwareInfo::default(),
+            BackendRegistry::new(),
+            store,
+            None,
+        ));
+
+        let props = get_json(state.clone(), "/props").await;
+        assert_eq!(props["loaded"], false);
+        assert!(props["model_path"].is_null());
+        assert_eq!(props["total_slots"].as_u64(), Some(1));
+        assert_eq!(props["server_kind"], "newton");
+
+        // An OpenAI client that checks one model gets the OpenAI answer, not a
+        // 404 for a name Newton simply does not have.
+        let missing = crate::app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models/not-a-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(missing.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "model_not_found");
     }
 
     /// A capped reading must not pass for a measurement. newtond applies the
