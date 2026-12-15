@@ -396,19 +396,143 @@ fn with_peer_yield_hints(
     let Some(report) = report else {
         return error;
     };
-    let hints = report.refusal_hints();
-    if hints.is_empty() {
-        return error;
+    // The row is the report itself, so it goes on every refusal a peer check
+    // preceded -- including one where no peer had anything to give back. The
+    // hints are the act-on-it part, so they are only there when a holder is.
+    let mut details = vec![("peer_yield".to_string(), report.row_json())];
+    if let Some(hints) = report.refusal_hints_json() {
+        details.push(("peer_yield_hints".to_string(), hints));
+        // The sentence form is for a log line; the structured form is what a
+        // client reads to offer "unload <peer> and retry".
+        let lines = report.refusal_hints();
+        if !lines.is_empty() {
+            details.push((
+                "peer_yield_hint_lines".to_string(),
+                serde_json::json!(lines),
+            ));
+        }
     }
-    error
-        .with_details([(
-            "peer_yield_hints".to_string(),
-            serde_json::json!(hints),
-        )])
-        .with_details([(
-            "peer_yield".to_string(),
-            report.row_json(),
-        )])
+    error.with_details(details)
+}
+
+/// A refusal a peer could help with: the claim was short of memory, not of a
+/// capability or a context window.
+fn is_memory_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "insufficient_vram" | "insufficient_ram" | "insufficient_resources" | "out_of_memory"
+    )
+}
+
+/// What a planning refusal says is missing, in the shape the yielder takes.
+/// None when the refusal carries no arithmetic to stand on, so no peer is
+/// named on a guess.
+fn planning_shortfall(
+    details: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Option<crate::peer_yield::Shortfall> {
+    let required = details.get("required_bytes")?.as_u64()?;
+    let available = details.get("available_bytes")?.as_u64()?;
+    let shortfall = crate::peer_yield::shortfall_for((required, 0), (available, 0));
+    shortfall.needs_yield().then_some(shortfall)
+}
+
+#[cfg(test)]
+mod peer_yield_refusal_tests {
+    use super::*;
+    use crate::peer_yield::{
+        PeerKind, PeerYieldEvent, YieldMethod, YieldOutcome, YieldReport,
+    };
+
+    fn report(event: PeerYieldEvent) -> Option<YieldReport> {
+        Some(YieldReport {
+            needed_vram_bytes: 6 << 30,
+            needed_ram_bytes: 0,
+            free_vram_before_bytes: 544 << 20,
+            free_vram_after_bytes: 544 << 20,
+            free_ram_before_bytes: 8 << 30,
+            free_ram_after_bytes: 8 << 30,
+            sufficient: false,
+            events: vec![event],
+        })
+    }
+
+    fn event(outcome: YieldOutcome) -> PeerYieldEvent {
+        PeerYieldEvent {
+            peer: PeerKind::LlamaServer,
+            port: 8620,
+            method: YieldMethod::ProcessStop,
+            outcome,
+            failure: None,
+            bytes_freed_vram: 0,
+            bytes_freed_ram: 0,
+            vram_free_before_bytes: 544 << 20,
+            vram_free_after_bytes: 544 << 20,
+            ram_free_before_bytes: 8 << 30,
+            ram_free_after_bytes: 8 << 30,
+            vram_moved: false,
+            ram_moved: false,
+            timed_out: false,
+            detail: String::new(),
+        }
+    }
+
+    /// A peer that had nothing loaded gives no holder, but the refusal still
+    /// says a peer check ran: the row is the audit trail, and dropping it
+    /// would make "no peer was in the way" and "no peer was checked" look the
+    /// same.
+    #[test]
+    fn a_nothing_to_unload_report_keeps_the_row_and_drops_the_hints() {
+        let report = report(event(YieldOutcome::NothingToUnload));
+        assert!(report.as_ref().unwrap().refusal_hints_json().is_none());
+
+        let error = with_peer_yield_hints(
+            ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "insufficient_vram",
+                "not enough free VRAM",
+            ),
+            &report,
+        );
+
+        let row = error
+            .details
+            .get("peer_yield")
+            .expect("the report is attached even with no holder");
+        assert_eq!(row["resource"], "VRAM");
+        assert_eq!(row["events"][0]["outcome"], "nothing_to_unload");
+        assert!(
+            !error.details.contains_key("peer_yield_hints"),
+            "no holder means no hints: {:?}",
+            error.details.keys().collect::<Vec<_>>()
+        );
+        assert!(!error.details.contains_key("peer_yield_hint_lines"));
+    }
+
+    /// A report with no events at all (the shortfall was zero) is still a
+    /// report, so the row is attached and no hints are invented.
+    #[test]
+    fn an_empty_report_keeps_the_row_too() {
+        let report = Some(YieldReport {
+            needed_vram_bytes: 0,
+            needed_ram_bytes: 0,
+            free_vram_before_bytes: 0,
+            free_vram_after_bytes: 0,
+            free_ram_before_bytes: 0,
+            free_ram_after_bytes: 0,
+            sufficient: true,
+            events: Vec::new(),
+        });
+        let error = with_peer_yield_hints(
+            ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "insufficient_vram",
+                "not enough free VRAM",
+            ),
+            &report,
+        );
+        assert!(error.details.contains_key("peer_yield"));
+        assert!(!error.details.contains_key("peer_yield_hints"));
+    }
 }
 
 pub type HardwareProbe = Arc<
@@ -3184,31 +3308,63 @@ impl AppState {
         // Owned, because a peer that releases VRAM replaces the plan's
         // snapshot with the fresh reading before admission.
         let mut planning_snapshot = snapshot.clone().unwrap_or_else(|| self.snapshot.clone());
-        let mut plan = match self.scheduler.plan_replacing(
-            &request,
-            &planning_snapshot,
-            replacing.as_deref(),
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                let api_error = ApiError::from(error);
-                attempt.reject(
-                    scheduler_failure_kind(&api_error),
-                    OutcomeStage::Admission,
-                    None,
-                );
-                // Nothing was unloaded, so the old model stays.
-                return Err(api_error);
+        let mut peer_yield_lines: Vec<String> = Vec::new();
+        let mut peer_yield_report: Option<crate::peer_yield::YieldReport> = None;
+        let mut asked_peers = false;
+        let mut plan = loop {
+            match self.scheduler.plan_replacing(
+                &request,
+                &planning_snapshot,
+                replacing.as_deref(),
+            ) {
+                Ok(plan) => break plan,
+                Err(error) => {
+                    let api_error = ApiError::from(error);
+                    // A planning refusal says no plan fits at this reading. That
+                    // is the card-full case a user actually hits, so peers are
+                    // checked here too: without this the refusal names no peer
+                    // and the client has no button to offer.
+                    if !asked_peers && is_memory_refusal(&api_error.code) {
+                        asked_peers = true;
+                        if let Some(yielder) = self.peer_yielder.clone() {
+                            if let Some(shortfall) = planning_shortfall(&api_error.details) {
+                                let report = yielder.yield_for(shortfall).await;
+                                peer_yield_lines = report.row_warnings();
+                                let freed = !report.released().is_empty();
+                                peer_yield_report = Some(report);
+                                // A release is worth one retry: the plan belongs
+                                // to the card that is actually there.
+                                if freed {
+                                    if let Some(fresh) = (self.hardware_probe)()
+                                        .await
+                                        .ok()
+                                        .map(|info| HardwareSnapshot::from_hardware(&info))
+                                    {
+                                        planning_snapshot = fresh;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let api_error = with_peer_yield_hints(api_error, &peer_yield_report);
+                    attempt.reject(
+                        scheduler_failure_kind(&api_error),
+                        OutcomeStage::Admission,
+                        None,
+                    );
+                    // Nothing was unloaded, so the old model stays.
+                    return Err(api_error);
+                }
             }
         };
 
         // Peer-engine yield runs here, between the plan and its admission:
         // the claim is known, nothing has been loaded, and a peer that
         // releases changes what "available" means before the fit check rules
-        // on it. Without a configured yielder this is a no-op.
-        let mut peer_yield_lines: Vec<String> = Vec::new();
-        let mut peer_yield_report: Option<crate::peer_yield::YieldReport> = None;
-        if let Some(yielder) = self.peer_yielder.clone() {
+        // on it. Without a configured yielder this is a no-op, and a planner
+        // that already asked the peers above is not asked twice.
+        if let Some(yielder) = self.peer_yielder.clone().filter(|_| !asked_peers) {
             // A swap must be judged against the reading the load will see once
             // the old claim is released, or replacing a 12 GB model with a
             // 15 GB one on a 16 GB card asks peers for memory that is about to
@@ -5119,6 +5275,183 @@ mod tests {
         let state = AppState::new(test_hardware(), backends, store, None)
             .with_hardware_probe(probe);
         (Arc::new(state), record, model_path, db_path)
+    }
+
+    /// The same fixed-card environment as `gpu_env_with_probe`, plus a peer
+    /// yielder with an injected transport, so a refusal can be read through
+    /// the real load route.
+    fn gpu_env_with_peer(
+        probe: HardwareProbe,
+        peers: Vec<crate::peer_yield::PeerSettings>,
+        transport: Arc<dyn crate::peer_yield::PeerTransport>,
+    ) -> (Arc<AppState>, ModelRecord, PathBuf, PathBuf) {
+        let db_path = test_dir().join(format!(
+            "newton-api-peer-{}-{}.db",
+            std::process::id(),
+            next_temp()
+        ));
+        let store = ModelStore::open(&db_path).unwrap();
+        let model_path = temp_gguf();
+        let record = store.import_gguf(&model_path).unwrap();
+        let backend: Arc<dyn InferenceBackend> =
+            Arc::new(GpuOnlyBackend(Arc::new(FlakyBackend::new())));
+        let mut backends = BackendRegistry::new();
+        backends.register(backend).expect("the backend registers");
+        let yielder = crate::peer_yield::PeerEngineYielder::new(peers, probe.clone())
+            .with_transport(transport);
+        let state = AppState::new(test_hardware(), backends, store, None)
+            .with_hardware_probe(probe)
+            .with_peer_yielder(Arc::new(yielder));
+        (Arc::new(state), record, model_path, db_path)
+    }
+
+    /// A card with 512 MiB free: every load in these tests is refused.
+    fn full_card_probe() -> HardwareProbe {
+        Arc::new(move || {
+            let mut hardware = test_hardware();
+            hardware.gpus[0].vram_free_bytes = Some(512 * 1024 * 1024);
+            Box::pin(async move { Ok(hardware) })
+        })
+    }
+
+    /// Posts the load route and returns the refusal body's `error` object, the
+    /// shape a client reads.
+    async fn load_refusal(state: Arc<AppState>, record: &ModelRecord) -> Value {
+        let response = crate::app(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/newton/load")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"model_id": record.id}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "insufficient_vram");
+        body["error"].clone()
+    }
+
+    /// A known peer is the holder DSH needs: the row is always on the refusal,
+    /// and the hints name the peer, the port and the flag. Nothing may be
+    /// asked of a known peer, so the transport panics if it is touched.
+    #[tokio::test]
+    async fn a_memory_refusal_from_the_load_route_names_a_known_peer_as_a_holder() {
+        use crate::peer_yield::{PeerError, PeerKind, PeerSettings, PeerTransport};
+
+        struct NeverAsked;
+
+        #[async_trait]
+        impl PeerTransport for NeverAsked {
+            async fn get_json(&self, url: &str) -> Result<String, PeerError> {
+                panic!("a known peer must not be asked: {url}")
+            }
+            async fn post_json(
+                &self,
+                url: &str,
+                _body: Value,
+            ) -> Result<String, PeerError> {
+                panic!("a known peer must not be asked: {url}")
+            }
+            async fn run_program(
+                &self,
+                program: &str,
+                _args: &[String],
+            ) -> Result<String, PeerError> {
+                panic!("no program may run for a known peer: {program}")
+            }
+            async fn stop_process(&self, image: &str, _port: u16) -> Result<String, PeerError> {
+                panic!("no process may be stopped for a known peer: {image}")
+            }
+            async fn port_listening(&self, _port: u16) -> Result<bool, PeerError> {
+                Ok(true)
+            }
+        }
+
+        let peer = PeerSettings::read_only(PeerKind::LlamaServer, "http://127.0.0.1:8620", 8620);
+        let (state, record, model_path, db_path) =
+            gpu_env_with_peer(full_card_probe(), vec![peer], Arc::new(NeverAsked));
+
+        let error = load_refusal(state.clone(), &record).await;
+
+        assert_eq!(
+            error["peer_yield"]["version"], 1,
+            "the row is attached on every refusal a peer check preceded: {error}"
+        );
+        assert_eq!(error["peer_yield"]["events"][0]["outcome"], "declined");
+        let hints = &error["peer_yield_hints"];
+        assert_eq!(hints["resource"], "vram");
+        let holder = &hints["holders"][0];
+        assert_eq!(holder["peer"], "llama_server");
+        assert_eq!(holder["port"], 8620);
+        assert_eq!(holder["method"], "process_stop_available_but_disabled");
+        assert!(
+            holder["flag"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--yield-allow-process-stop"),
+            "the hint names the flag that would let Newton ask: {holder}"
+        );
+
+        fit_cleanup(state, &model_path, &db_path);
+    }
+
+    /// A peer that answered and had nothing loaded is not a holder: the row
+    /// stays, the hints do not appear, and the client knows a check ran.
+    #[tokio::test]
+    async fn a_memory_refusal_with_nothing_to_unload_keeps_the_row_and_no_hints() {
+        use crate::peer_yield::{PeerError, PeerKind, PeerSettings, PeerTransport};
+
+        struct NothingLoaded;
+
+        #[async_trait]
+        impl PeerTransport for NothingLoaded {
+            async fn get_json(&self, _url: &str) -> Result<String, PeerError> {
+                Ok("{\"models\":[]}".into())
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body: Value,
+            ) -> Result<String, PeerError> {
+                Ok("{}".into())
+            }
+            async fn run_program(
+                &self,
+                _program: &str,
+                _args: &[String],
+            ) -> Result<String, PeerError> {
+                Ok(String::new())
+            }
+            async fn stop_process(&self, image: &str, _port: u16) -> Result<String, PeerError> {
+                panic!("an unload peer is not stopped: {image}")
+            }
+            async fn port_listening(&self, _port: u16) -> Result<bool, PeerError> {
+                Ok(true)
+            }
+        }
+
+        let peer = PeerSettings::unload_only(PeerKind::Ollama, "http://127.0.0.1:11434", 11434);
+        let (state, record, model_path, db_path) =
+            gpu_env_with_peer(full_card_probe(), vec![peer], Arc::new(NothingLoaded));
+
+        let error = load_refusal(state.clone(), &record).await;
+
+        assert_eq!(error["peer_yield"]["version"], 1, "{error}");
+        assert_eq!(
+            error["peer_yield"]["events"][0]["outcome"],
+            "nothing_to_unload"
+        );
+        assert!(
+            error.get("peer_yield_hints").is_none(),
+            "no holder means no hints: {error}"
+        );
+        assert!(error.get("peer_yield_hint_lines").is_none());
+
+        fit_cleanup(state, &model_path, &db_path);
     }
 
     fn fit_cleanup(state: Arc<AppState>, model_path: &PathBuf, db_path: &PathBuf) {

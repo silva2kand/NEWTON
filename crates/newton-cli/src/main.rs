@@ -49,11 +49,19 @@ struct Args {
     /// client binary's own dir carries no CUDA DLLs; the pack engine's
     /// component dir does. Empty means the engine's own dir.
     strata_dll_dir: Option<PathBuf>,
-    /// Opt-in peer-engine yield. Each of these names a peer Newton may ask to
-    /// release its model before it admits a VRAM claim; none is on by default.
-    /// Ollama and LM Studio unload and keep serving. llama-server and
-    /// FreeToken have no unload API, so they are only ever stopped when
-    /// --yield-allow-process-stop is also given.
+    /// Peer engines. Each of these names a peer on the list; none is on by
+    /// default. Ollama and LM Studio unload and keep serving.
+    ///
+    /// `--peer-<kind>` only says the peer exists: it is `known`, so a memory
+    /// refusal names it and nothing is ever asked of it. `--yield-<kind>` says
+    /// the peer may be asked. For the kinds with no unload API (llama-server,
+    /// FreeToken) that request needs --yield-allow-process-stop, and asking
+    /// without it is refused at startup: a flag named "yield" that can never
+    /// yield is a contradiction, not a default.
+    peer_ollama: Option<String>,
+    peer_lmstudio: Option<String>,
+    peer_llama_server: Option<String>,
+    peer_freetoken: Option<String>,
     yield_ollama: Option<String>,
     yield_lmstudio: Option<String>,
     yield_llama_server: Option<String>,
@@ -87,6 +95,10 @@ impl Default for Args {
             strata_engine_root: None,
             strata_pack_root: None,
             strata_dll_dir: None,
+            peer_ollama: None,
+            peer_lmstudio: None,
+            peer_llama_server: None,
+            peer_freetoken: None,
             yield_ollama: None,
             yield_lmstudio: None,
             yield_llama_server: None,
@@ -292,11 +304,11 @@ fn backend_ledger_path(db: &PathBuf) -> PathBuf {
 }
 
 /// The peers the operator opted into, or None when nothing is configured --
-/// neither by flag nor by the settings row a previous run left behind. A flag
-/// that could never do anything is refused here rather than silently ignored
-/// at admission: `--yield-llama-server` without `--yield-allow-process-stop`
-/// names a peer whose only release path is disabled, and a process peer
-/// without an explicit port cannot be identified by name and port.
+/// neither by flag nor by the settings row a previous run left behind. A
+/// process peer without `--yield-allow-process-stop` is `known`: it is on the
+/// list and a refusal names it, so the flag is useful on its own. A peer
+/// without an explicit port is still refused, because the process is
+/// identified by name and port and there is no default to guess.
 fn peer_yielder(
     args: &Args,
     store: &ModelStore,
@@ -304,13 +316,29 @@ fn peer_yielder(
 ) -> Result<Option<newton_api::peer_yield::PeerEngineYielder>> {
     use newton_api::peer_yield::{PeerEngineYielder, PeerKind, PeerSettings};
 
+    /// The flag spelling of a kind: a peer's process name and its flag share
+    /// the hyphenated form the operator types, not the snake_case one.
+    fn flag_suffix(kind: PeerKind) -> &'static str {
+        match kind {
+            PeerKind::Ollama => "ollama",
+            PeerKind::LmStudio => "lmstudio",
+            PeerKind::LlamaServer => "llama-server",
+            PeerKind::FreeToken => "freetoken",
+        }
+    }
+
+    /// `yield_url` is `--yield-<kind>` (the operator wants this peer asked);
+    /// `peer_url` is `--peer-<kind>` (the peer merely exists). When both are
+    /// given the request to ask wins.
     fn settings(
         kind: PeerKind,
-        url: &Option<String>,
+        yield_url: &Option<String>,
+        peer_url: &Option<String>,
         default_port: Option<u16>,
         allow_stop: bool,
     ) -> Result<Option<PeerSettings>> {
-        let Some(url) = url.as_ref() else {
+        let requested_yield = yield_url.is_some();
+        let Some(url) = yield_url.as_ref().or(peer_url.as_ref()) else {
             return Ok(None);
         };
         let parsed = url
@@ -321,38 +349,64 @@ fn peer_yielder(
             .or(default_port);
         let Some(port) = parsed else {
             bail!(
-                "--yield-{} needs an explicit port in its URL (the process is \
-                 identified by name and port, so there is no default to guess)",
-                kind.as_str()
+                "--yield-{} / --peer-{} needs an explicit port in its URL (the \
+                 process is identified by name and port, so there is no default \
+                 to guess)",
+                flag_suffix(kind),
+                flag_suffix(kind)
             );
         };
-        if !kind.has_graceful_unload() && !allow_stop {
+        // A peer with no unload API and no stop permission is `known`: it is
+        // on the list, a refusal names it, and nothing is asked of it. Naming a
+        // peer you do not want touched is useful on its own, so `--peer-<kind>`
+        // alone is never refused.
+        let settings = if kind.has_graceful_unload() {
+            PeerSettings::unload_only(kind, url, port)
+        } else if allow_stop {
+            PeerSettings::read_only(kind, url, port).with_process_stop()
+        } else if requested_yield {
             bail!(
-                "--yield-{} names a peer with no unload API, so it can only be \
-                 stopped; add --yield-allow-process-stop",
-                kind.as_str()
+                "--yield-{} asks Newton to yield this peer, but {} has no unload \
+                 API and no stop permission was given, so it could only ever be \
+                 known. Use --peer-{} to keep it on the list without asking it, \
+                 or add --yield-allow-process-stop to let Newton stop it.",
+                flag_suffix(kind),
+                flag_suffix(kind),
+                flag_suffix(kind)
             );
-        }
-        let mut settings = PeerSettings::unload_only(kind, url, port);
-        if allow_stop && !kind.has_graceful_unload() {
-            settings = settings.with_process_stop();
-        }
+        } else {
+            PeerSettings::read_only(kind, url, port)
+        };
         Ok(Some(settings))
     }
 
     let mut peers: Vec<PeerSettings> = Vec::new();
     for candidate in [
-        settings(PeerKind::Ollama, &args.yield_ollama, Some(11434), args.yield_allow_process_stop)?,
-        settings(PeerKind::LmStudio, &args.yield_lmstudio, Some(1234), args.yield_allow_process_stop)?,
+        settings(
+            PeerKind::Ollama,
+            &args.yield_ollama,
+            &args.peer_ollama,
+            Some(11434),
+            args.yield_allow_process_stop,
+        )?,
+        settings(
+            PeerKind::LmStudio,
+            &args.yield_lmstudio,
+            &args.peer_lmstudio,
+            Some(1234),
+            args.yield_allow_process_stop,
+        )?,
         settings(
             PeerKind::LlamaServer,
             &args.yield_llama_server,
+            &args.peer_llama_server,
             None,
             args.yield_allow_process_stop,
         )?,
         settings(
             PeerKind::FreeToken,
             &args.yield_freetoken,
+            &args.peer_freetoken,
             None,
             args.yield_allow_process_stop,
         )?,
@@ -368,7 +422,7 @@ fn peer_yielder(
     if peers.is_empty() {
         if let Ok(Some(stored)) = store.setting(PEER_YIELD_SETTING) {
             if let Ok(stored_peers) = serde_json::from_str::<Vec<PeerSettings>>(&stored) {
-                peers = stored_peers.into_iter().filter(PeerSettings::is_actionable).collect();
+                peers = stored_peers.into_iter().filter(PeerSettings::is_reported).collect();
                 if !peers.is_empty() {
                     tracing::info!(peers = peers.len(), "peer-engine yield restored from settings");
                 }
@@ -385,9 +439,12 @@ fn peer_yielder(
         return Ok(None);
     }
     tracing::info!(
-        peers = ?peers.iter().map(|peer| peer.kind.as_str()).collect::<Vec<_>>(),
+        peers = ?peers
+            .iter()
+            .map(|peer| (peer.kind.as_str(), peer.state.as_str()))
+            .collect::<Vec<_>>(),
         process_stop = args.yield_allow_process_stop,
-        "peer-engine yield enabled"
+        "peer engines configured (known peers are reported, never asked)"
     );
     Ok(Some(PeerEngineYielder::new(peers, probe)))
 }
@@ -410,6 +467,22 @@ fn parse_args() -> Result<Args> {
                     eprintln!("warning: --api-token is no longer supported; set NEWTON_API_TOKEN instead");
                 }
             }
+            "--peer-ollama" => {
+                args.peer_ollama = Some(iterator.next().context("--peer-ollama needs a base URL")?);
+            }
+            "--peer-lmstudio" => {
+                args.peer_lmstudio =
+                    Some(iterator.next().context("--peer-lmstudio needs a base URL")?);
+            }
+            "--peer-llama-server" => {
+                args.peer_llama_server = Some(
+                    iterator.next().context("--peer-llama-server needs a base URL")?,
+                );
+            }
+            "--peer-freetoken" => {
+                args.peer_freetoken =
+                    Some(iterator.next().context("--peer-freetoken needs a base URL")?);
+            }
             "--yield-ollama" => {
                 args.yield_ollama = Some(
                     iterator.next().context("--yield-ollama needs a base URL")?,
@@ -430,7 +503,7 @@ fn parse_args() -> Result<Args> {
                     iterator.next().context("--yield-freetoken needs a base URL")?,
                 );
             }
-            "--yield-allow-process-stop" => {
+            "--yield-allow-process-stop" | "--peer-allow-stop" => {
                 args.yield_allow_process_stop = true;
             }
             "--strata-engine-root" => {
@@ -590,6 +663,9 @@ fn print_help() {
            --model <GGUF>         import and load this model at startup\n\
            --profile <NAME>       performance, balanced or capacity\n\
            --variant <ID>         registry variant to load (for example variant_1_abliterated)\n\
+           --peer-<kind> <URL>    a peer engine Newton only reports (kind: ollama, lmstudio, llama-server, freetoken)\n\
+           --yield-<kind> <URL>   ask that peer to release memory on a refusal\n\
+           --yield-allow-process-stop  let Newton stop a process peer (Windows; alias --peer-allow-stop)\n\
            --help                 show this help\n\n\
          Environment:\n\
            NEWTON_API_TOKEN       require this token for requests from other computers (unset means open); a reverse proxy on this computer bypasses it"
@@ -680,14 +756,57 @@ mod peer_yield_args {
     }
 
     #[test]
-    fn a_process_peer_without_allow_process_stop_refuses_at_startup() {
+    fn a_peer_flag_alone_is_known_not_refused() {
+        // --peer-llama-server only says the peer exists: it stays on the list,
+        // a refusal names it, and startup does not refuse the flag.
         let mut args = args();
-        args.yield_llama_server = Some("http://127.0.0.1:8423".into());
+        args.peer_llama_server = Some("http://127.0.0.1:8423".into());
         let store = ModelStore::open(db_path("newton-yield-args-1.db")).unwrap();
         let probe: newton_api::state::HardwareProbe =
             Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        let yielder = peer_yielder(&args, &store, probe)
+            .expect("a known peer is not a startup error")
+            .expect("the peer is on the list");
+        assert_eq!(
+            yielder.peers()[0].state,
+            newton_api::peer_yield::PeerState::Known
+        );
+        assert!(!yielder.peers()[0].allow_process_stop);
+    }
+
+    #[test]
+    fn a_yield_flag_without_a_stop_permission_refuses_at_startup() {
+        // --yield-llama-server asks for something llama-server cannot do on its
+        // own, so the contradiction is refused with both ways out named.
+        let mut args = args();
+        args.yield_llama_server = Some("http://127.0.0.1:8423".into());
+        let store = ModelStore::open(db_path("newton-yield-args-6.db")).unwrap();
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
         let error = peer_yielder(&args, &store, probe).unwrap_err().to_string();
+        assert!(error.contains("--yield-llama-server"), "{error}");
+        assert!(error.contains("--peer-llama-server"), "{error}");
         assert!(error.contains("--yield-allow-process-stop"), "{error}");
+    }
+
+    #[test]
+    fn a_peer_flag_with_a_stop_permission_yields() {
+        // Naming the peer and granting the stop permission is the promoting
+        // form: --peer-llama-server --peer-allow-stop.
+        let mut args = args();
+        args.peer_llama_server = Some("http://127.0.0.1:8620".into());
+        args.yield_allow_process_stop = true;
+        let store = ModelStore::open(db_path("newton-yield-args-7.db")).unwrap();
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        let yielder = peer_yielder(&args, &store, probe)
+            .expect("the promoting form is valid")
+            .expect("the peer is on the list");
+        assert_eq!(
+            yielder.peers()[0].state,
+            newton_api::peer_yield::PeerState::Yield
+        );
+        assert!(yielder.peers()[0].allow_process_stop);
     }
 
     #[test]
@@ -726,6 +845,42 @@ mod peer_yield_args {
         assert!(
             yielder.peers()[0].allow_process_stop,
             "the stop permission must survive as well as the peer"
+        );
+    }
+
+    /// A row written by an older newtond has no state field, only permissions.
+    /// The restart must keep the stop permission, or the upgrade quietly turns
+    /// a peer the operator allowed to stop into a read-only peer.
+    #[test]
+    fn an_unversioned_row_keeps_its_stop_permission_across_a_restart() {
+        let path = db_path("newton-yield-args-5.db");
+        let _ = std::fs::remove_file(&path);
+        let probe: newton_api::state::HardwareProbe =
+            Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
+        {
+            let store = ModelStore::open(&path).unwrap();
+            let legacy = serde_json::json!([{
+                "kind": "llama_server",
+                "base_url": "http://127.0.0.1:8620",
+                "port": 8620,
+                "allow_unload": true,
+                "allow_process_stop": true,
+            }]);
+            store
+                .set_setting(PEER_YIELD_SETTING, &legacy.to_string())
+                .unwrap();
+        }
+        let store = ModelStore::open(&path).unwrap();
+        let yielder = peer_yielder(&args(), &store, probe)
+            .unwrap()
+            .expect("the old row restores");
+        assert_eq!(
+            yielder.peers()[0].state,
+            newton_api::peer_yield::PeerState::Yield
+        );
+        assert!(
+            yielder.peers()[0].allow_process_stop,
+            "the stop permission must survive the upgrade"
         );
     }
 

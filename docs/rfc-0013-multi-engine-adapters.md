@@ -1782,13 +1782,25 @@ to be freed manually -- not a silent no-op, and not a flag hint that cannot
 help there (`a_process_peer_on_a_platform_without_stop_declines_with_the_reason`).
 
 **Configuration is per peer, validated, and persisted -- permissions
-included.** newtond takes `--yield-ollama <url>`, `--yield-lmstudio <url>`,
-`--yield-llama-server <url>`, `--yield-freetoken <url>`, and
-`--yield-allow-process-stop`. A flag that could never act is refused at startup
-rather than silently ignored: a process peer without
-`--yield-allow-process-stop`, or without an explicit port (identity is name
-*and* port), fails with a message naming the flag. The peers -- with
-`allow_unload` and `allow_process_stop` per peer -- are written to the
+included.** newtond takes two families of peer flag. `--peer-ollama <url>`,
+`--peer-lmstudio <url>`, `--peer-llama-server <url>`, `--peer-freetoken <url>`
+say a peer exists: it is `known`, and nothing is ever asked of it.
+`--yield-ollama <url>`, `--yield-lmstudio <url>`, `--yield-llama-server <url>`,
+`--yield-freetoken <url>` say the peer may be asked, and
+`--yield-allow-process-stop` (alias `--peer-allow-stop`) grants the stop
+permission, so the promoting form for a process peer is `--peer-llama-server
+<url> --peer-allow-stop`. Each peer carries one of three states: `known`
+(read-only: on the list, liveness-checked by name and port, never asked, and
+named in `peer_yield_hints` on a memory refusal), `yield` (it may be unloaded
+or stopped), or `off` (not configured). `known` is the default for a process
+peer, so naming a peer you do not want touched is useful on its own and is not
+a startup error; `--yield-<kind>` for a kind with no unload API and no stop
+permission is refused at startup instead, because a flag named "yield" that can
+only ever be `known` is a contradiction rather than a default
+(`a_yield_flag_without_a_stop_permission_refuses_at_startup`). A peer without
+an explicit port still fails, because identity
+is name *and* port. The peers -- with `state`, `allow_unload` and
+`allow_process_stop` per peer -- are written to the
 `settings` table under `peer_yield.peers`, and a run with no flags restores
 them. Flags win over the stored row. Both the list and the permission are
 tested across a restart

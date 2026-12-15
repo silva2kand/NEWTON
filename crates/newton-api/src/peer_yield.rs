@@ -96,20 +96,105 @@ impl PeerKind {
     }
 }
 
+/// What the operator allowed for one peer. Three states, and `known` is the
+/// default: a peer named on the command line is on the list and is reported on
+/// a refusal, but nothing is asked of it, so naming a peer you do not want
+/// touched is useful on its own. `yield` is the state that can stop or unload.
+/// `off` is a peer that is not configured at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerState {
+    /// Read-only: liveness is checked, nothing is released, and the peer is
+    /// named in `peer_yield_hints` when a refusal leaves no next step.
+    #[default]
+    Known,
+    /// The peer may be asked to release: unloaded, or stopped when the
+    /// operator allowed process stop.
+    Yield,
+    /// Not a peer: not on the list and not reported.
+    Off,
+}
+
+impl PeerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerState::Known => "known",
+            PeerState::Yield => "yield",
+            PeerState::Off => "off",
+        }
+    }
+}
+
 /// One peer, as the operator configured it. `allow_process_stop` defaults to
 /// false everywhere: killing another application's engine takes that
 /// application's session down with it. Both permissions are part of the
-/// persisted settings, not daemon-only flags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// persisted settings, not daemon-only flags. `state` decides whether a
+/// release is attempted at all; the permissions decide which method is used
+/// when it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PeerSettings {
     pub kind: PeerKind,
     pub base_url: String,
     pub port: u16,
     pub allow_unload: bool,
     pub allow_process_stop: bool,
+    /// What the operator allowed. A row written before this field existed has
+    /// no value for it, so the permissions decide: a permission means the peer
+    /// was a yielder (`yield`), no permission means it is `known`.
+    pub state: PeerState,
+}
+
+/// A row read back from the settings table. `state` is optional because a row
+/// written before the three states existed does not have one; an upgrade must
+/// not turn a peer the operator allowed to stop into a read-only peer.
+impl<'de> Deserialize<'de> for PeerSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Row {
+            kind: PeerKind,
+            base_url: String,
+            port: u16,
+            allow_unload: bool,
+            #[serde(default)]
+            allow_process_stop: bool,
+            #[serde(default)]
+            state: Option<PeerState>,
+        }
+
+        let row = Row::deserialize(deserializer)?;
+        let state = row.state.unwrap_or_else(|| {
+            // Only a permission this peer can act on makes it a yielder: an
+            // Ollama peer acts on `allow_unload`, a llama-server peer acts on
+            // `allow_process_stop`. A permission that does not apply leaves the
+            // peer known instead of a yield that always declines.
+            let applies = if row.kind.has_graceful_unload() {
+                row.allow_unload
+            } else {
+                row.allow_process_stop
+            };
+            if applies {
+                PeerState::Yield
+            } else {
+                PeerState::Known
+            }
+        });
+        Ok(PeerSettings {
+            kind: row.kind,
+            base_url: row.base_url,
+            port: row.port,
+            allow_unload: row.allow_unload,
+            allow_process_stop: row.allow_process_stop,
+            state,
+        })
+    }
 }
 
 impl PeerSettings {
+    /// The peer may be unloaded through its API when it has one, and is known
+    /// only when it has no unload API and no permission to stop it.
     pub fn unload_only(kind: PeerKind, base_url: &str, port: u16) -> Self {
         Self {
             kind,
@@ -117,19 +202,50 @@ impl PeerSettings {
             port,
             allow_unload: true,
             allow_process_stop: false,
+            state: if kind.has_graceful_unload() {
+                PeerState::Yield
+            } else {
+                PeerState::Known
+            },
+        }
+    }
+
+    /// A peer that is on the list and is never asked to release.
+    pub fn read_only(kind: PeerKind, base_url: &str, port: u16) -> Self {
+        Self {
+            kind,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            port,
+            allow_unload: false,
+            allow_process_stop: false,
+            state: PeerState::Known,
         }
     }
 
     pub fn with_process_stop(mut self) -> Self {
         self.allow_process_stop = true;
+        self.state = PeerState::Yield;
         self
     }
 
-    /// A peer that can be neither unloaded nor stopped would never do
-    /// anything, so configuring one is refused at startup rather than
-    /// silently ignored at admit time.
+    /// Whether a release can actually be attempted: the state says `yield`
+    /// and the permission applies to this peer's release path. A llama-server
+    /// peer with only `allow_unload` has no unload API, so it is not
+    /// actionable; the migration below keeps such a row `known` rather than
+    /// promising a yield that cannot happen.
     pub fn is_actionable(&self) -> bool {
-        self.allow_unload || self.allow_process_stop
+        self.state == PeerState::Yield
+            && if self.kind.has_graceful_unload() {
+                self.allow_unload
+            } else {
+                self.allow_process_stop
+            }
+    }
+
+    /// Whether this peer is worth keeping: a `known` peer does no release, but
+    /// it is the peer a refusal names, so it stays on the list.
+    pub fn is_reported(&self) -> bool {
+        self.state != PeerState::Off
     }
 }
 
@@ -427,6 +543,67 @@ impl YieldReport {
             .iter()
             .filter_map(|event| event.refusal_hint(resource))
             .collect()
+    }
+
+    /// The machine-readable half of a refusal: the resource the claim was short
+    /// of, the shortfall, and one holder per peer that could give memory back.
+    /// A client reads `holders[0].flag` and offers one button; without this it
+    /// has the refusal text and nothing to act on. None when no peer is worth
+    /// naming: a peer that had nothing loaded holds nothing.
+    pub fn refusal_hints_json(&self) -> Option<serde_json::Value> {
+        let holders: Vec<serde_json::Value> = self
+            .events
+            .iter()
+            .filter_map(|event| {
+                let (method, flag) = match (event.outcome, event.peer) {
+                    (YieldOutcome::Declined, peer) => {
+                        if peer.has_graceful_unload() {
+                            ("unload_available_but_disabled", None)
+                        } else {
+                            (
+                                "process_stop_available_but_disabled",
+                                Some(format!(
+                                    "{} http://127.0.0.1:{} --yield-allow-process-stop",
+                                    peer.allow_stop_flag(),
+                                    event.port
+                                )),
+                            )
+                        }
+                    }
+                    (YieldOutcome::Failed, _) => ("attempt_failed", None),
+                    (YieldOutcome::Unreachable, _) => ("peer_unreachable", None),
+                    // It answered and holds nothing, or it released already.
+                    (YieldOutcome::NothingToUnload, _) | (YieldOutcome::Unloaded, _) => {
+                        return None
+                    }
+                };
+                let mut holder = serde_json::json!({
+                    "peer": event.peer.as_str(),
+                    "port": event.port,
+                    "name": event.peer.process_image(),
+                    "method": method,
+                });
+                if let Some(flag) = flag {
+                    holder["flag"] = serde_json::json!(flag);
+                }
+                Some(holder)
+            })
+            .collect();
+        if holders.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "resource": match self.resource() {
+                Resource::Vram => "vram",
+                Resource::Ram => "ram",
+                Resource::Both => "memory",
+            },
+            "shortfall_bytes": {
+                "vram": self.needed_vram_bytes,
+                "ram": self.needed_ram_bytes,
+            },
+            "holders": holders,
+        }))
     }
 }
 
@@ -736,6 +913,19 @@ impl PeerEngineYielder {
         &self,
         peer: &PeerSettings,
     ) -> (YieldOutcome, Option<PeerError>, String, bool) {
+        // A known peer is named, never asked. The refusal it makes possible
+        // comes with a hint that names the flag which would let Newton ask.
+        if peer.state != PeerState::Yield {
+            return (
+                YieldOutcome::Declined,
+                None,
+                format!(
+                    "read-only peer ({}): no release is attempted",
+                    peer.state.as_str()
+                ),
+                false,
+            );
+        }
         match peer.kind {
             PeerKind::Ollama => {
                 if !peer.allow_unload {
@@ -1139,13 +1329,160 @@ mod tests {
     }
 
     fn llama_server(allow_stop: bool) -> PeerSettings {
-        PeerSettings {
+        let settings = PeerSettings {
             kind: PeerKind::LlamaServer,
             base_url: "http://127.0.0.1:8423".into(),
             port: 8423,
             allow_unload: false,
-            allow_process_stop: allow_stop,
+            allow_process_stop: false,
+            state: PeerState::Known,
+        };
+        if allow_stop {
+            settings.with_process_stop()
+        } else {
+            settings
         }
+    }
+
+    /// A row written before the state field existed carries only permissions.
+    /// A permission means the peer was a yielder, so an upgrade keeps it.
+    #[test]
+    fn an_unversioned_row_with_a_permission_restores_to_yield() {
+        let legacy = serde_json::json!({
+            "kind": "llama_server",
+            "base_url": "http://127.0.0.1:8620",
+            "port": 8620,
+            "allow_unload": true,
+            "allow_process_stop": true,
+        });
+        let peer: PeerSettings =
+            serde_json::from_value(legacy).expect("an old row still parses");
+        assert_eq!(peer.state, PeerState::Yield);
+        assert!(peer.allow_process_stop, "the permission survives the upgrade");
+        assert!(peer.is_actionable(), "the peer may still be asked");
+    }
+
+    /// The permission matrix the migration must respect. A llama-server row
+    /// with only `allow_unload` is `known`: it has no unload API, so a `yield`
+    /// there would be a promise nothing can keep.
+    #[test]
+    fn an_unversioned_row_whose_permission_does_not_apply_stays_known() {
+        let legacy = serde_json::json!({
+            "kind": "llama_server",
+            "base_url": "http://127.0.0.1:8620",
+            "port": 8620,
+            "allow_unload": true,
+            "allow_process_stop": false,
+        });
+        let peer: PeerSettings =
+            serde_json::from_value(legacy).expect("an old row still parses");
+        assert_eq!(peer.state, PeerState::Known);
+        assert!(!peer.is_actionable());
+
+        // The other direction: an Ollama row that names only process stop.
+        let legacy = serde_json::json!({
+            "kind": "ollama",
+            "base_url": "http://127.0.0.1:11434",
+            "port": 11434,
+            "allow_unload": false,
+            "allow_process_stop": true,
+        });
+        let peer: PeerSettings =
+            serde_json::from_value(legacy).expect("an old row still parses");
+        assert_eq!(peer.state, PeerState::Known);
+        assert!(!peer.is_actionable());
+    }
+
+    /// The explicit state wins over a permission left on the row: a `known`
+    /// peer with a leftover `allow_process_stop` must not come back as `yield`.
+    #[test]
+    fn a_written_known_row_with_a_leftover_permission_reads_back_as_known() {
+        let text = serde_json::json!({
+            "kind": "llama_server",
+            "base_url": "http://127.0.0.1:8620",
+            "port": 8620,
+            "allow_unload": true,
+            "allow_process_stop": true,
+            "state": "known",
+        })
+        .to_string();
+        let peer: PeerSettings = serde_json::from_str(&text).expect("the row reads");
+        assert_eq!(peer.state, PeerState::Known);
+        assert!(!peer.is_actionable());
+    }
+
+    #[test]
+    fn an_unversioned_row_without_a_permission_restores_to_known() {
+        let legacy = serde_json::json!({
+            "kind": "llama_server",
+            "base_url": "http://127.0.0.1:8620",
+            "port": 8620,
+            "allow_unload": false,
+            "allow_process_stop": false,
+        });
+        let peer: PeerSettings =
+            serde_json::from_value(legacy).expect("an old row still parses");
+        assert_eq!(peer.state, PeerState::Known);
+        assert!(!peer.is_actionable(), "a read-only peer is never asked");
+    }
+
+    /// A written row carries its state, so a second read is not a guess.
+    #[test]
+    fn a_written_row_round_trips_its_state() {
+        let peer = llama_server(true);
+        let text = serde_json::to_string(&peer).expect("the row writes");
+        assert!(text.contains("\"state\":\"yield\""), "{text}");
+        let read: PeerSettings = serde_json::from_str(&text).expect("the row reads");
+        assert_eq!(read, peer);
+
+        // Every state writes, `known` included: an omitted `known` would let a
+        // leftover permission resurrect `yield` on the next read.
+        let known = PeerSettings::read_only(PeerKind::LlamaServer, "http://127.0.0.1:8620", 8620);
+        let text = serde_json::to_string(&known).expect("the row writes");
+        assert!(text.contains("\"state\":\"known\""), "{text}");
+        let read: PeerSettings = serde_json::from_str(&text).expect("the row reads");
+        assert_eq!(read.state, PeerState::Known);
+    }
+
+    /// A known peer is named on a refusal and never asked. That is the shape a
+    /// client needs to offer "unload <peer> and retry": peer, port, method and
+    /// the flag that would let Newton ask.
+    #[tokio::test]
+    async fn a_known_peer_is_reported_and_never_asked() {
+        let vram = Arc::new(AtomicU64::new(544));
+        let ram = Arc::new(AtomicU64::new(4096));
+        let transport = FakeTransport::with_models(&[], true);
+        let yielder = PeerEngineYielder::new(vec![llama_server(false)], probe(vram, ram))
+            .with_transport(transport.clone());
+
+        let report = yielder
+            .yield_for(Shortfall {
+                vram_bytes: 6 << 30,
+                ram_bytes: 0,
+            })
+            .await;
+
+        assert!(
+            transport.calls().is_empty(),
+            "a known peer is never asked: {:?}",
+            transport.calls()
+        );
+        assert_eq!(report.events[0].outcome, YieldOutcome::Declined);
+        let hints = report
+            .refusal_hints_json()
+            .expect("a known peer is named in the refusal");
+        assert_eq!(hints["resource"], "vram");
+        assert_eq!(hints["shortfall_bytes"]["vram"], 6u64 << 30);
+        assert_eq!(hints["holders"][0]["peer"], "llama_server");
+        assert_eq!(hints["holders"][0]["port"], 8423);
+        assert_eq!(
+            hints["holders"][0]["method"],
+            "process_stop_available_but_disabled"
+        );
+        assert!(hints["holders"][0]["flag"]
+            .as_str()
+            .expect("the flag is named")
+            .contains("--yield-allow-process-stop"));
     }
 
     #[test]
