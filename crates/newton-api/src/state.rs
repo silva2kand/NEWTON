@@ -2395,6 +2395,30 @@ impl AppState {
     /// expected hash, never by the old path alone. The ledger only keeps claims
     /// for models that actually loaded. `None` means the old model is back;
     /// `Some(reason)` means it could not be restored.
+    /// Stop the loaded model and release its reservation. True when the
+    /// engine confirmed both the draft and the target are gone; a failure
+    /// leaves the reservation standing, because the engine may still hold it.
+    async fn stop_loaded(&self, previous: &LoadedModel) -> bool {
+        let draft = if let Some(draft) = &previous.draft_handle {
+            previous.backend.unload_model(draft.clone()).await
+        } else {
+            Ok(())
+        };
+        if draft.is_err() {
+            return false;
+        }
+        if previous
+            .backend
+            .unload_model(previous.handle.clone())
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.scheduler.release(&previous.reservation_id);
+        true
+    }
+
     async fn restore_previous(&self, previous: Option<LoadedModel>) -> Option<String> {
         let Some(previous) = previous else {
             return None;
@@ -3552,48 +3576,147 @@ impl AppState {
             }))
             .collect();
         attempt.set_warnings(row_warnings.clone());
-        let reservation = match self
-            .scheduler
-            .admit_replacing(plan.clone(), replacing.as_deref(), &planning_snapshot)
-        {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let api_error = with_peer_yield_hints(ApiError::from(error), &peer_yield_report);
-                attempt.reject(
-                    scheduler_failure_kind(&api_error),
-                    OutcomeStage::Admission,
-                    None,
-                );
-                // Nothing was unloaded, so the old model stays.
-                return Err(api_error);
+        let mut unloaded_for_admission: Option<LoadedModel> = None;
+        let reservation = loop {
+            let replacing_now = if unloaded_for_admission.is_some() {
+                None
+            } else {
+                replacing.as_deref()
+            };
+            match self
+                .scheduler
+                .admit_replacing(plan.clone(), replacing_now, &planning_snapshot)
+            {
+                Ok(reservation) => break reservation,
+                Err(error) => {
+                    let api_error =
+                        with_peer_yield_hints(ApiError::from(error), &peer_yield_report);
+                    // A switch is judged against the memory the old model will
+                    // release, and the planner picks its placement on that
+                    // projection. When admission still says no, the projection
+                    // was not enough: unload the old model, read the card
+                    // again, and plan against what is actually there, instead
+                    // of refusing a switch that fits once the old one is gone.
+                    // A switch that fits as projected never comes here, so an
+                    // ordinary refusal still leaves the old model serving.
+                    if unloaded_for_admission.is_none()
+                        && replacing.is_some()
+                        && is_memory_refusal(&api_error.code)
+                    {
+                        if let Some(previous) = self.loaded.write().await.take() {
+                            if self.stop_loaded(&previous).await {
+                                let freed_before = planning_snapshot.vram_free;
+                                let mut fresh = (self.hardware_probe)()
+                                    .await
+                                    .ok()
+                                    .map(|info| HardwareSnapshot::from_hardware(&info));
+                                // `unload_model` returns when the engine is gone,
+                                // not when WDDM reports the memory back. Reading
+                                // at that instant plans against a card that still
+                                // looks occupied, and the plan admission then
+                                // rejects is a plan nobody could satisfy.
+                                for _ in 0..3 {
+                                    if fresh
+                                        .as_ref()
+                                        .is_none_or(|snapshot| snapshot.vram_free > freed_before)
+                                    {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(500))
+                                        .await;
+                                    fresh = (self.hardware_probe)()
+                                        .await
+                                        .ok()
+                                        .map(|info| HardwareSnapshot::from_hardware(&info));
+                                }
+                                if let Some(fresh) = fresh {
+                                    match self.scheduler.plan_replacing(&request, &fresh, None) {
+                                        Ok(replanned) => {
+                                            plan = replanned;
+                                            planning_snapshot = fresh;
+                                            unloaded_for_admission = Some(previous);
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            let api_error = with_peer_yield_hints(
+                                                ApiError::from(error),
+                                                &peer_yield_report,
+                                            );
+                                            attempt.reject(
+                                                scheduler_failure_kind(&api_error),
+                                                OutcomeStage::Admission,
+                                                None,
+                                            );
+                                            return Err(api_error);
+                                        }
+                                    }
+                                }
+                                // No fresh reading: put the model back rather
+                                // than leave the box with nothing loaded.
+                                *self.loaded.write().await = Some(previous);
+                            } else {
+                                tracing::warn!(
+                                    model = previous.record.id,
+                                    "could not stop the loaded model to make room for the switch"
+                                );
+                                *self.loaded.write().await = Some(previous);
+                            }
+                        }
+                    }
+                    attempt.reject(
+                        scheduler_failure_kind(&api_error),
+                        OutcomeStage::Admission,
+                        None,
+                    );
+                    // The switch was refused after the old model was stopped to
+                    // make room, so put it back. A failed switch returns the
+                    // box to the model it had, not to an empty one.
+                    if let Some(previous) = unloaded_for_admission.take() {
+                        if let Some(reason) = self.restore_previous(Some(previous)).await {
+                            tracing::warn!(
+                                reason = %reason,
+                                "the previous model could not be restored after a refused switch"
+                            );
+                        }
+                    }
+                    return Err(api_error);
+                }
             }
         };
 
-        // Admission is complete. Only now may the old model go away.
+        // Admission is complete. Only now may the old model go away -- unless
+        // making room for the admission already stopped it.
         attempt.set_stage(OutcomeStage::Unload);
-        let previous = self.loaded.write().await.take();
-        let unload_error = if let Some(previous_model) = &previous {
-            let draft_unload = if let Some(draft) = &previous_model.draft_handle {
-                previous_model.backend.unload_model(draft.clone()).await
-            } else {
-                Ok(())
-            };
-            match draft_unload {
-                Ok(()) => match previous_model
-                    .backend
-                    .unload_model(previous_model.handle.clone())
-                    .await
-                {
-                    Ok(()) => {
-                        self.scheduler.release(&previous_model.reservation_id);
-                        None
+        let (previous, unload_error) = match unloaded_for_admission {
+            Some(previous) => (Some(previous), None),
+            None => {
+                let previous = self.loaded.write().await.take();
+                let unload_error = match &previous {
+                    Some(previous_model) => {
+                        let draft_unload = if let Some(draft) = &previous_model.draft_handle {
+                            previous_model.backend.unload_model(draft.clone()).await
+                        } else {
+                            Ok(())
+                        };
+                        match draft_unload {
+                            Ok(()) => match previous_model
+                                .backend
+                                .unload_model(previous_model.handle.clone())
+                                .await
+                            {
+                                Ok(()) => {
+                                    self.scheduler.release(&previous_model.reservation_id);
+                                    None
+                                }
+                                Err(error) => Some(error),
+                            },
+                            Err(error) => Some(error),
+                        }
                     }
-                    Err(error) => Some(error),
-                },
-                Err(error) => Some(error),
+                    None => None,
+                };
+                (previous, unload_error)
             }
-        } else {
-            None
         };
         if let Some(error) = unload_error {
             // The old reservation still stands because the unload failed.
