@@ -1846,6 +1846,22 @@ real reading is what makes it the constraint. The measured "every model under
 The ceiling becomes the variable only after the peer is freed, which is the
 order to work in: free the holder, then set the ceiling.
 
+**A replacement credit must stop at the ceiling.** `plan_replacing` adds the
+replaced model's claim back to the reading, which is right when that reading is
+real free memory -- the bytes are about to be released -- and wrong when it is
+a capped one: the credit lands on top of the ceiling, inventing VRAM the
+operator kept for other engines and spending the headroom the fit check
+reserves. Measured under a 3.5 GiB ceiling on a 16 GiB card: a cold plan of the
+12.06 GiB MoE drew `gpu_layers=2, claim 1.71 GiB` (inside the 1.86 GiB budget,
+which is the ceiling minus the 1.638 GiB headroom), while the same model
+planned as a replacement drew `gpu_layers=7, claim 3.32 GiB` -- 1.5 GiB past
+the budget, because 3.5 + 1.74 of released claim = 5.24, and 5.24 - 1.638 = 3.6
+was the budget the planner used. The projection is clamped to the ceiling now,
+so an uncapped machine is untouched (4.53 + 2.2 GiB of release is still below
+8 on this box, and a switch keeps its credit) while a binding ceiling plans
+`gpu_layers=2, claim 1.74 GiB`
+(`a_replacement_projection_cannot_grow_past_the_ceiling`).
+
 **Split placement is a product behaviour, not a QA toggle tied to the cap.**
 `NEWTON_ALLOW_SPLIT_PLACEMENT` says: a chat-driven load that would otherwise be
 refused for want of a full placement plans the split the ungated path would

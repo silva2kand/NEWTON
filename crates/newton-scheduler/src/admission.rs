@@ -151,6 +151,11 @@ pub fn claim_for(
 pub struct AdmissionScheduler {
     ledger: Mutex<MemoryLedger>,
     next_id: AtomicU64,
+    /// The VRAM ceiling a shared machine runs under, when one is set. A
+    /// replacement plans against the reading it will have once the old model
+    /// is stopped; with a ceiling that reading must not grow past the ceiling,
+    /// or the credit becomes room the operator did not give Newton.
+    vram_cap_bytes: Option<u64>,
     /// A load that named a required context must be held whole on the card
     /// (the 600 s split-prefill pathology, row 421). A machine that runs
     /// every local model inside a VRAM ceiling cannot honour that for models
@@ -171,7 +176,15 @@ impl AdmissionScheduler {
             ledger: Mutex::new(MemoryLedger::new()),
             next_id: AtomicU64::new(1),
             split_fallback: false,
+            vram_cap_bytes: None,
         }
+    }
+
+    /// Set the ceiling the readings were capped with, so a replacement
+    /// projection cannot add the replaced claim on top of it.
+    pub fn with_vram_cap(mut self, cap: Option<u64>) -> Self {
+        self.vram_cap_bytes = cap;
+        self
     }
 
     /// Accept a split placement when no full one fits the required context.
@@ -640,8 +653,15 @@ impl ResourceScheduler for AdmissionScheduler {
                 .plan
                 .total_vram_bytes()
                 .min(hardware.vram_total.saturating_sub(hardware.vram_free));
+            // The released claim is real room only up to the ceiling. Adding
+            // it on top of a capped reading invents VRAM the operator kept for
+            // other engines, and spends the headroom the fit check reserves.
+            let projected_free = hardware
+                .vram_free
+                .saturating_add(vram)
+                .min(self.vram_cap_bytes.unwrap_or(u64::MAX));
             HardwareSnapshot {
-                vram_free: hardware.vram_free.saturating_add(vram),
+                vram_free: projected_free,
                 ram_available: hardware
                     .ram_available
                     .saturating_add(reservation.plan.total_ram_bytes()),
@@ -988,6 +1008,74 @@ mod tests {
             matches!(error, ScheduleError::VramFitExceeded(_)),
             "expected the full-placement gate, got {error:?}"
         );
+    }
+
+    /// The claim a plan reports must fit the reading it was drawn from, after
+    /// the headroom the fit check reserves. Live numbers: a 3.5 GiB VRAM cap on
+    /// a 16 GiB card, the 12.06 GiB MoE model, a chat-driven 512-token floor.
+    #[test]
+    fn a_plan_never_claims_more_than_the_reading_allows_after_headroom() {
+        let mut hw = hardware(16 * 1024 * MIB, 32 * 1024 * MIB);
+        hw.vram_free = 3_580 * MIB;
+        let mut request = request(12_954_108_000, 1024 * MIB, 8192);
+        request.required_context_tokens = Some(512);
+        let scheduler = AdmissionScheduler::new().with_split_fallback(true);
+        let plan = scheduler.plan(&request, &hw).unwrap();
+        let budget = crate::memory::vram_budget(&hw);
+        assert!(
+            plan.claim.vram_bytes <= budget,
+            "claim {} MiB exceeds the {} MiB budget (layers {} of {}): {}",
+            plan.claim.vram_bytes / MIB,
+            budget / MIB,
+            plan.gpu_layers,
+            plan.total_layers,
+            plan.warnings.join(" | ")
+        );
+    }
+
+    /// A replacement plans against the reading it will have once the old
+    /// model is stopped. With a ceiling set, that projection must not add the
+    /// replaced claim on top of the ceiling: it would invent VRAM the operator
+    /// kept for other engines and spend the headroom the fit check reserves.
+    #[test]
+    fn a_replacement_projection_cannot_grow_past_the_ceiling() {
+        let roomy = hardware(16 * 1024 * MIB, 32 * 1024 * MIB);
+        let mut capped = roomy.clone();
+        capped.vram_free = 3_580 * MIB;
+
+        let incoming = request(12_954_108_000, 1024 * MIB, 8192);
+        // The claim is booked against the ledger, which lives in the scheduler
+        // that admitted it, so one scheduler does both steps.
+        let both = AdmissionScheduler::new()
+            .with_split_fallback(true)
+            .with_vram_cap(Some(3_580 * MIB));
+        let resident_plan = both
+            .plan(&request(2 * 1024 * MIB, 256 * MIB, 8192), &roomy)
+            .unwrap();
+        let resident = both.admit(resident_plan, &roomy).unwrap();
+        let plan = both
+            .plan_replacing(&incoming, &capped, Some(&resident.id))
+            .unwrap();
+        let budget = crate::memory::vram_budget(&capped);
+        assert!(
+            plan.claim.vram_bytes <= budget,
+            "claim {} MiB exceeds the {} MiB budget under a {} MiB ceiling (layers {})",
+            plan.claim.vram_bytes / MIB,
+            budget / MIB,
+            3_580,
+            plan.gpu_layers
+        );
+
+        // Without a ceiling the released claim is real room and is credited.
+        let uncapped = AdmissionScheduler::new().with_split_fallback(true);
+        let resident_plan = uncapped
+            .plan(&request(2 * 1024 * MIB, 256 * MIB, 8192), &roomy)
+            .unwrap();
+        let resident = uncapped.admit(resident_plan, &roomy).unwrap();
+        let plan = uncapped
+            .plan_replacing(&incoming, &capped, Some(&resident.id))
+            .unwrap();
+        assert!(plan.gpu_layers > 2, "the released claim must buy layers");
     }
 
     #[test]

@@ -648,6 +648,9 @@ pub struct AppState {
     /// point of that knob is a card shared with other engines, so a client
     /// reading a fit verdict has to see the ceiling the verdict used.
     pub vram_cap_bytes: Option<u64>,
+    /// `NEWTON_ALLOW_SPLIT_PLACEMENT`: kept so the scheduler can be rebuilt
+    /// when another knob is set after it.
+    pub split_placement: bool,
     /// Production reads the live machine; tests inject a fixed snapshot.
     pub hardware_probe: HardwareProbe,
     pub backends: BackendRegistry,
@@ -733,6 +736,7 @@ impl AppState {
             snapshot,
             memory_cap_bytes: None,
             vram_cap_bytes: None,
+            split_placement: false,
             hardware_probe,
             backends,
             models: Arc::new(models),
@@ -784,7 +788,18 @@ impl AppState {
     /// for the same reason as `memory_cap_bytes`.
     pub fn with_vram_cap_bytes(mut self, cap: Option<u64>) -> Self {
         self.vram_cap_bytes = cap;
+        self.rebuild_scheduler();
         self
+    }
+
+    /// The scheduler is built with the knobs this daemon runs under, so every
+    /// place that sets one rebuilds it from the stored values.
+    fn rebuild_scheduler(&mut self) {
+        self.scheduler = Arc::new(
+            AdmissionScheduler::new()
+                .with_split_fallback(self.split_placement)
+                .with_vram_cap(self.vram_cap_bytes),
+        );
     }
 
     /// Let a load that named a required context fall back to a split
@@ -792,9 +807,8 @@ impl AppState {
     /// by default: a split prefill runs partly at processor rates, which is
     /// the pathology the full-placement gate exists to prevent.
     pub fn with_split_placement(mut self, allow: bool) -> Self {
-        if allow {
-            self.scheduler = Arc::new(AdmissionScheduler::new().with_split_fallback(true));
-        }
+        self.split_placement = allow;
+        self.rebuild_scheduler();
         self
     }
 
@@ -3431,7 +3445,7 @@ impl AppState {
         // Owned, because a peer that releases VRAM replaces the plan's
         // snapshot with the fresh reading before admission.
         let mut planning_snapshot = snapshot.clone().unwrap_or_else(|| self.snapshot.clone());
-        let mut peer_yield_lines: Vec<String> = Vec::new();
+                let mut peer_yield_lines: Vec<String> = Vec::new();
         let mut peer_yield_report: Option<crate::peer_yield::YieldReport> = None;
         let mut asked_peers = false;
         let mut plan = loop {
@@ -3482,6 +3496,7 @@ impl AppState {
             }
         };
 
+        
         // Peer-engine yield runs here, between the plan and its admission:
         // the claim is known, nothing has been loaded, and a peer that
         // releases changes what "available" means before the fit check rules
