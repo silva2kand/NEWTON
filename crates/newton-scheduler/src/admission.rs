@@ -590,7 +590,27 @@ impl ResourceScheduler for AdmissionScheduler {
                 .map_err(|_| ScheduleError::Internal("memory ledger lock is poisoned".into()))?;
             ledger.remove(replace)
         };
-        let result = self.plan(request, hardware);
+        // The card still holds the old model's bytes, so `hardware.vram_free`
+        // is the reading with that model resident. Taking the reservation out
+        // of the ledger stops it being charged twice, but the budget is the
+        // *measured* free memory floored at the headroom -- on a card holding
+        // a 3.4 GiB model that floors to zero and no replacement can ever be
+        // planned. Hand the plan the reading it will see once the old model is
+        // stopped, and let admission re-measure before it commits.
+        let projected = old.as_ref().map(|reservation| {
+            let vram = reservation
+                .plan
+                .total_vram_bytes()
+                .min(hardware.vram_total.saturating_sub(hardware.vram_free));
+            HardwareSnapshot {
+                vram_free: hardware.vram_free.saturating_add(vram),
+                ram_available: hardware
+                    .ram_available
+                    .saturating_add(reservation.plan.total_ram_bytes()),
+                ..hardware.clone()
+            }
+        });
+        let result = self.plan(request, projected.as_ref().unwrap_or(hardware));
         if let Some(old) = old {
             if let Ok(mut ledger) = self.ledger.lock() {
                 ledger.insert(old);
@@ -850,6 +870,40 @@ mod tests {
                 capabilities: capabilities(),
             },
         }
+    }
+
+    #[test]
+    fn plan_replacing_sees_the_room_the_old_model_frees() {
+        // The card holds the loaded model, so the measured free VRAM is what
+        // is left after it: 3.4 GiB of a 16 GiB card, which is barely above
+        // the 1.6 GiB headroom. A plain plan has no room for a 2 GiB model and
+        // drops it to CPU; the same plan drawn against the reading the card
+        // will have once the old model is stopped fits on the GPU. This is the
+        // chat-path switch: it planned against the occupied reading and
+        // refused, while POST /load planned after the unload and succeeded.
+        let scheduler = AdmissionScheduler::new();
+        let roomy = hardware(16 * 1024 * MIB, 32 * 1024 * MIB);
+        let resident = scheduler
+            .plan(&request(3 * 1024 * MIB, 512 * MIB, 8192), &roomy)
+            .unwrap();
+        let resident = scheduler.admit(resident, &roomy).unwrap();
+        assert!(resident.plan.claim.vram_bytes > 0);
+
+        let mut occupied = roomy.clone();
+        occupied.vram_free = 3_400 * MIB;
+
+        let incoming = request(2 * 1024 * MIB, 512 * MIB, 8192);
+        let without_credit = scheduler.plan(&incoming, &occupied).unwrap();
+        assert_eq!(without_credit.gpu_layers, 0);
+
+        let before = scheduler.available(&occupied).vram_bytes;
+        let with_credit = scheduler
+            .plan_replacing(&incoming, &occupied, Some(&resident.id))
+            .unwrap();
+        assert_eq!(with_credit.gpu_layers, 32);
+
+        // Planning is a proposal: the old reservation is back in the ledger.
+        assert_eq!(scheduler.available(&occupied).vram_bytes, before);
     }
 
     #[test]

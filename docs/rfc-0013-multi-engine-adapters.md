@@ -1838,6 +1838,21 @@ attempt. The same class as the orphaned engine: a resource acquired by a run
 must be released by that run, not by the path that recorded its outcome
 (`a_run_that_lost_the_row_does_not_hold_the_switch_gate`).
 
+**A switch plans against the card it will have, not the one it has.** The
+budget a plan is drawn from is the *measured* free memory floored at the
+headroom, and the loaded model's bytes are still on the card when the plan is
+made. A replacement therefore saw `free = 624 MiB`, floored to zero after the
+1638 MiB headroom, and refused with `insufficient_vram` -- while the same model
+loaded fine through `POST /v1/newton/load`, which only runs once the old model
+is stopped. `plan_replacing` now hands the planner the reading the card will
+have once the replaced reservation is released (its claim added back to
+`vram_free` and `ram_available`, capped at what is actually used) and admission
+re-measures before it commits, so the chat path and the explicit load take the
+same decision (`plan_replacing_sees_the_room_the_old_model_frees`). The lesson
+generalises: any "does this fit" gate that runs before an unload must be given
+the post-unload reading explicitly, because subtracting the old claim from a
+ledger cannot create room out of a floored budget.
+
 **The hint contract, stated so a client can rely on it.** `peer_yield_hints`
 is flattened onto the error object -- a sibling of `code` and `message`, not
 nested under `details` -- because a client already reads the error body and a
