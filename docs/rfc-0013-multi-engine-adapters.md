@@ -1853,6 +1853,16 @@ generalises: any "does this fit" gate that runs before an unload must be given
 the post-unload reading explicitly, because subtracting the old claim from a
 ledger cannot create room out of a floored budget.
 
+**A refused switch returns the box to the model it had.** Making room stops the
+old model before the replacement is admitted, so every path out of that branch
+owns the restore: the re-plan failing, the probe never lifting, and the
+admission refusing all put the previous model back before the error reaches the
+client. The re-plan also waits up to 6 s for WDDM to report the release and, if
+it still has not, plans against the reading the card owes (`freed_before` plus
+the claim the stopped model held) so a slow driver does not turn a switch that
+would fit into a refusal. Measured on this machine: a refused switch to a
+14.2 GiB model came back 409 with the previous model still serving.
+
 **The hint contract, stated so a client can rely on it.** `peer_yield_hints`
 is flattened onto the error object -- a sibling of `code` and `message`, not
 nested under `details` -- because a client already reads the error body and a

@@ -3615,7 +3615,7 @@ impl AppState {
                                 // at that instant plans against a card that still
                                 // looks occupied, and the plan admission then
                                 // rejects is a plan nobody could satisfy.
-                                for _ in 0..3 {
+                                for _ in 0..12 {
                                     if fresh
                                         .as_ref()
                                         .is_none_or(|snapshot| snapshot.vram_free > freed_before)
@@ -3629,6 +3629,23 @@ impl AppState {
                                         .ok()
                                         .map(|info| HardwareSnapshot::from_hardware(&info));
                                 }
+                                // A driver that has still not reported the
+                                // release plans the replacement into the room
+                                // it just gave up: plan against what the card
+                                // owes, and let admission re-measure before it
+                                // commits.
+                                let expected_free = freed_before
+                                    .saturating_add(previous.plan.total_vram_bytes());
+                                let fresh = fresh.map(|snapshot| {
+                                    if snapshot.vram_free < expected_free {
+                                        HardwareSnapshot {
+                                            vram_free: expected_free,
+                                            ..snapshot
+                                        }
+                                    } else {
+                                        snapshot
+                                    }
+                                });
                                 if let Some(fresh) = fresh {
                                     match self.scheduler.plan_replacing(&request, &fresh, None) {
                                         Ok(replanned) => {
@@ -3647,6 +3664,20 @@ impl AppState {
                                                 OutcomeStage::Admission,
                                                 None,
                                             );
+                                            // The old model was stopped to make
+                                            // room and the replacement still
+                                            // does not plan: put the model the
+                                            // box had back before reporting the
+                                            // refusal, or a refused switch
+                                            // leaves nothing serving at all.
+                                            if let Some(reason) =
+                                                self.restore_previous(Some(previous)).await
+                                            {
+                                                tracing::warn!(
+                                                    reason = %reason,
+                                                    "the previous model could not be restored after a refused switch"
+                                                );
+                                            }
                                             return Err(api_error);
                                         }
                                     }
