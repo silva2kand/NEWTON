@@ -122,7 +122,19 @@ async fn main() -> Result<()> {
     let args = parse_args()?;
     let store = ModelStore::open(&args.db)
         .with_context(|| format!("open model database {}", args.db.display()))?;
-    let hardware = detect().await;
+    let free_memory_cap: Option<u64> = std::env::var("NEWTON_FREE_MEMORY_CAP_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok());
+    let hardware = match free_memory_cap {
+        Some(cap) => {
+            tracing::warn!(
+                cap,
+                "free-memory readings are capped by NEWTON_FREE_MEMORY_CAP_BYTES; a refused load may be this cap and not the machine"
+            );
+            capped_free_memory(detect().await, cap)
+        }
+        None => detect().await,
+    };
     tracing::info!(
         cpu = %hardware.cpu.brand,
         physical_cores = hardware.cpu.physical_cores,
@@ -238,11 +250,11 @@ async fn main() -> Result<()> {
     // settings row a previous run left behind and writes the one this run
     // configures, so a deploy that restarts newtond with no flags keeps the
     // operator's choice.
-    let provisional_probe: newton_api::state::HardwareProbe =
-        Arc::new(|| Box::pin(async { Ok(newton_hardware::detect().await) }));
-    let yielder = peer_yielder(&args, &store, provisional_probe)?;
+    let probe = capped_probe(free_memory_cap);
+    let yielder = peer_yielder(&args, &store, probe.clone())?;
     let state = Arc::new({
-        let state = AppState::new(hardware, backends, store, args.api_token.clone());
+        let state = AppState::new(hardware, backends, store, args.api_token.clone())
+            .with_hardware_probe(probe);
         match yielder {
             Some(yielder) => state.with_peer_yielder(Arc::new(yielder)),
             None => state,
@@ -477,6 +489,37 @@ fn peer_yielder(
 /// The settings key the yielder's configuration lives under.
 const PEER_YIELD_SETTING: &str = "peer_yield.peers";
 
+/// A QA knob: report less free memory than the machine has, so a memory
+/// refusal -- and the `peer_yield_hints` a client reads out of it -- can be
+/// produced on a box where the planner would otherwise degrade to a CPU layout
+/// instead of refusing. The reading is capped, never raised, and the cap is
+/// logged at startup, so a refusal it caused is not read as the machine being
+/// full.
+fn capped_free_memory(
+    mut hardware: newton_core::hardware::HardwareInfo,
+    cap: u64,
+) -> newton_core::hardware::HardwareInfo {
+    hardware.memory.available_bytes = hardware.memory.available_bytes.min(cap);
+    for gpu in &mut hardware.gpus {
+        gpu.vram_free_bytes = gpu.vram_free_bytes.map(|free| free.min(cap));
+    }
+    hardware
+}
+
+/// The probe the daemon plans against: the machine, or the machine with its
+/// free-memory readings capped when `NEWTON_FREE_MEMORY_CAP_BYTES` is set.
+fn capped_probe(cap: Option<u64>) -> newton_api::state::HardwareProbe {
+    Arc::new(move || {
+        Box::pin(async move {
+            let hardware = newton_hardware::detect().await;
+            Ok(match cap {
+                Some(cap) => capped_free_memory(hardware, cap),
+                None => hardware,
+            })
+        })
+    })
+}
+
 fn parse_args() -> Result<Args> {
     let mut args = Args::default();
     let mut iterator = std::env::args().skip(1);
@@ -702,7 +745,8 @@ fn print_help() {
            --yield-allow-process-stop  let Newton stop a process peer (Windows; alias --peer-allow-stop)\n\
            --help                 show this help\n\n\
          Environment:\n\
-           NEWTON_API_TOKEN       require this token for requests from other computers (unset means open); a reverse proxy on this computer bypasses it"
+           NEWTON_API_TOKEN       require this token for requests from other computers (unset means open); a reverse proxy on this computer bypasses it
+           NEWTON_FREE_MEMORY_CAP_BYTES  cap the free-memory reading, so a memory refusal can be reproduced on a large machine (a QA knob; logged at startup)"
     );
 }
 
@@ -769,6 +813,41 @@ mod tests {
             include_str!("main.rs").contains("--llama-speculative-dflash2")
                 && include_str!("main.rs").contains("--llama-min-dflash2-build"),
             "newtond must carry the DFlash2 capability and attestation flags"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_cap {
+    use super::*;
+
+    /// The knob lowers the free reading and never raises it: a cap above the
+    /// machine's real reading must leave that reading alone, or the demo knob
+    /// would silently pretend the machine has more memory than it does.
+    #[tokio::test]
+    async fn the_cap_lowers_free_readings_and_never_raises_them() {
+        let detected = newton_hardware::detect().await;
+        let cap = 64 * 1024 * 1024;
+        let capped = capped_free_memory(detected.clone(), cap);
+        assert_eq!(capped.memory.available_bytes, cap);
+        assert!(capped
+            .gpus
+            .iter()
+            .all(|gpu| gpu.vram_free_bytes.unwrap_or(0) <= cap));
+
+        let raised = capped_free_memory(detected.clone(), u64::MAX);
+        assert_eq!(raised.memory.available_bytes, detected.memory.available_bytes);
+        assert_eq!(
+            raised
+                .gpus
+                .iter()
+                .map(|gpu| gpu.vram_free_bytes)
+                .collect::<Vec<_>>(),
+            detected
+                .gpus
+                .iter()
+                .map(|gpu| gpu.vram_free_bytes)
+                .collect::<Vec<_>>()
         );
     }
 }

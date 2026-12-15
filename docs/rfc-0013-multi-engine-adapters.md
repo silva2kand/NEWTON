@@ -1817,6 +1817,16 @@ tested across a restart
 `deploy.cmd` restart would quietly turn the feature off, or turn a stop
 permission into a decline.
 
+**A refusal can be reproduced on a box that never refuses.** With 127 GiB of
+RAM, every VRAM shortfall on this machine degrades to a CPU layout instead of
+refusing, so the hints a client's "unload and retry" button reads would have no
+way to appear outside a unit test. `NEWTON_FREE_MEMORY_CAP_BYTES` caps the
+free-memory reading the planner sees: it lowers and never raises, applies to the
+startup reading and to the per-admission probe, and newtond logs the cap at
+startup so a refusal it caused is not read as the machine being full. Planning
+refuses against the capped reading before anything is allocated, so a capped
+refusal costs nothing (`the_cap_lowers_free_readings_and_never_raises_them`).
+
 **A process nobody on the list covers can still be named.** The engine
 that holds the card on this machine is `strata-poly` behind a python front
 end, and strata is not one of the four adapters; a closed list would therefore
