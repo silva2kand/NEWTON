@@ -1827,6 +1827,17 @@ startup so a refusal it caused is not read as the machine being full. Planning
 refuses against the capped reading before anything is allocated, so a capped
 refusal costs nothing (`the_cap_lowers_free_readings_and_never_raises_them`).
 
+**A run that loses its row still owns the gate it took.** The prompt-driven
+load's terminal row can hit the `cancel_reason unknown` invariant, and `finish`
+returns early when another path has already claimed the row -- which left the
+generation registered and answered every later model switch with
+`model_switch_in_progress` until the process restarted, while the client saw
+only its own probe's 404. Deregistration is therefore not conditional on owning
+the row: the losing path drops it, and the guard drops it again after its last
+attempt. The same class as the orphaned engine: a resource acquired by a run
+must be released by that run, not by the path that recorded its outcome
+(`a_run_that_lost_the_row_does_not_hold_the_switch_gate`).
+
 **The hint contract, stated so a client can rely on it.** `peer_yield_hints`
 is flattened onto the error object -- a sibling of `code` and `message`, not
 nested under `details` -- because a client already reads the error body and a

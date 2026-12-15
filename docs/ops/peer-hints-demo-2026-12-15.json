@@ -140,5 +140,35 @@
     "state_now": "On the uncapped daemon the same route answers memory.available_bytes 77588725760 and gpus[0].vram_free_bytes 2512388096, and fits-here returns real verdicts (fits_streaming for ids 8 and 9) instead of 'too large'.",
     "closed_because": "Discoverable by the client: the route now says memory_cap_bytes, so the same page can label the reading as capped."
   },
-  "orphan_note": "Scripted daemon restarts must stop the engine first or bind the child to a Job Object, exactly as the desktop app does: taskkill /F or Stop-Process -Force on newtond alone orphans llama-server, which keeps its port and its model loaded (observed: pid 50692 held 8423 and model 8 after its parent was forced down)."
+  "orphan_note": "Scripted daemon restarts must stop the engine first or bind the child to a Job Object, exactly as the desktop app does: taskkill /F or Stop-Process -Force on newtond alone orphans llama-server, which keeps its port and its model loaded (observed: pid 50692 held 8423 and model 8 after its parent was forced down).",
+  "real_refusal_no_cap": {
+    "at": "2026-12-15T17:24Z",
+    "what": "A model switch from a chat request, with no cap set: qwen2.5-3b-instruct loaded, Nanbeige asked for by name.",
+    "status": 409,
+    "code": "insufficient_vram",
+    "message": "not enough free VRAM at admission: the model needs 3311 MiB for weights and a 512-token KV cache, 472 MiB is available after 1638 MiB of headroom",
+    "free_vram_at_admission_bytes": 2213543936,
+    "peer_yield_hints": {
+      "resource": "vram",
+      "shortfall_bytes": {
+        "vram": 2976831846,
+        "ram": 0
+      },
+      "holders": [
+        {
+          "peer": "process",
+          "port": 18081,
+          "name": "strata-poly",
+          "method": "reported_only"
+        }
+      ]
+    },
+    "why_it_matters": "This is the memory-refusal-with-hints path firing on a real condition rather than under the QA cap: the card is genuinely short at admission and the hint names the engine that holds it. The RAM path still has no real-condition demonstration on this box; the VRAM path now does."
+  },
+  "switch_gate_wedge": {
+    "symptom": "After a chat request for a model that was not loaded, every later model switch answered 429 model_switch_in_progress. A client saw only its own probe 404, so the server looked dead for hours.",
+    "cause": "The prompt-driven load's terminal row hit the 'cancel_reason unknown' invariant; finish() returned early because another path had already claimed the row, and that early return never deregistered the generation. active_generation_count() stayed above zero for the process lifetime.",
+    "fix": "finish() deregisters on that path and RunGuard::drop deregisters unconditionally after its last attempt (a_run_that_lost_the_row_does_not_hold_the_switch_gate). Verified live: after a 409 refusal on a switch, the next chat answered 200 in 2.39 s instead of 429.",
+    "also": "The 404 was a second bug: Newton had no /props and no /v1/models/{id}, so a llama-server-shaped client reported 'not a model server'. Both now answer."
+  }
 }
