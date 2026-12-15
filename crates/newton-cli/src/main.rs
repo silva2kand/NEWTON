@@ -125,6 +125,15 @@ async fn main() -> Result<()> {
     let free_memory_cap: Option<u64> = std::env::var("NEWTON_FREE_MEMORY_CAP_BYTES")
         .ok()
         .and_then(|value| value.trim().parse().ok());
+    let vram_cap: Option<u64> = std::env::var("NEWTON_VRAM_CAP_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse().ok());
+    if let Some(cap) = vram_cap {
+        tracing::warn!(
+            cap,
+            "the VRAM reading is capped by NEWTON_VRAM_CAP_BYTES; models plan inside that ceiling and a refusal may be the cap, not the card"
+        );
+    }
     let hardware = match free_memory_cap {
         Some(cap) => {
             tracing::warn!(
@@ -134,6 +143,10 @@ async fn main() -> Result<()> {
             capped_free_memory(detect().await, cap)
         }
         None => detect().await,
+    };
+    let hardware = match vram_cap {
+        Some(cap) => capped_vram_free(hardware, cap),
+        None => hardware,
     };
     tracing::info!(
         cpu = %hardware.cpu.brand,
@@ -250,12 +263,22 @@ async fn main() -> Result<()> {
     // settings row a previous run left behind and writes the one this run
     // configures, so a deploy that restarts newtond with no flags keeps the
     // operator's choice.
-    let probe = capped_probe(free_memory_cap);
+    let allow_split = std::env::var("NEWTON_ALLOW_SPLIT_PLACEMENT")
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if allow_split {
+        tracing::warn!(
+            "split placement is enabled (NEWTON_ALLOW_SPLIT_PLACEMENT): a model that does not fit whole is planned with some layers on the processor"
+        );
+    }
+    let probe = capped_probe(free_memory_cap, vram_cap);
     let yielder = peer_yielder(&args, &store, probe.clone())?;
     let state = Arc::new({
         let state = AppState::new(hardware, backends, store, args.api_token.clone())
             .with_hardware_probe(probe)
-            .with_memory_cap_bytes(free_memory_cap);
+            .with_memory_cap_bytes(free_memory_cap)
+            .with_vram_cap_bytes(vram_cap)
+            .with_split_placement(allow_split);
         match yielder {
             Some(yielder) => state.with_peer_yielder(Arc::new(yielder)),
             None => state,
@@ -507,16 +530,36 @@ fn capped_free_memory(
     hardware
 }
 
-/// The probe the daemon plans against: the machine, or the machine with its
-/// free-memory readings capped when `NEWTON_FREE_MEMORY_CAP_BYTES` is set.
-fn capped_probe(cap: Option<u64>) -> newton_api::state::HardwareProbe {
+/// The card a shared machine keeps for other engines: the VRAM reading is
+/// capped, never raised, and only the card is touched. `NEWTON_VRAM_CAP_BYTES`
+/// answers "run every local model inside this much VRAM"; the free-memory cap
+/// above throttles RAM as well, which turns a card ceiling into a RAM refusal.
+fn capped_vram_free(
+    mut hardware: newton_core::hardware::HardwareInfo,
+    cap: u64,
+) -> newton_core::hardware::HardwareInfo {
+    for gpu in &mut hardware.gpus {
+        gpu.vram_free_bytes = gpu.vram_free_bytes.map(|free| free.min(cap));
+    }
+    hardware
+}
+
+/// The probe the daemon plans against: the machine, or the machine with the
+/// readings `NEWTON_FREE_MEMORY_CAP_BYTES` and `NEWTON_VRAM_CAP_BYTES` cap.
+fn capped_probe(
+    memory_cap: Option<u64>,
+    vram_cap: Option<u64>,
+) -> newton_api::state::HardwareProbe {
     Arc::new(move || {
         Box::pin(async move {
-            let hardware = newton_hardware::detect().await;
-            Ok(match cap {
-                Some(cap) => capped_free_memory(hardware, cap),
-                None => hardware,
-            })
+            let mut hardware = newton_hardware::detect().await;
+            if let Some(cap) = memory_cap {
+                hardware = capped_free_memory(hardware, cap);
+            }
+            if let Some(cap) = vram_cap {
+                hardware = capped_vram_free(hardware, cap);
+            }
+            Ok(hardware)
         })
     })
 }
@@ -747,7 +790,9 @@ fn print_help() {
            --help                 show this help\n\n\
          Environment:\n\
            NEWTON_API_TOKEN       require this token for requests from other computers (unset means open); a reverse proxy on this computer bypasses it
-           NEWTON_FREE_MEMORY_CAP_BYTES  cap the free-memory reading, so a memory refusal can be reproduced on a large machine (a QA knob; logged at startup)"
+           NEWTON_FREE_MEMORY_CAP_BYTES  cap the free-memory reading, so a memory refusal can be reproduced on a large machine (a QA knob; logged at startup)
+           NEWTON_VRAM_CAP_BYTES  cap the card's free-VRAM reading, so every model plans inside a ceiling a shared machine keeps for other engines (logged at startup)
+           NEWTON_ALLOW_SPLIT_PLACEMENT  plan a model that does not fit whole with some layers on the processor instead of refusing it (logged at startup)"
     );
 }
 
@@ -838,6 +883,36 @@ mod memory_cap {
 
         let raised = capped_free_memory(detected.clone(), u64::MAX);
         assert_eq!(raised.memory.available_bytes, detected.memory.available_bytes);
+        assert_eq!(
+            raised
+                .gpus
+                .iter()
+                .map(|gpu| gpu.vram_free_bytes)
+                .collect::<Vec<_>>(),
+            detected
+                .gpus
+                .iter()
+                .map(|gpu| gpu.vram_free_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The VRAM ceiling is the card's alone. Capping the free-memory reading
+    /// throttles RAM too, which turns "run every model inside 8 GiB of VRAM"
+    /// into `insufficient_ram` for every model that offloads to the processor.
+    #[tokio::test]
+    async fn the_vram_cap_lowers_free_vram_and_leaves_ram_alone() {
+        let detected = newton_hardware::detect().await;
+        let cap = 64 * 1024 * 1024;
+        let capped = capped_vram_free(detected.clone(), cap);
+        assert_eq!(capped.memory.available_bytes, detected.memory.available_bytes);
+        assert!(!capped.gpus.is_empty());
+        assert!(capped
+            .gpus
+            .iter()
+            .all(|gpu| gpu.vram_free_bytes.unwrap_or(0) <= cap));
+
+        let raised = capped_vram_free(detected.clone(), u64::MAX);
         assert_eq!(
             raised
                 .gpus

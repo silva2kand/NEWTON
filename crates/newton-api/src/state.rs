@@ -644,6 +644,10 @@ pub struct AppState {
     /// that shows a fit verdict must be able to say the reading behind it is
     /// capped, or a synthetic floor reads as "this machine has 256 MiB".
     pub memory_cap_bytes: Option<u64>,
+    /// Set only by newtond's VRAM ceiling (`NEWTON_VRAM_CAP_BYTES`). The whole
+    /// point of that knob is a card shared with other engines, so a client
+    /// reading a fit verdict has to see the ceiling the verdict used.
+    pub vram_cap_bytes: Option<u64>,
     /// Production reads the live machine; tests inject a fixed snapshot.
     pub hardware_probe: HardwareProbe,
     pub backends: BackendRegistry,
@@ -728,6 +732,7 @@ impl AppState {
             hardware,
             snapshot,
             memory_cap_bytes: None,
+            vram_cap_bytes: None,
             hardware_probe,
             backends,
             models: Arc::new(models),
@@ -772,6 +777,24 @@ impl AppState {
     /// capped number cannot pass as a measurement.
     pub fn with_memory_cap_bytes(mut self, cap: Option<u64>) -> Self {
         self.memory_cap_bytes = cap;
+        self
+    }
+
+    /// The VRAM ceiling newtond applied to its readings, reported to clients
+    /// for the same reason as `memory_cap_bytes`.
+    pub fn with_vram_cap_bytes(mut self, cap: Option<u64>) -> Self {
+        self.vram_cap_bytes = cap;
+        self
+    }
+
+    /// Let a load that named a required context fall back to a split
+    /// placement when no full one fits (`NEWTON_ALLOW_SPLIT_PLACEMENT`). Off
+    /// by default: a split prefill runs partly at processor rates, which is
+    /// the pathology the full-placement gate exists to prevent.
+    pub fn with_split_placement(mut self, allow: bool) -> Self {
+        if allow {
+            self.scheduler = Arc::new(AdmissionScheduler::new().with_split_fallback(true));
+        }
         self
     }
 

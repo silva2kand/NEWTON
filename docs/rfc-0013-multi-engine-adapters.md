@@ -1827,6 +1827,31 @@ startup so a refusal it caused is not read as the machine being full. Planning
 refuses against the capped reading before anything is allocated, so a capped
 refusal costs nothing (`the_cap_lowers_free_readings_and_never_raises_them`).
 
+**A card you share needs a ceiling, and a ceiling needs split placement.**
+`NEWTON_FREE_MEMORY_CAP_BYTES` caps every free-memory reading, RAM included,
+which is right for reproducing a memory refusal and wrong for "run every local
+model inside 8 GiB of VRAM": the models that honour that ceiling do it by
+keeping layers on the processor, and a capped RAM reading refuses them as
+`insufficient_ram`. `NEWTON_VRAM_CAP_BYTES` caps only the card, is lowered-only
+like its sibling, is logged at startup, and is disclosed as `vram_cap_bytes`
+next to `memory_cap_bytes` on `/v1/newton/hardware` and the fit route. The
+ceiling then meets the full-placement gate: a chat-driven load must be held
+whole on the card (the row 421 prefill pathology), so a model whose weights
+exceed the ceiling was refused while an explicit load of the same model planned
+five GPU layers and served. `NEWTON_ALLOW_SPLIT_PLACEMENT` resolves that as an
+operator choice rather than a default: when it is set, a load that named a
+required context falls back to the split placement the ungated path would have
+planned, at the context floor, and the plan carries
+`partial offload: N of M layers on the GPU`. Off by default, because for a
+dense model a split prefill is the 600 s pathology the gate exists to prevent
+(`split_placement_is_opt_in_and_only_then_plans`).
+
+Measured on this machine (RTX A5000 16 GiB, `strata-poly` holding 11.4 GiB) with
+`NEWTON_VRAM_CAP_BYTES=8589934592`: qwen2.5-3b 2.24 GiB, Nanbeige 3.16 GiB,
+MiniCPM5-15B 2.27 GiB, Qwen4-35B-A3B 1.67 GiB, Qwen4-35B-A3B-Uncensored
+(IQ2_XS) 1.66 GiB -- every active model served under 3.2 GiB, and a chat-request
+switch across all five returned 200 every time in 5.5-13.1 s.
+
 **A run that loses its row still owns the gate it took.** The prompt-driven
 load's terminal row can hit the `cancel_reason unknown` invariant, and `finish`
 returns early when another path has already claimed the row -- which left the

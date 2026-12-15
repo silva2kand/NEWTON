@@ -1306,6 +1306,7 @@ async fn hardware(State(state): State<Arc<AppState>>) -> Json<Value> {
     // QA cap when one is set: a capped number must not pass for a measurement.
     let mut reading = serde_json::to_value(&state.hardware).unwrap_or_else(|_| json!({}));
     reading["memory_cap_bytes"] = json!(state.memory_cap_bytes);
+    reading["vram_cap_bytes"] = json!(state.vram_cap_bytes);
     Json(reading)
 }
 
@@ -1629,6 +1630,7 @@ async fn batch_fits_here(
         "free_bytes": snapshot.vram_free,
         "ram_available_bytes": snapshot.ram_available,
         "memory_cap_bytes": state.memory_cap_bytes,
+        "vram_cap_bytes": state.vram_cap_bytes,
         "models": rows,
     })))
 }

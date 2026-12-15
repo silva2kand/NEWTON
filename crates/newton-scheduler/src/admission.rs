@@ -151,6 +151,12 @@ pub fn claim_for(
 pub struct AdmissionScheduler {
     ledger: Mutex<MemoryLedger>,
     next_id: AtomicU64,
+    /// A load that named a required context must be held whole on the card
+    /// (the 600 s split-prefill pathology, row 421). A machine that runs
+    /// every local model inside a VRAM ceiling cannot honour that for models
+    /// whose weights exceed the ceiling, so the split placement is opt-in:
+    /// set by newtond from `NEWTON_ALLOW_SPLIT_PLACEMENT`.
+    split_fallback: bool,
 }
 
 impl Default for AdmissionScheduler {
@@ -164,7 +170,14 @@ impl AdmissionScheduler {
         Self {
             ledger: Mutex::new(MemoryLedger::new()),
             next_id: AtomicU64::new(1),
+            split_fallback: false,
         }
+    }
+
+    /// Accept a split placement when no full one fits the required context.
+    pub fn with_split_fallback(mut self, allow: bool) -> Self {
+        self.split_fallback = allow;
+        self
     }
 
     fn build_plan(
@@ -498,6 +511,7 @@ impl ResourceScheduler for AdmissionScheduler {
                         && capabilities.kv_quant_q8_0
                         && quantized_per_token > 0;
                     if gated {
+                        let mut split_fallback = false;
                         let choice = if full_at(base_context, kv_per_token)
                             <= available.vram_bytes
                         {
@@ -513,6 +527,17 @@ impl ResourceScheduler for AdmissionScheduler {
                             && full_at(floor, quantized_per_token) <= available.vram_bytes
                         {
                             (floor, quantized_per_token, true)
+                        } else if self.split_fallback {
+                            // No full placement fits the required context. A
+                            // refusal here makes every model that has to keep
+                            // layers off the card unusable from a chat request
+                            // -- the models a shared machine keeps inside a
+                            // VRAM ceiling are exactly those. Plan the split
+                            // placement the ungated path would have planned,
+                            // at the context floor, and say what it costs: a
+                            // split prefill runs partly at processor rates.
+                            split_fallback = true;
+                            (floor, kv_per_token, false)
                         } else {
                             return Err(self.fit_rejection(
                                 request,
@@ -523,6 +548,12 @@ impl ResourceScheduler for AdmissionScheduler {
                                 full_at(floor, kv_per_token),
                             ));
                         };
+                        if split_fallback {
+                            warnings.push(format!(
+                                "no full placement fits {} tokens: planning a split placement, so prefill runs partly on the processor",
+                                choice.0
+                            ));
+                        }
                         let mut clamped = request.clone();
                         clamped.requirements.context_tokens = choice.0;
                         (clamped, choice.1, choice.2)
@@ -536,6 +567,13 @@ impl ResourceScheduler for AdmissionScheduler {
 
         let (mut plan, reduced) =
             self.fit_context(&fit_request, hardware, kv_per_token_used, &available, warnings)?;
+        if plan.gpu_layers < request.requirements.total_layers.max(1) {
+            plan.warnings.push(format!(
+                "partial offload: {} of {} layers on the GPU; the rest runs on the processor",
+                plan.gpu_layers,
+                request.requirements.total_layers.max(1)
+            ));
+        }
         if quantized_by_gate {
             plan.kv_cache_type = KvCacheType::Q8_0;
             plan.warnings.push(
@@ -904,6 +942,29 @@ mod tests {
 
         // Planning is a proposal: the old reservation is back in the ledger.
         assert_eq!(scheduler.available(&occupied).vram_bytes, before);
+    }
+
+    #[test]
+    fn split_placement_is_opt_in_and_only_then_plans() {
+        // The full-placement gate is a latency guard (row 421), so a switch
+        // must keep refusing unless the operator asked for split placement.
+        // A machine that keeps every model inside a VRAM ceiling needs the
+        // split: the model's weights are larger than the ceiling by design.
+        let hardware = hardware(8 * 1024 * MIB, 32 * 1024 * MIB);
+        let mut request = request(12 * 1024 * MIB, 1024 * MIB, 8192);
+        request.required_context_tokens = Some(512);
+
+        let strict = AdmissionScheduler::new();
+        assert!(strict.plan(&request, &hardware).is_err());
+
+        let allowed = AdmissionScheduler::new().with_split_fallback(true);
+        let plan = allowed.plan(&request, &hardware).unwrap();
+        assert!(plan.gpu_layers < request.requirements.total_layers);
+        assert!(
+            plan.warnings.iter().any(|warning| warning.contains("partial offload")),
+            "the plan must say it runs partly on the processor: {:?}",
+            plan.warnings
+        );
     }
 
     #[test]
