@@ -848,6 +848,15 @@ impl InferenceBackend for LlamaCppBackend {
             // of step and hides the difference until a long prompt meets it.
             .arg("-np")
             .arg("1")
+            // The default prefill batch allocates a compute buffer sized for
+            // 2,048-token chunks, and on a card this tight that buffer
+            // overruns mid-prefill: the server exits 1 with nothing in its
+            // log (measured 2026-12-16, standalone, 2,048 of 3,450 tokens
+            // processed). The same prompt at -ub 256 -b 512 served in 40 s.
+            .arg("-ub")
+            .arg("256")
+            .arg("-b")
+            .arg("512")
             .arg("--metrics")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
