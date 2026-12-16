@@ -3258,7 +3258,23 @@ impl AppState {
             return Err(engine_stopping_error());
         }
 
-        let requirements = requirements(&record, profile);
+        // The profile names the context a load *aims* at, not the most the
+        // model may hold. A chat-driven load carries the prompt's own size;
+        // clamping that to the profile's target plans a short context, and the
+        // refusal that follows (4,742 tokens on a model that holds ten times
+        // more) reads as the machine being full. Let the requirement reach the
+        // prompt, bounded by what the model declares, and let the fit decide
+        // how many layers pay for it -- down to none, with the KV in RAM.
+        let mut requirements = requirements(&record, profile);
+        if let Some(required) = placement.required_context_tokens {
+            let ceiling = record.context_length.unwrap_or(required).max(required);
+            let wanted = required.min(ceiling);
+            if wanted > requirements.context_tokens {
+                requirements.kv_cache_bytes =
+                    newton_models::recommend::estimate_kv_bytes(&record, wanted);
+                requirements.context_tokens = wanted;
+            }
+        }
         attempt.set_stage(OutcomeStage::Admission);
 
         // The declared refusal posture is checked against facts before any
