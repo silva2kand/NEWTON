@@ -75,12 +75,8 @@ pub async fn list_models(
     let models = state.models.list()?;
     let bindings = state.models.model_id_bindings()?;
     let labels = model_id_labels(&models, &bindings);
-    let loaded_id = state
-        .loaded
-        .read()
-        .await
-        .as_ref()
-        .map(|loaded| loaded.record.id);
+    let loaded = state.loaded.read().await.clone();
+    let loaded_id = loaded.as_ref().map(|loaded| loaded.record.id);
 
     // The response is the OpenAI shape and nothing else: {object, data}.
     // Archived models are out of it entirely; they answer under
@@ -101,6 +97,15 @@ pub async fn list_models(
                 "owned_by": "newton",
                 "loaded": loaded_id == Some(model.id),
                 "archived": model.archived,
+                // Three numbers, because one is not enough to size a prompt:
+                // what the model was trained for, what the loaded plan serves,
+                // and what the machine can plan on demand.
+                "context_trained": model.context_length,
+                "context_served": loaded
+                    .as_ref()
+                    .filter(|loaded| loaded.record.id == model.id)
+                    .map(|loaded| loaded.plan.context_tokens),
+                "context_max_fitting": state.max_fitting_context(model),
             })
         })
         .collect();

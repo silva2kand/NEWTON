@@ -1981,6 +1981,55 @@ impl AppState {
     /// The verdict against an explicit snapshot. Every verdict a panel shows
     /// side by side must come from the same snapshot, or the rows are not
     /// comparable with each other.
+    /// The largest context this model can be planned at right now, given the
+    /// caps, the holders and the machine's free memory. A client sizing a
+    /// prompt needs this number, not the model's trained maximum and not the
+    /// context of whatever plan happens to be loaded: a single published
+    /// window made DSH refuse a 21,721-token turn against a served 17,528
+    /// while the machine could plan far more (2026-12-16).
+    pub fn max_fitting_context(&self, record: &ModelRecord) -> u32 {
+        let trained = record.context_length.unwrap_or(4096).max(512);
+        let Ok(backend) = self.select_backend(record) else {
+            return 0;
+        };
+        let mut best = 0u32;
+        let mut low = 512u32;
+        let mut high = trained;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let request = ScheduleRequest {
+                model_id: record.id,
+                variant_id: None,
+                profile_id: None,
+                requirements: requirements(record, Profile::Performance),
+                backend: BackendCandidate {
+                    name: backend.name().to_string(),
+                    capabilities: backend.capabilities(),
+                },
+                expert_routing: None,
+                kv_offload: None,
+                kv_quant_allowed: true,
+                required_context_tokens: Some(mid),
+            };
+            match self.scheduler.plan(&request, &self.snapshot) {
+                Ok(_) => {
+                    best = mid;
+                    low = match mid.checked_add(1) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                }
+                Err(_) => {
+                    if mid == 0 {
+                        break;
+                    }
+                    high = mid - 1;
+                }
+            }
+        }
+        best
+    }
+
     pub fn fits_here_with_snapshot(
         &self,
         record: &ModelRecord,
