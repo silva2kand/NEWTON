@@ -271,7 +271,29 @@ fn estimated_prompt_tokens(messages: &[ChatMessage]) -> u32 {
         .iter()
         .map(|message| message.content.chars().count())
         .sum();
-    let estimate = characters / 3 + messages.len() * 8;
+    estimate_tokens(characters, messages.len() * 8)
+}
+
+/// Tool schemas are prompt, not metadata: the engine reads them out of the
+/// same context the messages occupy. An agent framework ships tens of
+/// thousands of characters of them, so counting only the messages let a
+/// 23,785-token request look like a short one, skip the grow, and be refused
+/// by the engine at the loaded 8,192.
+fn tools_prompt_tokens(tools: &[Value]) -> u32 {
+    let characters: usize = tools
+        .iter()
+        .map(|tool| match serde_json::to_string(tool) {
+            Ok(text) => text.chars().count(),
+            // A schema that will not serialize is not free either; charge the
+            // request the default reserve rather than nothing.
+            Err(_) => DEFAULT_REPLY_BUDGET_TOKENS as usize,
+        })
+        .sum();
+    estimate_tokens(characters, tools.len() * 8)
+}
+
+fn estimate_tokens(characters: usize, overhead: usize) -> u32 {
+    let estimate = characters / 3 + overhead;
     estimate.min(u32::MAX as usize) as u32
 }
 
@@ -322,6 +344,7 @@ const DEFAULT_REPLY_BUDGET_TOKENS: u32 = 4_096;
 async fn ensure_context_for_prompt(
     state: &Arc<AppState>,
     messages: &[ChatMessage],
+    tools_tokens: u32,
     target: Option<i64>,
     reply_budget: u32,
 ) -> Result<CountMethod, ApiError> {
@@ -334,7 +357,7 @@ async fn ensure_context_for_prompt(
         return Ok(CountMethod::Estimated);
     }
     let capabilities = loaded.backend.capabilities();
-    let mut needed = estimated_prompt_tokens(messages);
+    let mut needed = estimated_prompt_tokens(messages).saturating_add(tools_tokens);
     let mut method = CountMethod::Estimated;
     // The estimate overcounts by a third or more. Ask the backend's tokenizer
     // once the estimate is near the decision that matters, so a short prompt
@@ -1026,7 +1049,8 @@ pub async fn chat_completions(
 
     // A client changes the model by naming another registered model. Load it
     // before the engine gate, because a load takes the engine write lock.
-    let needed = estimated_prompt_tokens(&messages);
+    let tools_tokens = tools_prompt_tokens(&tools);
+    let needed = estimated_prompt_tokens(&messages).saturating_add(tools_tokens);
     state.note_prompt_context(needed);
     // The client's own reply budget, else the default reservation. Prompt
     // tokens alone are half of a context requirement.
@@ -1052,7 +1076,8 @@ pub async fn chat_completions(
         let target = load_requested_model(&state, model.as_deref(), needed, reply_budget).await?;
         // A model loaded with a small context must grow before it can read a
         // long prompt. This also covers a profile the user chose by hand.
-        if ensure_context_for_prompt(&state, &messages, target, reply_budget).await?
+        if ensure_context_for_prompt(&state, &messages, tools_tokens, target, reply_budget)
+            .await?
             == CountMethod::Exact
         {
             count_used = CountMethod::Exact;
@@ -4880,6 +4905,26 @@ mod tests {
         // zero budget is a zero, never a wrap.
         assert_eq!(reply_budget_for(None, Some(4_430), 4_430), 0);
         assert_eq!(reply_budget_for(None, Some(4_430), 9_000), 0);
+    }
+
+    /// Tool schemas are context the engine reads. A client that ships a large
+    /// one must be planned for it, or the request is refused at the loaded
+    /// context after the fact (23,785 tokens against an 8,192 plan).
+    #[test]
+    fn tool_schemas_count_toward_the_prompt() {
+        let small = vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})];
+        let large = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "edit", "description": "x".repeat(60_000) }
+        })];
+        let small_tokens = tools_prompt_tokens(&small);
+        let large_tokens = tools_prompt_tokens(&large);
+        assert!(small_tokens > 0, "a schema is never free");
+        assert!(
+            large_tokens > 20_000,
+            "60,000 characters of schema must charge the context: {large_tokens}"
+        );
+        assert_eq!(tools_prompt_tokens(&[]), 0);
     }
 
     #[test]
