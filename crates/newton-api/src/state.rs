@@ -3317,18 +3317,12 @@ impl AppState {
         let mut requirements = requirements(&record, profile);
         if let Some(required) = placement.required_context_tokens {
             let ceiling = record.context_length.unwrap_or(required).max(required);
-            // Plan at the request, not at the profile's target. A 21,721-token
-            // turn aimed at a 65,536-token plan spends the VRAM budget on KV
-            // and leaves 7 of 44 layers on the card; the same turn planned at
-            // 24,576 keeps ~25 layers and prefills in tens of seconds. Rounded
-            // to 4,096 so neighbouring prompt sizes share one plan instead of
-            // reloading per token.
-            const STEP: u32 = 4096;
-            let rounded = required.div_ceil(STEP).saturating_mul(STEP);
-            let wanted = rounded.clamp(512, ceiling);
-            requirements.kv_cache_bytes =
-                newton_models::recommend::estimate_kv_bytes(&record, wanted);
-            requirements.context_tokens = wanted;
+            let wanted = required.min(ceiling);
+            if wanted > requirements.context_tokens {
+                requirements.kv_cache_bytes =
+                    newton_models::recommend::estimate_kv_bytes(&record, wanted);
+                requirements.context_tokens = wanted;
+            }
         }
         attempt.set_stage(OutcomeStage::Admission);
 
