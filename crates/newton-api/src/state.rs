@@ -4186,9 +4186,12 @@ impl AppState {
     /// dropped a dead model.
     pub async fn check_loaded_process(&self) -> bool {
         let _guard = self.load_lock.lock().await;
-        let exited = match self.loaded.read().await.as_ref() {
-            Some(model) => model.backend.process_exited().await,
-            None => false,
+        let (exited, last_stderr) = match self.loaded.read().await.as_ref() {
+            Some(model) => (
+                model.backend.process_exited().await,
+                model.backend.last_stderr(),
+            ),
+            None => (false, None),
         };
         if !exited {
             return false;
@@ -4200,11 +4203,22 @@ impl AppState {
                 .last_resource_delta
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            tracing::warn!(
-                model_id = model.record.id,
-                model = %model.record.name,
-                "the backend process exited; the model is no longer loaded"
-            );
+            // The process that died knows why; without its tail the row only
+            // says "no typed failure", which is how a crashed backend hid
+            // behind stream errors for a night (2026-12-16).
+            match last_stderr {
+                Some(tail) => tracing::warn!(
+                    model_id = model.record.id,
+                    model = %model.record.name,
+                    stderr = %tail,
+                    "the backend process exited; the model is no longer loaded"
+                ),
+                None => tracing::warn!(
+                    model_id = model.record.id,
+                    model = %model.record.name,
+                    "the backend process exited; the model is no longer loaded"
+                ),
+            }
         }
         true
     }

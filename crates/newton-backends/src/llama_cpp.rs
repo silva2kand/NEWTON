@@ -536,6 +536,10 @@ pub struct LlamaCppBackend {
     identity: Mutex<Option<LoadIdentity>>,
     loaded_sha256: Mutex<Option<String>>,
     sampler: Mutex<GpuSampler>,
+    /// The last lines the server wrote to stderr, kept past the load so an
+    /// exit that happens later can say why: a backend that dies mid-prefill
+    /// otherwise reports only "no typed failure".
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl LlamaCppBackend {
@@ -549,6 +553,7 @@ impl LlamaCppBackend {
             identity: Mutex::new(None),
             loaded_sha256: Mutex::new(None),
             sampler: Mutex::new(GpuSampler::default()),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -854,7 +859,11 @@ impl InferenceBackend for LlamaCppBackend {
             command.as_std_mut().process_group(0);
         }
 
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        let stderr_tail = self.stderr_tail.clone();
+        stderr_tail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let mut child = command.spawn().map_err(|error| {
             BackendError::new(
                 "spawn_failed",
@@ -1322,6 +1331,19 @@ impl InferenceBackend for LlamaCppBackend {
             Some(child) => matches!(child.try_wait(), Ok(Some(_))),
             None => true,
         }
+    }
+
+    fn last_stderr(&self) -> Option<String> {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("
+");
+        (!tail.is_empty()).then_some(tail)
     }
 
     fn loaded_artifact_sha256(&self) -> Option<String> {

@@ -307,6 +307,13 @@ pub trait InferenceBackend: Send + Sync {
         false
     }
 
+    /// The last lines the backend process wrote to stderr, when the backend
+    /// keeps them. A process that died after a successful load explains
+    /// itself only through this, so the watchdog logs it.
+    fn last_stderr(&self) -> Option<String> {
+        None
+    }
+
     /// Optional measured delta from the last run. A backend that cannot measure
     /// returns `None`; Newton must not invent the values.
     fn take_resource_delta(&self) -> Option<RuntimeResourceDelta> {
