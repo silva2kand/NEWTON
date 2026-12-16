@@ -841,6 +841,13 @@ impl InferenceBackend for LlamaCppBackend {
             .arg(config.gpu_layers.unwrap_or(0).to_string())
             .arg("-c")
             .arg(config.context_length.unwrap_or(4096).to_string())
+            // One slot, so the context the plan claimed is the context a
+            // request gets. The server's default splits `-c` across four
+            // slots (a 65,536 plan served 9,984 per request, per its own log
+            // on 2026-12-16), which keeps the claim and the served window out
+            // of step and hides the difference until a long prompt meets it.
+            .arg("-np")
+            .arg("1")
             .arg("--metrics")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1418,6 +1425,17 @@ fn merge_tool_call(calls: &mut Vec<Value>, fragment: &Value) {
 /// so a test can read the exact list.
 fn extra_server_args(backend: &LlamaCppConfig, load: &ModelLoadConfig) -> Vec<String> {
     let mut args = Vec::new();
+    // The server's diagnostics go to stdout, which nothing keeps: a process
+    // that died after its load explained itself only through a single stderr
+    // line (2026-12-16). A log file is the durable copy, next to the PID
+    // ledger when the deploy records one.
+    let log_file = backend
+        .pid_ledger
+        .as_ref()
+        .and_then(|path| path.parent().map(|dir| dir.join("llama-server.log")))
+        .unwrap_or_else(|| std::env::temp_dir().join("newton-llama-server.log"));
+    args.push("--log-file".to_string());
+    args.push(log_file.display().to_string());
     if let Some(device) = &backend.device {
         args.push("--device".to_string());
         args.push(device.clone());
@@ -1656,16 +1674,33 @@ mod tests {
             ..Default::default()
         };
         let args = extra_server_args(&backend, &ModelLoadConfig::default());
+        // The log file comes first and is always there; the template switch is
+        // what this test is about.
         assert_eq!(
             args,
-            vec!["--chat-template-kwargs", "{\"enable_thinking\":false}"]
+            vec![
+                "--log-file",
+                args[1].as_str(),
+                "--chat-template-kwargs",
+                "{\"enable_thinking\":false}"
+            ]
         );
     }
 
+    /// The only extra argument a default backend adds is the log file, so a
+    /// server that dies can be read afterwards. Everything else stays opt-in.
     #[test]
-    fn a_default_backend_adds_no_extra_arguments() {
-        let args = extra_server_args(&LlamaCppConfig::default(), &ModelLoadConfig::default());
-        assert!(args.is_empty(), "unexpected arguments: {args:?}");
+    fn a_default_backend_adds_only_the_log_file() {
+        let backend = LlamaCppConfig::default();
+        let args = extra_server_args(&backend, &ModelLoadConfig::default());
+        assert_eq!(args.first().map(String::as_str), Some("--log-file"));
+        assert_eq!(args.len(), 2, "unexpected arguments: {args:?}");
+        let expected = backend
+            .pid_ledger
+            .as_ref()
+            .and_then(|path| path.parent().map(|dir| dir.join("llama-server.log")))
+            .unwrap_or_else(|| std::env::temp_dir().join("newton-llama-server.log"));
+        assert_eq!(args[1], expected.display().to_string());
     }
 
     #[test]
