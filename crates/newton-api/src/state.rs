@@ -90,11 +90,6 @@ pub struct LoadedModel {
     pub draft_artifact_id: Option<String>,
     /// The admitted speculative request. None when speculative is off.
     pub draft_plan: Option<SpeculativePlan>,
-    /// The largest context this load's placement could hold under the
-    /// headroom rule, computed from the admission probe and the model's KV
-    /// geometry. It is the honest per-model ceiling the chat gate refuses
-    /// beyond; a later load recomputes it against the card of that moment.
-    pub max_context_fit_tokens: u32,
 }
 
 /// A load attempt owns one outcome row from before verification until the
@@ -3317,12 +3312,18 @@ impl AppState {
         let mut requirements = requirements(&record, profile);
         if let Some(required) = placement.required_context_tokens {
             let ceiling = record.context_length.unwrap_or(required).max(required);
-            let wanted = required.min(ceiling);
-            if wanted > requirements.context_tokens {
-                requirements.kv_cache_bytes =
-                    newton_models::recommend::estimate_kv_bytes(&record, wanted);
-                requirements.context_tokens = wanted;
-            }
+            // Plan at the request, not at the profile's target. A 21,721-token
+            // turn aimed at a 65,536-token plan spends the VRAM budget on KV
+            // and leaves 7 of 44 layers on the card; the same turn planned at
+            // 24,576 keeps ~25 layers and prefills in tens of seconds. Rounded
+            // to 4,096 so neighbouring prompt sizes share one plan instead of
+            // reloading per token.
+            const STEP: u32 = 4096;
+            let rounded = required.div_ceil(STEP).saturating_mul(STEP);
+            let wanted = rounded.clamp(512, ceiling);
+            requirements.kv_cache_bytes =
+                newton_models::recommend::estimate_kv_bytes(&record, wanted);
+            requirements.context_tokens = wanted;
         }
         attempt.set_stage(OutcomeStage::Admission);
 
@@ -4137,7 +4138,6 @@ impl AppState {
             handle: draft.clone(),
         });
         let loaded = LoadedModel {
-            max_context_fit_tokens: max_context_fit_tokens(&plan, &planning_snapshot),
             record,
             plan,
             backend_name: backend.name().to_string(),
@@ -4379,26 +4379,6 @@ fn scheduler_failure_kind(error: &ApiError) -> PlanErrorKind {
 /// The largest context this plan's placement could hold under the headroom
 /// rule, from the admission probe and the plan's own KV geometry. A
 /// placement that keeps its KV out of VRAM reports no VRAM-driven ceiling.
-fn max_context_fit_tokens(plan: &PlacementPlan, snapshot: &HardwareSnapshot) -> u32 {
-    let kv_per_token = plan.kv_cache_bytes / u64::from(plan.context_tokens.max(1));
-    if kv_per_token == 0 {
-        return u32::MAX;
-    }
-    let fixed = plan.claim.vram_bytes.saturating_sub(plan.kv_cache_bytes);
-    let budget = snapshot
-        .vram_free
-        .saturating_sub(newton_scheduler::memory::vram_headroom(snapshot));
-    let largest = budget
-        .saturating_sub(fixed)
-        .checked_div(kv_per_token)
-        .unwrap_or(0);
-    let vram_fit = largest.min(u64::from(u32::MAX)) as u32;
-    // The loaded plan is already being served: its own context is real, even
-    // when the KV sits partly in host RAM and the VRAM-only arithmetic comes
-    // out below it. The ceiling never lies downward about a live plan.
-    vram_fit.max(plan.context_tokens)
-}
-
 fn moe_metadata(record: &ModelRecord) -> Option<MoeMetadata> {
     let expert_count = record.expert_count?;
     // Use the MoE layer count from the expert tensor table. The total block
@@ -6053,41 +6033,6 @@ mod tests {
         );
         drop(loaded);
         fit_cleanup(state, &model_path, &db_path);
-    }
-
-    #[tokio::test]
-    async fn a_host_kv_plan_does_not_lower_the_ceiling_below_its_own_context() {
-        // A plan whose KV sits in host RAM holds 8,192 tokens while the
-        // VRAM-only arithmetic sees almost nothing. The ceiling must never
-        // come out below the context the loaded plan actually serves, or a
-        // prompt the plan holds would be refused with a bogus limit.
-        let plan = PlacementPlan {
-            backend: "llama.cpp".into(),
-            model_id: 7,
-            variant_id: None,
-            profile_id: None,
-            gpu_layers: 4,
-            total_layers: 44,
-            context_tokens: 8_192,
-            threads: 8,
-            mmap: true,
-            managed_memory: false,
-            speculative_decoding: false,
-            kv_cache_bytes: 1_456_128_512,
-            kv_host_bytes: 0,
-            kv_on_ssd_bytes: 0,
-            claim: newton_core::ResourceClaim { vram_bytes: 268_435_456, ram_bytes: 0, expert_cache_bytes: 0 },
-            draft_claim: None,
-            streaming_claim: None,
-            expert_routing: None,
-            kv_offload: None,
-            kv_cache_type: KvCacheType::F16,
-            warnings: Vec::new(),
-        };
-        let mut hardware = test_hardware();
-        hardware.gpus[0].vram_free_bytes = Some(512 * 1024 * 1024);
-        let snapshot = HardwareSnapshot::from_hardware(&hardware);
-        assert_eq!(max_context_fit_tokens(&plan, &snapshot), 8_192);
     }
 
     #[tokio::test]

@@ -358,8 +358,12 @@ async fn ensure_context_for_prompt(
     // grow. An estimate is never trusted enough to refuse on, so the
     // estimate path keeps judging on the prompt alone and lets the engine's
     // own count arbitrate.
+    // The ceiling is the largest context the machine can plan, not the
+    // VRAM-only one: a context whose KV lives in host RAM is a valid, slower
+    // plan, and refusing at the VRAM figure on a 128 GiB box is the plan
+    // lying about the machine (decision 2026-12-16).
     let performance = newton_models::target_context(&loaded.record, Profile::Performance)
-        .min(loaded.max_context_fit_tokens);
+        .min(state.max_fitting_context(&loaded.record).max(loaded.plan.context_tokens));
     let required = needed.saturating_add(reply_budget);
     if method == CountMethod::Exact && required > performance {
         // The tokenizer counted, and even with the reply budget reserved the
@@ -520,6 +524,18 @@ async fn load_requested_model(
     // The target model's tokenizer is not loaded yet, so the count stays an
     // estimate here: best effort, the backend judges after the load.
     let profile = profile_for_prompt(&target, wanted);
+    // Two rules meet here. A turn that is itself big plans at its own size, so
+    // a 21,721-token first request does not spend the budget on a 65,536-token
+    // plan and 7 of 44 layers. A short turn plans at the profile's target
+    // instead, because it is standing in for a context the previous model was
+    // already serving: a switch after one long prompt must not drop the big
+    // context back to 8,192 and pay for it on the next turn.
+    let own_need = needed.saturating_add(reply_budget);
+    let required = if own_need > newton_models::target_context(&target, Profile::Balanced) {
+        wanted
+    } else {
+        newton_models::target_context(&target, profile)
+    };
     tracing::info!(
         model_id = target.id,
         model = %target.name,
@@ -528,7 +544,7 @@ async fn load_requested_model(
     );
     let target_id = target.id;
     state
-        .load_model_for_prompt(target, profile, None, false, wanted)
+        .load_model_for_prompt(target, profile, None, false, required)
         .await?;
     Ok(Some(target_id))
 }
@@ -954,6 +970,19 @@ fn peaks_from_delta(
 // tens of seconds warm, minutes cold), not the fast-queue value.
 const RETRY_AFTER_SECS: u64 = 30;
 
+/// The reply budget Newton reserves when the request names none. An explicit
+/// `max_tokens` is the client's contract and is refused when it does not fit;
+/// a default is Newton's own reserve, so it gives way to the context instead
+/// of refusing a turn for the sake of a number nobody asked for.
+fn reply_budget_for(requested: Option<u32>, ceiling: Option<u32>, prompt_tokens: u32) -> u32 {
+    match requested {
+        Some(explicit) => explicit,
+        None => ceiling.map_or(DEFAULT_REPLY_BUDGET_TOKENS, |ceiling| {
+            DEFAULT_REPLY_BUDGET_TOKENS.min(ceiling.saturating_sub(prompt_tokens))
+        }),
+    }
+}
+
 /// The reply cap. The request wins, then the profile default. With neither,
 /// the model gets the rest of its context: an agent that writes a long file
 /// must not stop at 8,192 with `finish_reason: length`. Every cap stays under
@@ -1001,7 +1030,22 @@ pub async fn chat_completions(
     state.note_prompt_context(needed);
     // The client's own reply budget, else the default reservation. Prompt
     // tokens alone are half of a context requirement.
-    let reply_budget = max_tokens.unwrap_or(DEFAULT_REPLY_BUDGET_TOKENS);
+    // An explicit max_tokens is the client's contract and is refused when it
+    // does not fit; a default is Newton's own reserve, so it gives way to the
+    // context instead of refusing the turn (a 4,096 default against a 6,027
+    // plan refused a 4,430-token prompt for the sake of a number nobody asked
+    // for, 2026-12-16).
+    let ceiling = {
+        let loaded = { state.loaded.read().await.clone() };
+        loaded.as_ref().map(|loaded| {
+            newton_models::target_context(&loaded.record, Profile::Performance).min(
+                state
+                    .max_fitting_context(&loaded.record)
+                    .max(loaded.plan.context_tokens),
+            )
+        })
+    };
+    let reply_budget = reply_budget_for(max_tokens, ceiling, needed);
     let mut attempt = 0u8;
     let mut count_used = CountMethod::Estimated;
     let (engine, loaded) = loop {
@@ -1034,7 +1078,7 @@ pub async fn chat_completions(
             loaded.plan.context_tokens,
             needed,
             newton_models::target_context(&loaded.record, Profile::Performance)
-                .min(loaded.max_context_fit_tokens),
+                .min(state.max_fitting_context(&loaded.record).max(loaded.plan.context_tokens)),
         ) {
             // Retirement: a loaded archived model finishes its in-flight runs
             // but takes no new ones. The store, never the caller's cached
@@ -1978,7 +2022,6 @@ mod tests {
             draft_backend: None,
             draft_artifact_id: None,
             draft_plan: None,
-            max_context_fit_tokens: u32::MAX,
         }
     }
 
@@ -4769,6 +4812,197 @@ mod tests {
             .clone()
             .expect("a model must be loaded");
         (loaded.record.id, loaded.plan.context_tokens)
+    }
+
+    /// A state with the given free VRAM and host RAM, with split placement
+    /// allowed and the VRAM reading capped, the way newtond runs on a mixed
+    /// machine. The ceiling tests need to move those numbers, because a
+    /// ceiling that only reads VRAM and a ceiling that reads both disagree
+    /// exactly when one of them is the binding budget.
+    fn state_with_memory(
+        tag: &str,
+        vram_free: u64,
+        ram_total: u64,
+        ram_available: u64,
+    ) -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = newton_test_support::test_tempdir(tag);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("newton-{tag}-{unique}.db"));
+        let store = ModelStore::open(&path).unwrap();
+        let backend: Arc<dyn newton_core::InferenceBackend> = Arc::new(MockBackend::new());
+        let mut backends = newton_backends::BackendRegistry::new();
+        backends.register(backend).expect("the backend registers");
+        let hardware = HardwareInfo {
+            cpu: CpuInfo {
+                brand: "test".into(),
+                logical_cores: 8,
+                physical_cores: 4,
+                arch: "x86_64".into(),
+            },
+            memory: MemoryInfo {
+                total_bytes: ram_total,
+                available_bytes: ram_available,
+            },
+            gpus: vec![GpuInfo {
+                vendor: GpuVendor::Nvidia,
+                name: "test gpu".into(),
+                vram_total_bytes: Some(vram_free),
+                vram_free_bytes: Some(vram_free),
+                driver: None,
+                accelerators: vec![Accelerator::Cuda],
+            }],
+            ..Default::default()
+        };
+        let state = AppState::new(hardware, backends, store, None)
+            .with_vram_cap_bytes(Some(vram_free))
+            .with_split_placement(true);
+        // The probe prints the plan geometry the ceiling tests assert on, so a
+        // failing run says which budget bound it. Run with --nocapture.
+        (Arc::new(state), path)
+    }
+
+    /// The reply arithmetic, both halves of it. The refusal itself is the
+    /// ceiling check in `ensure_context_for_prompt`; what is tested here is
+    /// which number the reserve uses, because getting it wrong refused a
+    /// 4,430-token prompt on a 6,027-token plan over a default of 4,096.
+    #[test]
+    fn default_reply_budget_is_clamped_to_remaining_context() {
+        assert_eq!(reply_budget_for(None, Some(6_027), 4_430), 1_597);
+        // Nothing loaded yet, so no ceiling is known: the default stands and
+        // the load plans for it.
+        assert_eq!(reply_budget_for(None, None, 4_430), DEFAULT_REPLY_BUDGET_TOKENS);
+        // A short prompt on a big plan keeps the whole default.
+        assert_eq!(reply_budget_for(None, Some(65_536), 100), DEFAULT_REPLY_BUDGET_TOKENS);
+        // A prompt that already fills the ceiling reserves nothing, and a
+        // zero budget is a zero, never a wrap.
+        assert_eq!(reply_budget_for(None, Some(4_430), 4_430), 0);
+        assert_eq!(reply_budget_for(None, Some(4_430), 9_000), 0);
+    }
+
+    #[test]
+    fn explicit_max_tokens_keeps_the_clients_number() {
+        // The client's own contract is never rewritten: it either fits and is
+        // served, or the ceiling check refuses with the arithmetic to act on.
+        assert_eq!(reply_budget_for(Some(4_096), Some(6_027), 4_430), 4_096);
+        assert_eq!(reply_budget_for(Some(64), Some(6_027), 4_430), 64);
+        assert_eq!(reply_budget_for(Some(9_999), Some(6_027), 4_430), 9_999);
+    }
+
+    /// The ceiling is the largest context the machine can plan, and it reads
+    /// host RAM as well as the card. A 128 GiB box admits the model's whole
+    /// trained context even though the KV does not fit the card; the same
+    /// model with 1 GiB of RAM cannot.
+    #[tokio::test]
+    async fn largest_fitting_context_accounts_for_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (roomy, roomy_db) =
+            state_with_memory("newton-ceiling-roomy", 8 * GIB, 128 * GIB, 120 * GIB);
+        let roomy_record = roomy
+            .models
+            .import_gguf(&model_with_context(roomy_db.parent().unwrap(), "Rr", 32_768))
+            .unwrap();
+        let with_ram = roomy.max_fitting_context(&roomy_record);
+        assert_eq!(
+            with_ram, 32_768,
+            "the trained context fits when the KV has host RAM to land in"
+        );
+
+        // 700 MiB of host RAM does not hold this model's weights, so no
+        // context fits and the ceiling says so instead of repeating the
+        // roomy box's number.
+        let (starved, starved_db) =
+            state_with_memory("newton-ceiling-starved", 8 * GIB, GIB, 700 * 1024 * 1024);
+        let starved_record = starved
+            .models
+            .import_gguf(&model_with_context(starved_db.parent().unwrap(), "Ss", 32_768))
+            .unwrap();
+        let without_ram = starved.max_fitting_context(&starved_record);
+        assert!(
+            without_ram < with_ram,
+            "a RAM-starved box must not plan the same context: {without_ram} vs {with_ram}"
+        );
+        assert!(
+            without_ram < 8_192,
+            "the ceiling must fall with the RAM budget, not hold at {without_ram}"
+        );
+
+        let _ = std::fs::remove_dir_all(roomy_db.parent().unwrap());
+        let _ = std::fs::remove_dir_all(starved_db.parent().unwrap());
+    }
+
+    /// Growth past the old VRAM-only ceiling moves the KV into host RAM
+    /// instead of refusing the context. The gate reads the plan's own claim,
+    /// so this asserts the claim and not a label.
+    #[tokio::test]
+    async fn growth_to_32768_moves_kv_to_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (state, db_path) = state_with_memory("newton-grow-ram", 8 * GIB, 128 * GIB, 120 * GIB);
+        let dir = db_path.parent().unwrap().to_path_buf();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(&dir, "Gg", 32_768))
+            .unwrap();
+        let balanced = state
+            .load_model(record.clone(), Profile::Balanced, None, false)
+            .await
+            .unwrap();
+        assert_eq!(balanced.plan.context_tokens, 8_192);
+
+        let grown = state
+            .load_model_for_prompt(record, Profile::Balanced, None, false, 32_768)
+            .await
+            .unwrap();
+        assert_eq!(
+            grown.plan.context_tokens, 32_768,
+            "the RAM-aware ceiling admits what the card alone refused"
+        );
+        assert!(grown.plan.kv_cache_bytes > balanced.plan.kv_cache_bytes);
+        assert!(
+            grown.plan.claim.ram_bytes > balanced.plan.claim.ram_bytes,
+            "the KV that does not fit the card must land in RAM: {} vs {}",
+            grown.plan.claim.ram_bytes,
+            balanced.plan.claim.ram_bytes
+        );
+        drop(grown);
+        drop(balanced);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request-sized plan rounds up to its step, covers the requirement,
+    /// and stays inside both budgets.
+    #[tokio::test]
+    async fn request_sized_plan_does_not_exceed_both_budgets() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (state, db_path) =
+            state_with_memory("newton-request-sized", 8 * GIB, 128 * GIB, 120 * GIB);
+        let dir = db_path.parent().unwrap().to_path_buf();
+        let record = state
+            .models
+            .import_gguf(&model_with_context(&dir, "Qq", 65_536))
+            .unwrap();
+        let loaded = state
+            .load_model_for_prompt(record, Profile::Balanced, None, false, 21_721)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.plan.context_tokens, 24_576,
+            "the requirement rounds up to the 4,096 step, not to the profile target"
+        );
+        assert!(
+            loaded.plan.claim.vram_bytes <= 8 * GIB,
+            "the VRAM claim must stay inside the card: {}",
+            loaded.plan.claim.vram_bytes
+        );
+        assert!(
+            loaded.plan.claim.ram_bytes <= 120 * GIB,
+            "the RAM claim must stay inside host memory: {}",
+            loaded.plan.claim.ram_bytes
+        );
+        drop(loaded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A state with real RAM, so a big context passes admission. The default
